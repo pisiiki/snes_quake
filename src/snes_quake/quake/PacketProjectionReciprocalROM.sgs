@@ -7,13 +7,17 @@ BSP_PROJECTION_RECIPROCAL_ROM_BANK = $01
 .assert BSP_PROJECTION_RECIPROCAL_ROM_BANK < $70, error, "Projection reciprocal table must remain GSU-visible"
 .assert (^QuakeBSPReciprocal & $7F) = BSP_PROJECTION_RECIPROCAL_ROM_BANK, lderror, "Projection reciprocal bank disagrees with BSPDATA placement"
 PacketProjectionRomReciprocal:
-        iwt     R4, #.loword(QuakeBSPReciprocal)
-        with    R4
-        add     R5
         move    R0, #BSP_PROJECTION_RECIPROCAL_ROM_BANK
         romb
-        GSU_SET_ROM_BUFFER_ADDRESS R4
-        BSP_ROM_LOAD_WORD R9
+        iwt     R4, #.loword(QuakeBSPReciprocal)
+        from    R5
+        to      R14                     ; gsu-lint: allow-r14-rom-buffer
+        add     R4
+        to      R8
+        getb
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        with    R8
+        getbh
         GSU_ABSOLUTE_GOTO PacketProjectionReciprocalReady
 PacketProjectionRomReciprocalEnd:
 .assert PacketProjectionRomReciprocalEnd - PacketProjectionRomReciprocal <= 27, error, "Selector reciprocal fallback exceeds its slot"

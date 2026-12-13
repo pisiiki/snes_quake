@@ -57,64 +57,48 @@ BrushArbiterSpanLightmapCoordinatesReady:
         ; coordinates without separate clamps. R2/R5 are the selected S pair;
         ; R3/R6 are the selected T pair.
         move    R0, R2
-        with    R0
         hib
-        with    R0
         sex
         lm      R1, (LIGHTMAP_MIN_BLOCK_S)
-        with    R0
         sub     R1
         lm      R1, (LIGHTMAP_WIDTH)
         dec     R1
-        with    R0
         cmp     R1
         bcc     BrushArbiterSpanProofFirstSInterior
         nop
         GSU_ABSOLUTE_GOTO BrushArbiterSpanLightmapProofFailed
 BrushArbiterSpanProofFirstSInterior:
         move    R0, R5
-        with    R0
         hib
-        with    R0
         sex
         lm      R1, (LIGHTMAP_MIN_BLOCK_S)
-        with    R0
         sub     R1
         lm      R1, (LIGHTMAP_WIDTH)
         dec     R1
-        with    R0
         cmp     R1
         bcc     BrushArbiterSpanProofSecondSInterior
         nop
         GSU_ABSOLUTE_GOTO BrushArbiterSpanLightmapProofFailed
 BrushArbiterSpanProofSecondSInterior:
         move    R0, R3
-        with    R0
         hib
-        with    R0
         sex
         lm      R1, (LIGHTMAP_MIN_BLOCK_T)
-        with    R0
         sub     R1
         lm      R1, (LIGHTMAP_HEIGHT)
         dec     R1
-        with    R0
         cmp     R1
         bcc     BrushArbiterSpanProofFirstTInterior
         nop
         GSU_ABSOLUTE_GOTO BrushArbiterSpanLightmapProofFailed
 BrushArbiterSpanProofFirstTInterior:
         move    R0, R6
-        with    R0
         hib
-        with    R0
         sex
         lm      R1, (LIGHTMAP_MIN_BLOCK_T)
-        with    R0
         sub     R1
         lm      R1, (LIGHTMAP_HEIGHT)
         dec     R1
-        with    R0
         cmp     R1
         bcc     BrushArbiterSpanLightmapProofReady
         nop
@@ -154,64 +138,48 @@ BrushArbiterSpanPrepareBlockLightmap:
         lm      R3, (TEXTURE_SPAN_T)
 
         move    R0, R2
-        with    R0
         hib
-        with    R0
         sex
         lm      R1, (LIGHTMAP_MIN_BLOCK_S)
-        with    R0
         sub     R1
         lm      R1, (LIGHTMAP_WIDTH)
         dec     R1
-        with    R0
         cmp     R1
         bcc     BrushArbiterSpanBlockProofStartSInterior
         nop
         GSU_ABSOLUTE_GOTO BrushArbiterSpanBlockProofReturn
 BrushArbiterSpanBlockProofStartSInterior:
         move    R0, R5
-        with    R0
         hib
-        with    R0
         sex
         lm      R1, (LIGHTMAP_MIN_BLOCK_S)
-        with    R0
         sub     R1
         lm      R1, (LIGHTMAP_WIDTH)
         dec     R1
-        with    R0
         cmp     R1
         bcc     BrushArbiterSpanBlockProofEndSInterior
         nop
         GSU_ABSOLUTE_GOTO BrushArbiterSpanBlockProofReturn
 BrushArbiterSpanBlockProofEndSInterior:
         move    R0, R3
-        with    R0
         hib
-        with    R0
         sex
         lm      R1, (LIGHTMAP_MIN_BLOCK_T)
-        with    R0
         sub     R1
         lm      R1, (LIGHTMAP_HEIGHT)
         dec     R1
-        with    R0
         cmp     R1
         bcc     BrushArbiterSpanBlockProofStartTInterior
         nop
         GSU_ABSOLUTE_GOTO BrushArbiterSpanBlockProofReturn
 BrushArbiterSpanBlockProofStartTInterior:
         move    R0, R6
-        with    R0
         hib
-        with    R0
         sex
         lm      R1, (LIGHTMAP_MIN_BLOCK_T)
-        with    R0
         sub     R1
         lm      R1, (LIGHTMAP_HEIGHT)
         dec     R1
-        with    R0
         cmp     R1
         bcs     BrushArbiterSpanBlockProofReturn
         nop

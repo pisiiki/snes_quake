@@ -83,6 +83,19 @@ WalkEntranceContainsPlayer:
         jmp     WalkPointSolidVisit
 .endif
 WalkPointSolid:
+.ifdef PLAYABLE_E1M1_WALK_HALFSPACE
+        jml     WalkHalfspaceGate
+WalkHalfspaceDistance:
+        jsr     WalkObliqueDistanceCoordB
+        rtl
+        .byte   $FF                    ; Keep the original point gate's width.
+WalkPointSolidFallback:
+.elseif .defined(PLAYABLE_E1M1_WALK_EMPTY_ATLAS)
+        jsl     WalkEmptyPointLookup
+        bcc     :+
+        jmp     WalkPointSolidOutside
+:
+.endif
 .if !.defined(QC_BASIC_GAMEPLAY)
         stz     a:w_entrance_probe_owner
 .endif
@@ -99,9 +112,9 @@ WalkPointSolid:
 .endif
 WalkPointSolidVisit:
         txa
-        bpl     :+
+        bpl     WalkPointSolidPositive
         jmp     WalkPointSolidTerminal
-:
+WalkPointSolidPositive:
 .if !.defined(QC_BASIC_GAMEPLAY)
         lda     a:w_entrance_probe_owner
         beq     @Unbounded
@@ -117,6 +130,23 @@ WalkPointSolidVisit:
         jmp     WalkPointSolidOutside
 @Unbounded:
 .endif
+.if WALK_REGISTER_TRACE
+  .if .defined(PLAYABLE_MAP_ID) .and .defined(WALK_TRACE_AXIS_X_END)
+    .if !WALK_CHECK_AXIAL_OWNER
+        cpx     #PLAYABLE_WALK_HULL_AXIS_COLD_END
+        bcc     @ColdPointNode
+        ldy     #2
+        cpx     #PLAYABLE_WALK_HULL_AXIS_Z_END
+        bcs     @StaticAxial
+        ldy     #4
+        cpx     #WALK_TRACE_AXIS_X_END
+        bcs     @StaticAxial
+        ldy     #0
+        bra     @StaticAxial
+@ColdPointNode:
+    .endif
+  .endif
+.endif
         lda     f:WalkHullData,x
 .if WALK_REGISTER_TRACE
   .if WALK_CHECK_AXIAL_OWNER
@@ -124,7 +154,11 @@ WalkPointSolidVisit:
         bne     @LoadPlane
   .endif
         cmp     #$6000
+  .if WALK_LAZY_STATIC_OBLIQUE .and .defined(PLAYABLE_LARGE_DISTANCE_CACHE)
+        bcc     @PointOblique
+  .else
         bcc     @LoadPlane
+  .endif
         cmp     #$c000
   .ifdef WALK_TRACE_EXIT_GUARD
         bcc     :+
@@ -158,13 +192,50 @@ WalkPointSolidVisit:
         lda     a:w_result,y
         eor     #$7fff
         cmp     f:WalkHullData+6,x
+  .if .defined(PLAYABLE_MAP_ID) .and .defined(WALK_TRACE_AXIS_X_END)
+        bcc     @StaticFront
+        beq     @StaticFront
+        lda     f:WalkHullData+4,x
+        tax
+        bpl     WalkPointSolidPositive
+        jmp     WalkPointSolidTerminal
+@StaticFront:
+        lda     f:WalkHullData+2,x
+        tax
+        bpl     WalkPointSolidPositive
+        jmp     WalkPointSolidTerminal
+  .else
         bcc     @Front
         beq     @Front
         bra     @Back
+  .endif
   .ifdef WALK_TRACE_EXIT_GUARD
 @ExitTail:
+    .if .defined(PLAYABLE_E1M1_WALK_TAIL_BYTES) && !.defined(POINT_SHOT)
+        lda     a:w_entrance_probe_owner
+        bne     :+
+        ldy     #(w_result-w_from)
+        jsl     WalkTailPoint
+        bcs     WalkPointSolidOutside
+:
+    .endif
         ldy     #2
         bra     @StaticAxial
+  .endif
+  .if WALK_LAZY_STATIC_OBLIQUE .and .defined(PLAYABLE_LARGE_DISTANCE_CACHE)
+@PointOblique:
+        bit     #6
+        bne     @LoadPlane
+        stx     z:w_node
+        sta     z:w_plane
+        WALK_LOAD_STATIC_OBLIQUE_AXES
+        ldy     z:w_axis_a
+        lda     a:w_result,y
+        sta     z:w_cache_coord_a
+        ldy     z:w_axis_b
+        lda     a:w_result,y
+        jsr     WalkObliqueDistanceCoordB
+        bra     @PointSide
   .endif
 @LoadPlane:
 .endif
@@ -173,10 +244,11 @@ WalkPointSolidVisit:
         jsr     WalkLoadPlane
         ldy     #12
         jsr     WalkPlaneDistance
+@PointSide:
         ldx     z:w_node
         lda     z:w_eval_high
         bmi     @Back
-.if WALK_REGISTER_TRACE
+.if WALK_REGISTER_TRACE .and !(.defined(PLAYABLE_MAP_ID) .and .defined(WALK_TRACE_AXIS_X_END))
 @Front:
 .endif
         lda     f:WalkHullData+2,x
@@ -201,6 +273,51 @@ WalkPointSolidOutside:
 .endif
         clc
         rts
+
+.ifdef PLAYABLE_E1M1_WALK_HALFSPACE
+.pushseg
+.segment "BSP_CPU_WALK_HALFSPACE_0"
+.include "Data/PlayableWalkHalfspace.i"
+WalkHalfspaceStorage0:
+.assert WalkHalfspaceStorage0 = WALK_HALFSPACE_STORAGE_0, lderror, "Halfspace bank 0 moved"
+.assert w_eval_high = w_eval + 2, error, "Halfspace lookup needs adjacent pointer words"
+.include "quake/WalkImpactHalfspaceLookup.i"
+.assert * - WalkHalfspaceStorage0 <= WALK_HALFSPACE_CODE_BYTES, error, "Halfspace lookup exceeds its reservation"
+        .res WALK_HALFSPACE_CODE_BYTES - (* - WalkHalfspaceStorage0), $FF
+WalkHalfspaceDirectory:
+        .incbin "Data/PlayableWalkHalfspace0.bin"
+.segment "BSP_CPU_WALK_HALFSPACE_1"
+WalkHalfspaceStorage1:
+.assert WalkHalfspaceStorage1 = WALK_HALFSPACE_STORAGE_1, lderror, "Halfspace bank 1 moved"
+        .incbin "Data/PlayableWalkHalfspace1.bin"
+.popseg
+.endif
+
+.ifdef PLAYABLE_E1M1_WALK_EMPTY_ATLAS
+.pushseg
+.segment "BSP_CPU_WALK_EMPTY_INDEX"
+.include "Data/PlayableWalkEmpty.i"
+.assert w_eval_high = w_eval + 2, error, "Empty point long pointer needs adjacent scratch words"
+.include "quake/WalkEmptyPointLookup.i"
+.assert * - WalkEmptyPointLookup <= WALK_EMPTY_CODE_BYTES, error, "Empty point lookup exceeds its ROM reservation"
+        .res WALK_EMPTY_CODE_BYTES - (* - WalkEmptyPointLookup), $ff
+WalkEmptyDirectory:
+        .incbin "Data/PlayableWalkEmptyDirectory.bin"
+.assert * - WalkEmptyDirectory = WALK_EMPTY_DIRECTORY_BYTES, error, "Empty point height index length changed"
+.segment "BSP_CPU_WALK_EMPTY_0"
+WalkEmptyRows0:
+        .incbin "Data/PlayableWalkEmptyRows0.bin"
+.assert WalkEmptyRows0 = $F40000, lderror, "Empty point rows moved from CPU bank F4"
+.segment "BSP_CPU_WALK_EMPTY_1"
+WalkEmptyRows1:
+        .incbin "Data/PlayableWalkEmptyRows1.bin"
+.assert WalkEmptyRows1 = $F30000, lderror, "Empty point rows moved from CPU bank F3"
+.segment "BSP_CPU_WALK_EMPTY_2"
+WalkEmptyRows2:
+        .incbin "Data/PlayableWalkEmptyRows2.bin"
+.assert WalkEmptyRows2 = $F20000, lderror, "Empty point rows moved from CPU bank F2"
+.popseg
+.endif
 .endif
 
 .ifdef WALK_TRACE_EXIT_GUARD
@@ -254,4 +371,13 @@ WalkSecretBucketPossible:
     .endif
   .endif
 .delmacro WALK_X_BUCKET_POSSIBLE
+.endif
+
+.if .defined(PLAYABLE_FX3_MOVER_TAIL) .and !.defined(POINT_SHOT)
+WalkFx3ExitBucket:
+        jsr     WalkExitBucketPossible
+        rtl
+WalkFx3SecretBucket:
+        jsr     WalkSecretBucketPossible
+        rtl
 .endif

@@ -1,0 +1,51 @@
+; The two exclusion words cover all full pages. Capacity retries admit
+; a subset of the same PVS, so their reachable vertices obey the same mask.
+PACKET_REMAP_PAGE_SIZE = BSP_WORLD_VERTEX_COUNT / 32
+GSU_CACHE_KERNEL_BEGIN PacketClearRemapPages
+        iwt     R10, #WORLD_VERTEX_REMAP+1
+        iwt     R13, #PacketClearRemap
+        iwt     R9, #PACKET_REMAP_PAGE_SIZE*2
+        iwt     R7, #GSU_REMAP_SKIP_OFFSET
+        iwt     R5, #GSU_REMAP_SKIP_OFFSET+4
+        ibt     R0, #$FF
+PacketRemapLoadMask:
+        movew   R8, (R7)
+        inc     R7
+        inc     R7
+        ibt     R6, #16
+PacketRemapTest:
+        with    R8
+        lsr
+        bcs     PacketRemapSkip
+        nop
+        iwt     R12, #PACKET_REMAP_PAGE_SIZE
+PacketClearRemap:
+        moveb   (R10), R0
+        inc     R10
+        loop
+        inc     R10
+        bra     PacketRemapAdvance
+        nop
+PacketRemapSkip:
+        with    R10
+        add     R9
+PacketRemapAdvance:
+        dec     R6
+        bne     PacketRemapTest
+        nop
+        from    R7
+        cmp     R5
+        bne     PacketRemapLoadMask
+        nop
+.if BSP_WORLD_VERTEX_COUNT .mod 32
+        ; The unmasked tail ends immediately before the remap guard.
+        ibt     R12, #(BSP_WORLD_VERTEX_COUNT .mod 32)
+        iwt     R13, #PacketRemapTail
+PacketRemapTail:
+        moveb   (R10), R0
+        inc     R10
+        loop
+        inc     R10
+.endif
+        GSU_ABSOLUTE_GOTO PacketRemapDone
+GSU_CACHE_KERNEL_END PacketClearRemapPages

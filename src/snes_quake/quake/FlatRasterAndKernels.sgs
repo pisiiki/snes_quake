@@ -59,7 +59,7 @@ TextureUntexturedLightmapInteriorSpanLoop:
         nop
   .endrepeat
 TextureSampleAbsolutePowerOfTwoSingleBankRegisters:
-.if .defined(PLAYABLE_RECTANGULAR_POT_SAMPLER) && (BSP_RENDER_SCALE = 2)
+.ifdef PLAYABLE_RECTANGULAR_POT_SAMPLER
         lm      R1, (TEXTURE_WRAP_MASK_S)
 .else
         lm      R1, (TEXTURE_SPAN_SHADE_Q8)
@@ -72,7 +72,7 @@ TextureSampleAbsolutePowerOfTwoSingleBankRegisters:
   .endrepeat
         to      R5
         lsr
-.if .defined(PLAYABLE_RECTANGULAR_POT_SAMPLER) && (BSP_RENDER_SCALE = 2)
+.ifdef PLAYABLE_RECTANGULAR_POT_SAMPLER
         lm      R1, (TEXTURE_SPAN_SHADE_Q8)
 .endif
         with    R6
@@ -80,7 +80,7 @@ TextureSampleAbsolutePowerOfTwoSingleBankRegisters:
         lm      R12, (TEXTURE_STEP_SHADE_Q8)
         jmp     R12
         with    R6
-.if .defined(PLAYABLE_RECTANGULAR_POT_SAMPLER) && (BSP_RENDER_SCALE = 2)
+.ifdef PLAYABLE_RECTANGULAR_POT_SAMPLER
 .else
         ; Pin every row continuation in the alternate sampler.
   .repeat 3
@@ -160,25 +160,23 @@ TextureCoordinateSetupSlotStart:
 .else
 TextureDivideQ12Lookup:
 TextureDivideQ12HotMirrorStart:
-        iwt     R4, #GSU_DIVIDE_Q12_HOT_MIRROR_SAFE_ENTRIES+1
-        with    R2
-        cmp     R4
+        iwt     R4, #GSU_DIVIDE_Q12_HOT_MIRROR_LOOKUP_ENTRIES+1
+        from    R2
+        sub     R4
         bcs     TextureDivideQ12HotMirrorMissCached
-        nop
-        with    R2
+        from    R2
         add     R2
-        with    R2
-        add     R2
+        add     R0
         iwt     R4, #GSU_DIVIDE_Q12_HOT_MIRROR_OFFSET-GSU_DIVIDE_Q12_RECIPROCAL_ENTRY_BYTES
         with    R4
-        add     R2
-        move    R0, #0
+        add     R0
+        sub     R0
         ramb
         movew   R12, (R4)
         inc     R4
         inc     R4
         movew   R13, (R4)
-        move    R0, #1
+        inc     R0
         ramb
         jmp     R10
         nop
@@ -300,15 +298,7 @@ FlyMaskPerspectiveFactorUnityProductsCold:
 
         ; Absorb cold setup/selector size changes while every qualified
         ; cache-kernel address remains stable.
-        .repeat 0
-        nop
-        .endrepeat
-
-;-------------------------------------------------------------------------------
-; Clip one complete convex BSP face against a wide four-plane view pyramid,
-; project it at Q7 subpixel precision, then emit one exact pixel-center span
-; per covered row. The wide planes bound division without acting as a semantic
-; near plane. Viewport guards bound |axis|/depth by one.
+; Clip one convex BSP face against the 4-plane view pyramid and emit Q7 spans.
   .repeat $2920 - (* - GSU_SelectVisibility)
         nop
   .endrepeat
@@ -329,7 +319,24 @@ ConvexTransformLoop:
         sm      (CLIP_VERTEX_INDEX), R0
         jal     ClipTransformVertex
         nop
+.ifdef PLAYABLE_MAP_ID
+        lm      R9, (CONVEX_OUTPUT_CURSOR)
+        movew   (R9), R0
+        inc     R9
+        inc     R9
+        movew   (R9), R10
+        inc     R9
+        inc     R9
+        movew   (R9), R12
+        inc     R9
+        inc     R9
+        sm      (CONVEX_OUTPUT_CURSOR), R9
+        lm      R0, (CONVEX_OUTPUT_COUNT)
+        inc     R0
+        sm      (CONVEX_OUTPUT_COUNT), R0
+.else
         CONVEX_EMIT_VIEW CLIP_RIGHT, CLIP_UP, CLIP_DEPTH
+.endif
         lm      R0, (CONVEX_EDGE_COUNT)
         dec     R0
         sm      (CONVEX_EDGE_COUNT), R0
@@ -349,7 +356,6 @@ ConvexPlaneLoop:
         nop
         lm      R0, (CONVEX_OUTPUT_COUNT)
         move    R1, #3
-        with    R0
         cmp     R1
         bcs     ConvexPlaneHasPolygon
         nop
@@ -364,7 +370,6 @@ ConvexPlaneHasPolygon:
         inc     R0
         sm      (CONVEX_PLANE), R0
         move    R1, #4
-        with    R0
         cmp     R1
         bne     ConvexPlaneLoop
         nop
@@ -387,8 +392,8 @@ GSU_CACHE_KERNEL_END RenderConvexFace
 ; wide frustum plane. Halving both Q6 terms before the sum keeps the exact
 ; signed result in one word; the common scale cancels in edge interpolation.
 ConvexComputeDistance:
-        move    R4, R3
-        with    R4
+        from    R3
+        to      R4
         asr
         lm      R0, (CONVEX_PLANE)
         to      R5
@@ -403,7 +408,6 @@ ConvexDistanceUseRight:
 ConvexDistanceAxisReady:
         with    R5
         asr
-        lm      R0, (CONVEX_PLANE)
         moves   R0, R0
         beq     ConvexDistanceAdd
         dec     R0
@@ -420,7 +424,6 @@ ConvexDistanceSubtract:
         with    R4
         sub     R5
 ConvexDistanceSigned:
-        moves   R4, R4
         bmi     ConvexDistanceOutside
         nop
         move    R0, R4
@@ -437,13 +440,15 @@ ConvexDistanceOutside:
   .repeat $2A20 - (* - GSU_SelectVisibility)
         nop
   .endrepeat
+.ifdef PLAYABLE_MAP_ID
+        .align  GSU_CACHE_LINE_BYTES, $01
+ConvexClipPlane:
+        cache
+.else
 GSU_CACHE_KERNEL_BEGIN ConvexClipPlane
+.endif
+ConvexClipSetup:
         sm      (CONVEX_CLIP_RETURN), R11
-        move    R0, #0
-        sm      (CONVEX_OUTPUT_COUNT), R0
-        lm      R0, (CONVEX_OUTPUT_PTR)
-        sm      (CONVEX_OUTPUT_CURSOR), R0
-
         ; Seed the closed edge walk with the last input vertex.
         lm      R0, (CONVEX_COUNT)
         dec     R0
@@ -457,89 +462,16 @@ GSU_CACHE_KERNEL_BEGIN ConvexClipPlane
         lm      R10, (CONVEX_INPUT_PTR)
         with    R10
         add     R1
-        CONVEX_LOAD_VIEW R10, CONVEX_PREV_RIGHT, CONVEX_PREV_UP, CONVEX_PREV_DEPTH
-        lm      R1, (CONVEX_PREV_RIGHT)
-        lm      R2, (CONVEX_PREV_UP)
-        lm      R3, (CONVEX_PREV_DEPTH)
-        jal     ConvexComputeDistance
-        nop
-        sm      (CONVEX_PREV_MAG), R0
-        sm      (CONVEX_PREV_INSIDE), R1
-
-        lm      R0, (CONVEX_INPUT_PTR)
-        sm      (CONVEX_CURRENT_PTR), R0
-        lm      R0, (CONVEX_COUNT)
-        sm      (CONVEX_EDGE_COUNT), R0
-ConvexClipEdgeLoop:
-        lm      R10, (CONVEX_CURRENT_PTR)
-        CONVEX_LOAD_VIEW R10, CONVEX_CUR_RIGHT, CONVEX_CUR_UP, CONVEX_CUR_DEPTH
-        inc     R10
-        inc     R10
-        sm      (CONVEX_CURRENT_PTR), R10
-        lm      R1, (CONVEX_CUR_RIGHT)
-        lm      R2, (CONVEX_CUR_UP)
-        lm      R3, (CONVEX_CUR_DEPTH)
-        jal     ConvexComputeDistance
-        nop
-        sm      (CONVEX_CUR_MAG), R0
-        sm      (CONVEX_CUR_INSIDE), R1
-
-        lm      R0, (CONVEX_PREV_INSIDE)
-        lm      R1, (CONVEX_CUR_INSIDE)
-        with    R0
-        xor     R1
-        bne     :+
-        nop
-        iwt     R13, #ConvexClipNoTransition
-        jmp     R13
-        nop
-:
-        moves   R1, R1
-        beq     ConvexClipPreviousInside
-        nop
-        BSP_CLIP_COPY_VIEW CONVEX_CUR_RIGHT, CONVEX_CUR_UP, CONVEX_CUR_DEPTH, CONVEX_IN_RIGHT, CONVEX_IN_UP, CONVEX_IN_DEPTH
-        BSP_CLIP_COPY_VIEW CONVEX_PREV_RIGHT, CONVEX_PREV_UP, CONVEX_PREV_DEPTH, CONVEX_OUT_RIGHT, CONVEX_OUT_UP, CONVEX_OUT_DEPTH
-        lm      R0, (CONVEX_CUR_MAG)
-        sm      (CONVEX_INSIDE_MAG), R0
-        lm      R0, (CONVEX_PREV_MAG)
-        sm      (CONVEX_OUTSIDE_MAG), R0
-        bra     ConvexClipInterpolate
-        nop
-ConvexClipPreviousInside:
-        BSP_CLIP_COPY_VIEW CONVEX_PREV_RIGHT, CONVEX_PREV_UP, CONVEX_PREV_DEPTH, CONVEX_IN_RIGHT, CONVEX_IN_UP, CONVEX_IN_DEPTH
-        BSP_CLIP_COPY_VIEW CONVEX_CUR_RIGHT, CONVEX_CUR_UP, CONVEX_CUR_DEPTH, CONVEX_OUT_RIGHT, CONVEX_OUT_UP, CONVEX_OUT_DEPTH
-        lm      R0, (CONVEX_PREV_MAG)
-        sm      (CONVEX_INSIDE_MAG), R0
-        lm      R0, (CONVEX_CUR_MAG)
-        sm      (CONVEX_OUTSIDE_MAG), R0
-ConvexClipInterpolate:
-        jal     ConvexInterpolateEdge
-        nop
-        CONVEX_EMIT_VIEW CONVEX_INTER_RIGHT, CONVEX_INTER_UP, CONVEX_INTER_DEPTH
-ConvexClipNoTransition:
-        lm      R0, (CONVEX_CUR_INSIDE)
-        moves   R0, R0
-        beq     ConvexClipAdvance
-        nop
-        CONVEX_EMIT_VIEW CONVEX_CUR_RIGHT, CONVEX_CUR_UP, CONVEX_CUR_DEPTH
-ConvexClipAdvance:
-        BSP_CLIP_COPY_VIEW CONVEX_CUR_RIGHT, CONVEX_CUR_UP, CONVEX_CUR_DEPTH, CONVEX_PREV_RIGHT, CONVEX_PREV_UP, CONVEX_PREV_DEPTH
-        lm      R0, (CONVEX_CUR_MAG)
-        sm      (CONVEX_PREV_MAG), R0
-        lm      R0, (CONVEX_CUR_INSIDE)
-        sm      (CONVEX_PREV_INSIDE), R0
-        lm      R0, (CONVEX_EDGE_COUNT)
-        dec     R0
-        sm      (CONVEX_EDGE_COUNT), R0
-        beq     :+
-        nop
-        iwt     R13, #ConvexClipEdgeLoop
-        jmp     R13
-        nop
-:
-        lm      R11, (CONVEX_CLIP_RETURN)
-        ret
-        nop
+.include "quake/ConvexClipPlane.i"
+.ifdef PLAYABLE_MAP_ID
+        ; Coalesce ConvexInterpolateEdgeKeepCache directly inside ConvexClipPlane's
+        ; 512-byte cache window ($EA20..$EC1F) so edge crossings never evict CBR.
+        ; External TextureClipPlane callers enter ConvexInterpolateEdge (1-byte CACHE)
+        ; whose window covers both the fast path, slow divide, and S/T tail.
+ConvexInterpolateEdge:
+        cache
+ConvexInterpolateEdgeKeepCache:
+.else
         .res $0178 - (* - ConvexClipPlane)
 GSU_CACHE_KERNEL_END ConvexClipPlane
 
@@ -547,9 +479,12 @@ GSU_CACHE_KERNEL_END ConvexClipPlane
         nop
   .endrepeat
 GSU_CACHE_KERNEL_BEGIN ConvexInterpolateEdge
+.endif
         sm      (CONVEX_INTERPOLATE_RETURN), R11
+.ifndef PLAYABLE_MAP_ID
         lm      R1, (CONVEX_INSIDE_MAG)
         lm      R2, (CONVEX_OUTSIDE_MAG)
+.endif
 ConvexInterpolateScale:
         move    R0, R1
         add     R2
@@ -567,91 +502,83 @@ ConvexInterpolateScaleDown:
         move    R2, #1
         bra     ConvexInterpolateScale
         nop
-ConvexInterpolateDivideReady:
-        move    R0, R1                   ; Remainder/numerator.
-        to      R1
-        add     R2                       ; Positive denominator.
-        move    R3, #0
-        move    R12, #12
-        iwt     R13, #ConvexInterpolateDivideLoop
-ConvexInterpolateDivideLoop:
-        with    R0
+.include "quake/ConvexInterpolateBody.i"
+        ; Keep ClipTransformPackedQ2Registers pinned at $2CEA in both source
+        ; and relocated builds so its short branch to ClipTransformPackedQ2Coordinates
+        ; stays in range even when PLAYABLE_MAP_ID is omitted.
+.ifdef PLAYABLE_MAP_ID
+  .if PACKET_BATCH_SELECTOR
+        ; Reuse the existing padding before ClipTransformVertex so Stage 2A's
+        ; batch center transform shares one 512B cache window with ClipTransformQ2Coordinates.
+        .align  GSU_CACHE_LINE_BYTES, $01
+BrushFlushTransformBatch:
+        cache
+        sm      (CLIP_BASE_RIGHT), R11
+@BrushBatchLoop:
+        movew   R1, (R9)
+        inc     R9
+        inc     R9
+        movew   R2, (R9)
+        inc     R9
+        inc     R9
+        movew   R3, (R9)
+        jal     ClipTransformQ2Coordinates
+        movew   (R9), R12                ; +4: CLIP_DEPTH
+        dec     R9
+        dec     R9
+.ifdef PLAYABLE_MAP_ID
+        movew   (R9), R10                ; +2: CLIP_UP
+        dec     R9
+        dec     R9
+        movew   (R9), R0                 ; +0: CLIP_RIGHT
+.else
+        lm      R2, (CLIP_UP)
+        movew   (R9), R2                 ; +2: CLIP_UP
+        dec     R9
+        dec     R9
+        lm      R1, (CLIP_RIGHT)
+        movew   (R9), R1                 ; +0: CLIP_RIGHT
+.endif
+        ibt     R0, #18
+        with    R9
         add     R0
-        with    R3
-        add     R3
-        to      R2
-        sub     R1
-        bcc     ConvexInterpolateDivideNext
+        dec     R8
+        bne     @BrushBatchLoop
         nop
-        move    R0, R2
-        inc     R3
-ConvexInterpolateDivideNext:
-        loop
-        nop
-
-        iwt     R1, #2048
-        move    R0, R3
-        cmp     R1
-        bcc     ConvexInterpolateInsideBase
-        nop
-        iwt     R0, #4096
-        sub     R3
-        sm      (CONVEX_FACTOR), R0
-        BSP_CLIP_COPY_VIEW CONVEX_OUT_RIGHT, CONVEX_OUT_UP, CONVEX_OUT_DEPTH, CONVEX_BASE_RIGHT, CONVEX_BASE_UP, CONVEX_BASE_DEPTH
-        lm      R0, (CONVEX_IN_RIGHT)
-        lm      R1, (CONVEX_OUT_RIGHT)
-        sub     R1
-        sm      (CONVEX_DELTA_RIGHT), R0
-        lm      R0, (CONVEX_IN_UP)
-        lm      R1, (CONVEX_OUT_UP)
-        sub     R1
-        sm      (CONVEX_DELTA_UP), R0
-        lm      R0, (CONVEX_IN_DEPTH)
-        lm      R1, (CONVEX_OUT_DEPTH)
-        sub     R1
-        sm      (CONVEX_DELTA_DEPTH), R0
-        bra     ConvexInterpolateComponents
-        nop
-ConvexInterpolateInsideBase:
-        sm      (CONVEX_FACTOR), R3
-        BSP_CLIP_COPY_VIEW CONVEX_IN_RIGHT, CONVEX_IN_UP, CONVEX_IN_DEPTH, CONVEX_BASE_RIGHT, CONVEX_BASE_UP, CONVEX_BASE_DEPTH
-        lm      R0, (CONVEX_OUT_RIGHT)
-        lm      R1, (CONVEX_IN_RIGHT)
-        sub     R1
-        sm      (CONVEX_DELTA_RIGHT), R0
-        lm      R0, (CONVEX_OUT_UP)
-        lm      R1, (CONVEX_IN_UP)
-        sub     R1
-        sm      (CONVEX_DELTA_UP), R0
-        lm      R0, (CONVEX_OUT_DEPTH)
-        lm      R1, (CONVEX_IN_DEPTH)
-        sub     R1
-        sm      (CONVEX_DELTA_DEPTH), R0
-ConvexInterpolateComponents:
-        lm      R5, (CONVEX_BASE_RIGHT)
-        lm      R7, (CONVEX_DELTA_RIGHT)
-        lm      R8, (CONVEX_FACTOR)
-        BSP_CLIP_MUL_VIEW12 R2, R7, R8
-        with    R5
-        add     R2
-        sm      (CONVEX_INTER_RIGHT), R5
-        lm      R5, (CONVEX_BASE_UP)
-        lm      R7, (CONVEX_DELTA_UP)
-        lm      R8, (CONVEX_FACTOR)
-        BSP_CLIP_MUL_VIEW12 R2, R7, R8
-        with    R5
-        add     R2
-        sm      (CONVEX_INTER_UP), R5
-        lm      R5, (CONVEX_BASE_DEPTH)
-        lm      R7, (CONVEX_DELTA_DEPTH)
-        lm      R8, (CONVEX_FACTOR)
-        BSP_CLIP_MUL_VIEW12 R2, R7, R8
-        with    R5
-        add     R2
-        sm      (CONVEX_INTER_DEPTH), R5
-        lm      R11, (CONVEX_INTERPOLATE_RETURN)
+        lm      R11, (CLIP_BASE_RIGHT)
         ret
+  .endif
+  .ifdef BRUSH_SINGLE_BANK_STREAMS
+        ; Co-locate the single-bank depth-view vertex loop in the remaining
+        ; padding before ClipTransformPackedQ2Registers so the full loop,
+        ; packed transform, and outcode store stay 100% cached in one window.
+        .align  GSU_CACHE_LINE_BYTES, $01
+FlyBrushDepthVertexLoopCached:
+        cache
+@DepthVertLoop:
+        BSP_ROM_LOAD_WORD R4
+        BSP_ROM_LOAD_WORD R7
+    .ifdef GSU_PLATFORM_HEIGHTS
+        moves   R0, R7
+        bmi     @DepthVertPlatform
+        add     R0
+        bpl     @DepthVertPlatformDone
         nop
+@DepthVertPlatform:
+        jal     BrushResolvePlatformVertex
+@DepthVertPlatformDone:
+    .endif
+        jal     ClipTransformPackedQ2RegistersNoCache
+        jal     FlyBrushDepthClassifyStore
+        dec     R13
+        bne     @DepthVertLoop
+        nop
+        GSU_ABSOLUTE_GOTO FlyBrushDepthViewDone
+  .endif
+        .res ($2CEA - (BSP_RENDER_SCALE = 2) * 27) - (* - GSU_SelectVisibility), $01
+.else
+        .res ($014A - (BSP_RENDER_SCALE = 2) * 27) - (* - ConvexInterpolateEdge), $01
+.endif
         ; X2's cold reciprocal lookup reuses the unreachable post-RET slot.
   .if BSP_RENDER_SCALE = 2
         .include "quake/PacketProjectionReciprocalROM.sgs"
@@ -661,29 +588,32 @@ ConvexInterpolateComponents:
 ; changing its hot entry. CACHE anchors at $ECE0 and includes the shared RET.
 ClipTransformPackedQ2Registers:
         cache
+ClipTransformPackedQ2RegistersNoCache:
         move    R1, R4
-        with    R1
-        sex
-        move    R2, R4
-        with    R2
+        from    R4
+        to      R2
         hib
-        with    R2
-        sex
         move    R3, R7
-        with    R3
-        sex
         with    R7
         hib
         bra     ClipTransformPackedQ2Coordinates
         nop
-        ; Preserve the retired slot after the branch delay; never executed.
-        nop
-        nop
-        nop
+        .res 23 - (* - ClipTransformPackedQ2Registers), $01
 .assert * - ClipTransformPackedQ2Registers = 23, error, "Packed Q2 adapter changed its bounded footprint"
 ; The packed transform's existing $ECE0 cache also owns these two retired
 ; padding slots. Store raw right/up before halving, then finish in its tail.
 FlyBrushDepthClassifyStore:
+.ifdef PLAYABLE_MAP_ID
+        move    R1, R0
+        movew   (R9), R1
+        inc     R9
+        inc     R9
+        move    R2, R10
+        movew   (R9), R2
+        inc     R9
+        inc     R9
+        GSU_ABSOLUTE_GOTO FlyBrushDepthClassifyStorePlanes
+.else
         lm      R1, (CLIP_RIGHT)
         movew   (R9), R1
         inc     R9
@@ -693,9 +623,14 @@ FlyBrushDepthClassifyStore:
         inc     R9
         inc     R9
         GSU_ABSOLUTE_GOTO FlyBrushDepthClassifyStorePlanes
+.endif
 .assert * - FlyBrushDepthClassifyStore <= 20, error, "Fly depth store exceeds the packed adapter padding"
+.ifdef PLAYABLE_MAP_ID
+        .res $2D16 - (* - GSU_SelectVisibility)
+.else
         .res $0176 - (* - ConvexInterpolateEdge)
 GSU_CACHE_KERNEL_END ConvexInterpolateEdge
+.endif
 
 .include "quake/VertexTransform.sgs"
 
@@ -711,6 +646,10 @@ FlyBrushDepthClassifyStorePlanes:
         inc     R9
         stw     (R9)
         inc     R9
+; Shared cached outcode classifier + packed R8 OR/AND updater inside $ED10..$EF0F.
+; Entry: R0=0, R1=CLIP_RIGHT, R2=CLIP_UP, R12=CLIP_DEPTH, R8=(AND<<8)|OR.
+; Returns via JMP R11 with INC R9 in the delay slot.
+BrushFragmentClassifyR8:
         to      R4
         from    R12
         asr
@@ -723,21 +662,18 @@ FlyBrushDepthClassifyStorePlanes:
         add     R2
         with    R6
         rol
-        with    R0
         rol
         to      R6
         from    R4
         sub     R2
         with    R6
         rol
-        with    R0
         rol
         to      R6
         from    R4
         sub     R1
         with    R6
         rol
-        with    R0
         rol
         to      R6
         from    R4
@@ -760,14 +696,71 @@ FlyBrushDepthClassifyStorePlanes:
         jmp     R11                     ; Increment in the hardware delay slot.
         inc     R9
 FlyBrushDepthClassifyStoreEnd:
-        .res 65 - (* - FlyBrushDepthClassifyStorePlanes), $01
 .assert FlyBrushDepthClassifyStoreEnd - FlyBrushDepthClassifyStorePlanes <= 65, error, "Fly depth classify/store exceeds the transform padding"
 .assert ^FlyBrushDepthClassifyStore = ^FlyBrushDepthClassifyStoreEnd, lderror, "Fly depth classify/store crosses its code bank"
 .assert .loword(FlyBrushDepthClassifyStoreEnd) <= ((.loword(ClipTransformPackedQ2Registers + 1) & $FFF0) + $0200), lderror, "Fly depth classify/store escapes the packed transform cache"
-  .if BSP_RENDER_SCALE = 2
+.ifdef BRUSH_SINGLE_BANK_STREAMS
+.assert .loword(FlyBrushDepthClassifyStoreEnd) <= ((.loword(FlyBrushDepthVertexLoopCached) & $FFF0) + GSU_CACHE_BYTES), lderror, "Fly depth classify/store escapes FlyBrushDepthVertexLoopCached window"
+.endif
+  .ifdef PACKET_DEPTH_INLINE_RIGHT
+        ; Reclaim the retired PacketDepthRight gap inside the transform cache
+        ; windows so both BrushFragmentTransformLoopCached ($ED10) and
+        ; BuildPacketViewCacheLoopCached ($ED20) run 100% cached.
+    .if .defined(PLAYABLE_BRUSH_FRAGMENT_AFFINE) && (((BSP_RENDER_SCALE = 2) && .defined(PLAYABLE_BRUSH_VERTEX_TWO_PASS_X2)) || ((BSP_RENDER_SCALE = 3) && .defined(PLAYABLE_BRUSH_VERTEX_TWO_PASS_X3) && .defined(PLAYABLE_E1M1_X3_WORLD_CLIP)))
+BrushFragmentTransformLoopCached:
+        movew   R1, (R9)
+        inc     R9
+        inc     R9
+        movew   R2, (R9)
+        inc     R9
+        inc     R9
+        movew   R3, (R9)
+        jal     ClipTransformQ2Registers
+        movew   (R9), R12
+        dec     R9
+        dec     R9
+.ifdef PLAYABLE_MAP_ID
+        move    R1, R0
+        move    R2, R10
+        movew   (R9), R2
+        dec     R9
+        dec     R9
+        movew   (R9), R1
+.else
+        lm      R2, (CLIP_UP)
+        movew   (R9), R2
+        dec     R9
+        dec     R9
+        lm      R1, (CLIP_RIGHT)
+        movew   (R9), R1
+.endif
+        link    #3
+        bra     BrushFragmentClassifyR8
+        sub     R0
+        with    R9
+        add     #9
+        from    R9
+        cmp     R13
+        bne     BrushFragmentTransformLoopCached
+        nop
+        GSU_ABSOLUTE_GOTO BrushFragmentVertexDone
+.assert .loword(*) <= ((.loword(ClipTransformQ2Registers) & $FFF0) + GSU_CACHE_BYTES), lderror, "BrushFragmentTransformLoopCached escaped ClipTransformQ2Registers cache"
+    .endif
+.include "quake/PacketViewCacheLoop.i"
+        BUILD_PACKET_VIEW_CACHE_LOOP BuildPacketViewCacheLoopCached
+.ifdef PLAYABLE_WORLD_SCREEN_CACHE
+        GSU_ABSOLUTE_GOTO BuildWorldScreenCacheLaunch
+.else
+        GSU_ABSOLUTE_GOTO BuildPacketViewCacheFinish
+.endif
+.assert .loword(*) <= ((.loword(ClipTransformVertex) & $FFF0) + GSU_CACHE_BYTES), lderror, "BuildPacketViewCacheLoopCached escaped ClipTransformVertex cache"
+  .else
+        .res 65 - (* - FlyBrushDepthClassifyStorePlanes), $01
+    .if (BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_E1M1_X3_WORLD_CLIP)
 .include "quake/PacketDepthRight.sgs"
+    .endif
   .endif
-  .repeat $2EA0 - (* - GSU_SelectVisibility)
+  .repeat $2EC0 - (* - GSU_SelectVisibility)
         nop
   .endrepeat
 GSU_CACHE_KERNEL_BEGIN ConvexProjectPolygon
@@ -799,7 +792,6 @@ ConvexProjectLoop:
         jal     ConvexProjectComponent
         nop
         iwt     R1, #BSP_VIEW_CENTER_X_Q7               ; 64 logical pixels in Q7.
-        with    R0
         add     R1
         lm      R10, (CONVEX_SCREEN_PTR)
         movew   (R10), R0
@@ -854,39 +846,35 @@ ConvexProjectDone:
         ; Pixel centers cover minY <= y*128+64 < maxY. Compute that bounded
         ; logical row interval once; CONVEX_TOP_PTR is free to hold lastY.
         lm      R0, (CONVEX_MIN_Y)
-        iwt     R1, #63
-        with    R0
+        ibt     R1, #63
         add     R1
   .repeat 7
-        with    R0
         asr
   .endrepeat
-        moves   R0, R0
         bpl     ConvexRasterFirstYPositive
         nop
-        move    R0, #0
+        sub     R0
 ConvexRasterFirstYPositive:
         move    R1, #BSP_VIEW_HEIGHT-1
         with    R1
         sub     R0
         bpl     ConvexRasterFirstYReady
         nop
-        GSU_ABSOLUTE_GOTO ConvexProjectRejected
+        bra     ConvexProjectRejected
+        nop
 ConvexRasterFirstYReady:
         sm      (CONVEX_RASTER_Y), R0
 
         lm      R0, (CONVEX_MAX_Y)
-        iwt     R1, #65
-        with    R0
+        ibt     R1, #65
         sub     R1
   .repeat 7
-        with    R0
         asr
   .endrepeat
-        moves   R0, R0
         bpl     ConvexRasterLastYPositive
         nop
-        GSU_ABSOLUTE_GOTO ConvexProjectRejected
+        bra     ConvexProjectRejected
+        nop
 ConvexRasterLastYPositive:
         move    R1, #BSP_VIEW_HEIGHT-1
         to      R2
@@ -901,19 +889,19 @@ ConvexRasterLastYReady:
         sub     R1
         bpl     ConvexRasterRowsReady
         nop
-        GSU_ABSOLUTE_GOTO ConvexProjectRejected
+        bra     ConvexProjectRejected
+        nop
 ConvexRasterRowsReady:
         sm      (CONVEX_TOP_PTR), R0
         move    R0, #1
         bra     ConvexProjectReturn
         nop
 ConvexProjectRejected:
-        move    R0, #0
+        sub     R0
 ConvexProjectReturn:
         lm      R11, (CONVEX_PROJECT_RETURN)
         ret
-        nop
-        .res $0126 - (* - ConvexProjectPolygon)
+        .res $0106 - (* - ConvexProjectPolygon)
 GSU_CACHE_KERNEL_END ConvexProjectPolygon
 
 ; R1=signed Q6 component, R2=positive Q6 depth. Return signed Q7 screen
@@ -924,6 +912,9 @@ GSU_CACHE_KERNEL_END ConvexProjectPolygon
 ConvexProjectComponent:
         move    R4, #0
 ConvexProjectComponentUnsaturated:
+.if .defined(PLAYABLE_E1M1_X3_WORLD_CLIP) && (BSP_RENDER_SCALE = 3)
+.include "quake/X3ConvexProjectComponent.i"
+.else
         move    R0, #0
         sm      (CONVEX_CUR_INSIDE), R0
         moves   R1, R1
@@ -1000,6 +991,7 @@ ConvexProjectScale:
 ConvexProjectComponentDone:
         ret
         nop
+.endif
 
   .repeat $3020 - (* - GSU_SelectVisibility)
         nop
@@ -1009,11 +1001,9 @@ GSU_CACHE_KERNEL_BEGIN ConvexRasterPolygon
 ConvexRasterRowLoop:
         lm      R0, (CONVEX_RASTER_Y)
   .repeat 7
-        with    R0
         add     R0
   .endrepeat
         iwt     R1, #64
-        with    R0
         add     R1
         sm      (CONVEX_SAMPLE_Y), R0
 
@@ -1163,7 +1153,6 @@ ConvexRasterFirstReady:
         move    R3, R0
 ConvexRasterLastReady:
         move    R0, R3
-        with    R0
         sub     R1
         bmi     ConvexRasterNextRow
         nop
@@ -1173,7 +1162,6 @@ ConvexRasterLastReady:
 ConvexRasterNextRow:
         lm      R0, (CONVEX_RASTER_Y)
         lm      R1, (CONVEX_TOP_PTR)
-        with    R0
         cmp     R1
         beq     ConvexRasterDone
         inc     R0
@@ -1193,12 +1181,10 @@ ConvexIntersectActiveEdge:
         sub     R5
         sm      (CONVEX_DIV_NUM), R1
         move    R0, R7
-        with    R0
         sub     R5
         sm      (CONVEX_DIV_DEN), R0
         sm      (CONVEX_BASE_RIGHT), R4
         move    R0, R6
-        with    R0
         sub     R4
         sm      (CONVEX_DELTA_RIGHT), R0
 
@@ -1208,7 +1194,6 @@ ConvexIntersectActiveEdge:
         move    R12, #10
         iwt     R13, #ConvexIntersectDivideLoop
 ConvexIntersectDivideLoop:
-        with    R0
         add     R0
         with    R3
         add     R3
@@ -1246,13 +1231,11 @@ GSU_DrawHLine:
         bmi     HLineDone
         nop
         move    R0, #BSP_VIEW_HEIGHT-1
-        with    R0
         sub     R2
         bmi     HLineDone
         nop
 
         move    R0, R3
-        with    R0
         sub     R1
         bpl     HLineForward
         nop
@@ -1266,7 +1249,6 @@ HLineForward:
         bmi     HLineDone
         nop
         move    R0, #BSP_VIEW_WIDTH-1
-        with    R0
         sub     R1
         bmi     HLineDone
         nop
@@ -1276,7 +1258,6 @@ HLineForward:
         move    R1, #0
 HLineLeftReady:
         move    R0, #BSP_VIEW_WIDTH-1
-        with    R0
         sub     R3
         bpl     HLineRightReady
         nop
@@ -1346,7 +1327,6 @@ ExpandColumnLoop:
         sm      (SOURCE_POINTER), R7
         lm      R0, (TILE_DESTINATION)
         move    R1, #64
-        with    R0
         add     R1
         sm      (TILE_DESTINATION), R0
         lm      R0, (COLUMNS_LEFT)
@@ -1357,7 +1337,6 @@ ExpandColumnLoop:
 
         lm      R0, (ROW_DESTINATION)
         iwt     R1, #2048
-        with    R0
         add     R1
         sm      (ROW_DESTINATION), R0
         lm      R0, (ROWS_LEFT)
@@ -1457,7 +1436,6 @@ ExpandHighPlaneRowsLoop:
 ExpandPlanePair:
         move    R0, R4
   .repeat 4
-        with    R0
         lsr
   .endrepeat
         iwt     R10, #GSU_EXPAND_NIBBLE_OFFSET
@@ -1502,15 +1480,12 @@ GSU_CACHE_KERNEL_END ExpandFrame
 ; in R2/R3.
 .macro TEXTURE_DIVIDE_Q12_STEP
         .local Next
-        with    R0
         add     R0
         with    R3
         add     R3
-        with    R0
         cmp     R2
         bcc     Next
         nop
-        with    R0
         sub     R2
         inc     R3
 Next:
@@ -1521,19 +1496,32 @@ Next:
 ; reciprocals: the latter denominator varies for every perspective sample.
 TexturePrepareDivideQ12:
         iwt     R10, #TexturePrepareDivideQ12Ready
+.ifdef PLAYABLE_EMPTY_COMPOSED
+        GSU_ABSOLUTE_GOTO TextureDivideQ12Lookup
+.else
         lm      R13, (TEXTURE_Q12_LOOKUP_ROUTINE)
         jmp     R13
         nop
+.endif
 
 TextureDivideQ12:
         move    R8, R0                  ; numerator
         move    R9, R2                  ; denominator
+.ifdef PLAYABLE_EMPTY_COMPOSED
+  .if .defined(QUAKE_CACHED_LIGHTMAP_BLOCK8) && (BSP_RENDER_SCALE = 2)
+        iwt     R10, #TextureDivideQ12LoadedCold
+  .else
+        iwt     R10, #TextureDivideQ12LoadedCached
+  .endif
+        GSU_ABSOLUTE_GOTO TextureDivideQ12Lookup
+.else
         lm      R10, (TEXTURE_Q12_LOADED_ROUTINE)
         lm      R13, (TEXTURE_Q12_LOOKUP_ROUTINE)
         jmp     R13
         nop
+.endif
         .include "BakedFaceClipLeading.sgs"
-  .repeat $32 - (* - TexturePrepareDivideQ12)
+  .repeat $30 - (* - TexturePrepareDivideQ12)
         nop
   .endrepeat
 TextureDivideQ12HotMirrorMiss:
@@ -1544,20 +1532,21 @@ TextureDivideQ12SelectBank:
         cmp     R4
         bcc     TextureDivideQ12BankReady
         nop
+        move    R12, #0
         QuakeNextQ12Bank TextureDivideQ12SelectBank, TextureDivideQ12PackedTail
 TextureDivideQ12BankReady:
         romb
-        to      R2
         from    R1
         add     R1
-        with    R2
-        add     R2
+        add     R0
         iwt     R4, #GSU_DIVIDE_Q12_RECIPROCAL_ROM_ADDRESS
-        with    R4
-        add     R2
-        GSU_SET_ROM_BUFFER_ADDRESS R4
+        to      R14                     ; gsu-lint: allow-r14-rom-buffer
+        add     R4
         BSP_ROM_LOAD_WORD R12           ; high base-2^15 limb
-        BSP_ROM_LOAD_WORD R13           ; low base-2^15 limb
+        getb                            ; low base-2^15 limb (drop dead trailing inc R14)
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        to      R13
+        getbh
         jmp     R10
         nop
 
@@ -1698,7 +1687,6 @@ TextureDivideBlockReciprocal:
         moves   R0, R0
         bpl     TextureDivideBlockMagnitudeReady
         nop
-        with    R0
         sub     R1
         move    R12, #1
 TextureDivideBlockMagnitudeReady:
@@ -1833,35 +1821,39 @@ LightmapPrepareWorldClosedGridFallback:
         GSU_ABSOLUTE_GOTO LightmapPrepareBlock
   .endif
 
+.if .defined(PLAYABLE_SWITCHED_LIGHTS)
+SwitchedGridSelectVariant:
+        iwt     R4, #.loword(SwitchedGridSelectVariantROM)
+        move    R13, #BSP_GSU_ROM2_BANK
+        from    R4
+        ljmp    R13
+        nop
+.endif
+.ifdef PLAYABLE_COMPACT_Q12_RECIPROCALS
+TextureDivideQ12UpperReturn:
+        move    R12, R2
+        move    R6, #0
+        jmp     R10
+        nop
+.endif
+
 ; Resolve the overwhelmingly common sampler once per face. The fallback
 ; retains non-power-of-two, 256-wide, and cross-bank cases.
   .repeat $364B - (* - GSU_SelectVisibility)
         nop
   .endrepeat
 TextureSelectSampleRoutine:
-        iwt     R1, #TextureSampleAbsoluteRegisters
-        sm      (TEXTURE_SAMPLE_ROUTINE), R1
-        ; Technique 4's register-fed builder leaves these four contiguous
-        ; affine-state words free for its per-face block-route table.
-        iwt     R1, #TextureLightmapSpanLoop
-        sm      (TEXTURE_STEP_S), R1
-        sm      (TEXTURE_STEP_T), R1
-        sm      (TEXTURE_REM_S), R1
-        sm      (TEXTURE_REM_T), R1
-        sm      (TEXTURE_ERR_S), R1
-        sm      (TEXTURE_ERR_T), R1
-        move    R2, #BSP_WORLD_TEXTURE_FLAG_POWER_OF_TWO_AXES | BSP_WORLD_TEXTURE_FLAG_SINGLE_BANK
-        cmp     R2
+        sub     #(BSP_WORLD_TEXTURE_FLAG_POWER_OF_TWO_AXES | BSP_WORLD_TEXTURE_FLAG_SINGLE_BANK)
         bne     TextureSelectSampleRoutineWidthMismatch
         nop
         lm      R0, (TEXTURE_WIDTH)
-.if .defined(PLAYABLE_RECTANGULAR_POT_SAMPLER) && (BSP_RENDER_SCALE = 2)
+.ifdef PLAYABLE_RECTANGULAR_POT_SAMPLER
         ; Single-bank POT materials use one of the four pinned row shifts.
-        ibt     R1, #16
-        cmp     R1
-        bcc     TextureSelectSampleRoutineWidthMismatch
-        nop
-        iwt     R1, #129
+        ; Unsigned (width - 16) < 113 matches 16 <= width <= 128 exactly and
+        ; leaves R0 in {0, 16, 48, 112} so all three shift compares use IBT.
+        sub     #15
+        dec     R0
+        ibt     R1, #113
         cmp     R1
         bcs     TextureSelectSampleRoutineWidthMismatch
         nop
@@ -1872,14 +1864,37 @@ TextureSelectSampleRoutine:
         nop
         iwt     R2, #256
         cmp     R2
-        beq     TextureSelectSampleRoutineDone
+        beq     TextureSelectSampleRoutineWidthMismatch
         nop
 .endif
-        iwt     R10, #TextureSelectPowerOfTwoStateReady
-        GSU_ABSOLUTE_GOTO TexturePreparePowerOfTwoSamplerState
-  .repeat $368A - (* - GSU_SelectVisibility)
+        bra     TexturePreparePowerOfTwoSamplerState
+        nop
+; Generated special flags and the unequal-axis sky route through one cold ROM
+; selector. Publish the generic fallback routes only on this cold mismatch path.
+TextureSelectSampleRoutineWidthMismatch:
+        iwt     R1, #TextureSampleAbsoluteRegisters
+        sm      (TEXTURE_SAMPLE_ROUTINE), R1
+        iwt     R0, #TextureLightmapSpanLoop
+        iwt     R10, #TEXTURE_STEP_S
+        move    R12, #6
+        iwt     R13, #@FallbackRouteLoop
+@FallbackRouteLoop:
+        movew   (R10), R0
+        inc     R10
+        loop
+        inc     R10
+        move    R9, #BSP_GSU_ROM2_BANK
+        iwt     R8, #.loword(SkySelectSampleRoutineROM)
+        from    R8
+        ljmp    R9
+        nop
+  .repeat ($368A - 6) - (* - GSU_SelectVisibility)
         nop
   .endrepeat
+TextureSelectPowerOfTwoPublishStepS:
+        iwt     R1, #TextureLightmapSpanLoop
+        sm      (TEXTURE_STEP_S), R1
+.assert * - GSU_SelectVisibility = $368A, error, "TextureSelectPowerOfTwoStateReady drifted from $368A"
 TextureSelectPowerOfTwoStateReady:
         iwt     R1, #TextureSampleAbsolutePowerOfTwoSingleBankRegisters
         sm      (TEXTURE_SAMPLE_ROUTINE), R1
@@ -1898,10 +1913,11 @@ TextureSelectSampleRoutineDone:
         nop
 
 ; Mask away Q4 fractions before the row contribution is shifted into place.
-; Widths 16/32/64/128 select zero through three doubles. R10 is the caller's
-; continuation so both direct and arbitrated material selectors can share it.
+; Widths 16/32/64/128 select zero through three doubles. When the POT
+; single-bank sampler and block-route table are already active, return directly
+; and bypass the T4/non-T4 route republication and ROM2 restore check.
 TexturePreparePowerOfTwoSamplerState:
-.if .defined(PLAYABLE_RECTANGULAR_POT_SAMPLER) && (BSP_RENDER_SCALE = 2)
+.ifdef PLAYABLE_RECTANGULAR_POT_SAMPLER
         lm      R1, (TEXTURE_HEIGHT_Q4)
 .else
         lm      R1, (TEXTURE_WIDTH_Q4)
@@ -1911,34 +1927,41 @@ TexturePreparePowerOfTwoSamplerState:
         dec     R1
         sm      (TEXTURE_SPAN_SHADE_Q8), R1
         iwt     R1, #TextureSamplePowerOfTwoRowShift2
-        iwt     R2, #64
+.ifdef PLAYABLE_RECTANGULAR_POT_SAMPLER
+        ibt     R2, #48
+.else
+        ibt     R2, #64
+.endif
         cmp     R2
         beq     TextureSelectSampleRowRoutineReady
         nop
         iwt     R1, #TextureSamplePowerOfTwoRowShift3
+.ifdef PLAYABLE_RECTANGULAR_POT_SAMPLER
+        ibt     R2, #112
+.else
         iwt     R2, #128
+.endif
         cmp     R2
         beq     TextureSelectSampleRowRoutineReady
         nop
         iwt     R1, #TextureSamplePowerOfTwoRowShift1
-        iwt     R2, #32
+.ifdef PLAYABLE_RECTANGULAR_POT_SAMPLER
+        ibt     R2, #16
+.else
+        ibt     R2, #32
+.endif
         cmp     R2
         beq     TextureSelectSampleRowRoutineReady
         nop
         iwt     R1, #TextureSamplePowerOfTwoRowReady
 TextureSelectSampleRowRoutineReady:
         sm      (TEXTURE_STEP_SHADE_Q8), R1
-        jmp     R10
+        lm      R0, (TEXTURE_SAMPLE_ROUTINE)
+        iwt     R1, #TextureSampleAbsolutePowerOfTwoSingleBankRegisters
+        cmp     R1
+        bne     TextureSelectPowerOfTwoPublishStepS
         nop
-
-; Generated special flags and the unequal-axis sky route through one cold ROM
-; selector. Ordinary square textures retain the bank-$70 fast path above.
-TextureSelectSampleRoutineWidthMismatch:
-        move    R9, #BSP_GSU_ROM2_BANK
-        iwt     R8, #.loword(SkySelectSampleRoutineROM)
-        from    R8
-        ljmp    R9
-        nop
+        ret
 
 ; Both possible outer owners use one stable thunk.  The ROM handler tests the
 ; command-cleared/mixed-published brush return to select the exact saved path.
@@ -1972,7 +1995,6 @@ FacesPresent:
         iwt     R10, #COMMAND+5
         move    R0, #0
         moveb   R0, (R10)
-        with    R0
         sex
         inc     R0                      ; Face byte 3=flat, byte 4=dither.
         sm      (COLOR_SKIP), R0
@@ -2005,7 +2027,6 @@ FaceTrianglesDone:
 
 FaceAdvance:
         lm      R0, (FACE_POINTER)
-        with    R0
         add     #BSP_FACE_RECORD_BYTES
         sm      (FACE_POINTER), R0
         lm      R0, (FACES_LEFT)
@@ -2019,3 +2040,4 @@ FacesDone:
         lm      R11, (RENDER_RETURN)
         ret
         nop
+        .res    8

@@ -900,11 +900,13 @@ def _pack_alias_structure(
     max_chunks: int = MAX_PHYSICAL_HALFBANKS,
     rotation_payload: bytes = b"",
     physical_halfbanks: tuple[int, ...] = STORAGE_PHYSICAL_HALFBANKS,
+    chunk_payload_bytes: int = HALFBANK_BYTES,
 ) -> _PackedAliasStructure:
     """Pack every non-pixel QBA block before bounded sprite selection."""
 
     row_directory_end = HEADER.size + len(rows) * ROW_DIRECTORY.size
-    packer = HalfbankPacker(row_directory_end, max_chunks=max_chunks, physical_halfbanks=physical_halfbanks)
+    packer = HalfbankPacker(row_directory_end, max_chunks=max_chunks, physical_halfbanks=physical_halfbanks,
+                            chunk_payload_bytes=chunk_payload_bytes)
     sprite_directory_location = packer.place(
         b"\xff" * (sprite_count * SPRITE_DIRECTORY.size), alignment=2
     )
@@ -1012,12 +1014,13 @@ def _pack_sprites_exact(
     max_chunks: int,
     rotation_payload: bytes = b"",
     physical_halfbanks: tuple[int, ...] = STORAGE_PHYSICAL_HALFBANKS,
+    chunk_payload_bytes: int = HALFBANK_BYTES,
 ) -> tuple[_PackedAliasStructure, dict[SpriteRaster, Location]]:
     """Pack every exact frame/view raster or reject the configured density."""
 
     structure = _pack_alias_structure(
         rows, static_states, len(sprites), max_chunks=max_chunks, rotation_payload=rotation_payload,
-        physical_halfbanks=physical_halfbanks,
+        physical_halfbanks=physical_halfbanks, chunk_payload_bytes=chunk_payload_bytes,
     )
     structure_bytes = structure.row_directory_end + structure.packer.payload_bytes
     locations: dict[SpriteRaster, Location] = {}
@@ -1026,7 +1029,7 @@ def _pack_sprites_exact(
         location = structure.packer.try_place_compact(payload.pixels, alignment=2)
         if location is None:
             required = sum(map(len, payloads))
-            capacity = max_chunks * HALFBANK_BYTES
+            capacity = max_chunks * chunk_payload_bytes
             raise ValueError(
                 "exact alias sprites do not fit the configured density: "
                 f"{len(sprites)} variants need {required} unique pixel bytes "

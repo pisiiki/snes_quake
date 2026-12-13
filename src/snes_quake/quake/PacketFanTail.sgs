@@ -1,5 +1,38 @@
 ; First, second, and previous vertices share the unchanged fan state.
-; The cached X2 fan keeps this tail in the projection lookup cache.
+; The cached fan keeps this tail in the projection lookup cache.
+.if PACKET_SELECTOR_FAN_CACHE && .defined(PLAYABLE_MAP_ID)
+PacketFanFirst:
+        sm      (PACKET_FAN_X0), R6
+        sm      (PACKET_FAN_Y0), R7
+        move    R13, R5
+        bra     PacketFanNext
+        nop
+PacketFanSecond:
+PacketFanAdvancePrevious:
+        ; R13 bits: 0=v0 valid, 1=prev valid, 2=any v>=1 valid (R13==7 iff v0 & prev).
+        sm      (PACKET_FAN_X1), R6
+        sm      (PACKET_FAN_Y1), R7
+        with    R13
+        and     #5
+        dec     R5
+        bmi     PacketFanNext
+        nop
+        with    R13
+        or      #6
+PacketFanNext:
+        dec     R12
+        beq     PacketFaceOffscreen
+        inc     R8
+        ; Seen vertices leave ROMB/R14 on the index stream; stay on it unless
+        ; projection clobbered R14 (set to 0) or R14 wrapped across $4000.
+        moves   R0, R14
+        bmi     PacketReadNextIndex
+        inc     R9
+        bra     PacketLoadProjectedWorldVertexBody
+        nop
+PacketFaceOffscreen:
+        GSU_ABSOLUTE_GOTO PacketNearStraddlerKeepCache
+.else
 PacketFanFirst:
         lm      R0, (PACKET_PROJ_X)
         sm      (PACKET_FAN_X0), R0
@@ -10,38 +43,20 @@ PacketFanFirst:
         bra     PacketFanNext
         nop
 PacketFanSecond:
-        lm      R0, (PACKET_PROJ_X)
-        sm      (PACKET_FAN_X1), R0
-        lm      R0, (PACKET_PROJ_Y)
-        sm      (PACKET_FAN_Y1), R0
-        lm      R0, (PACKET_PROJ_VALID)
-        moves   R0, R0
-        beq     PacketFanNext
-        nop
-        lm      R0, (PACKET_FAN_VALID)
-        with    R0
-        or      #2
-        sm      (PACKET_FAN_VALID), R0
-        bra     PacketFanNext
-        nop
 PacketFanAdvancePrevious:
+        ; PACKET_FAN_VALID only uses bits 0..1; clearing bit 1 via AND #1 is
+        ; exact for both the second vertex (bit 1 already 0) and later vertices.
         lm      R0, (PACKET_PROJ_X)
         sm      (PACKET_FAN_X1), R0
         lm      R0, (PACKET_PROJ_Y)
         sm      (PACKET_FAN_Y1), R0
-        lm      R0, (PACKET_FAN_VALID)
-        iwt     R2, #$FFFD
-        with    R0
-        and     R2
-        move    R1, R0
-        lm      R0, (PACKET_PROJ_VALID)
-        moves   R0, R0
-        beq     PacketFanStoreValidity
-        nop
+        lm      R1, (PACKET_FAN_VALID)
         with    R1
-        or      #2
-PacketFanStoreValidity:
-        sm      (PACKET_FAN_VALID), R1
+        and     #1
+        lm      R0, (PACKET_PROJ_VALID)
+        add     R0
+        or      R1
+        sm      (PACKET_FAN_VALID), R0
 PacketFanNext:
         lm      R0, (PACKET_INDEX_CURSOR)
         inc     R0
@@ -50,18 +65,17 @@ PacketFanNext:
         inc     R0
         sm      (PACKET_FAN_ORDINAL), R0
         lm      R1, (PACKET_FACE_VERTICES)
-        with    R0
         cmp     R1
+  .if PACKET_SELECTOR_FAN_CACHE
+        bne     PacketProjectFaceLoopCached
+        nop
+PacketFaceOffscreen:
+        GSU_ABSOLUTE_GOTO PacketNearStraddlerKeepCache
+  .else
         beq     PacketFaceOffscreen
         nop
-.if .defined(PLAYABLE_SELECTOR_FAN_CACHE) && .defined(PLAYABLE_WORLD_AFFINE_UV) && (BSP_RENDER_SCALE = 2)
-        GSU_ABSOLUTE_GOTO PacketProjectFaceLoopCached
-.else
         PACKET_FAN_NEXT_LEGACY
-.endif
 PacketFaceOffscreen:
-.if .defined(PLAYABLE_SELECTOR_FAN_CACHE) && .defined(PLAYABLE_WORLD_AFFINE_UV) && (BSP_RENDER_SCALE = 2)
-        GSU_ABSOLUTE_GOTO PacketNearStraddlerKeepCache
-.else
         GSU_ABSOLUTE_GOTO PacketNearStraddler
+  .endif
 .endif

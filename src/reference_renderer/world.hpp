@@ -482,6 +482,7 @@ struct SourceWorld
     int face_count{};
     int drawable_faces{};
     int packed_vertex_fraction_bits{};
+    bool start_baked_world_general_raster{};
     std::array<double, kTextureFamilyCount> texture_family_hues{};
     std::array<Rgb, 16> live_material_palette{};
     std::array<Rgb, 256> source_palette{};

@@ -123,6 +123,7 @@ def rasterize(model: MdlModel, frame_index: int, *, playable: bool = False) -> P
     view_height = PLAYABLE_WEAPON_HEIGHT if playable else HEIGHT
     x_focal = STOCK_X_FOCAL * WIDTH / STOCK_VIEW_WIDTH if playable else FOCAL
     y_focal = STOCK_Y_FOCAL * view_height / STOCK_VIEW_HEIGHT if playable else FOCAL
+    center_x, center_y = (WIDTH - 1) / 2, (view_height - 1) / 2
     mount_height = 1 if playable else 2
     points = [
         (x - 1 / 32, -y + 1 / 32, -z - mount_height + 1 / 32)
@@ -136,7 +137,7 @@ def rasterize(model: MdlModel, frame_index: int, *, playable: bool = False) -> P
             s = uv.s + (width // 2 if uv.on_seam and not triangle.faces_front else 0)
             vertices.append((*points[index], s, uv.t))
         projected = [
-            ((WIDTH - 1) / 2 + x_focal * x / z, (view_height - 1) / 2 + y_focal * y / z, 1 / z, s, t)
+            (center_x + x_focal * x / z, center_y + y_focal * y / z, 1 / z, s, t)
             for z, x, y, s, t in clip_near(vertices)
         ]
         for index in range(2, len(projected)):
@@ -332,13 +333,37 @@ def live_pixels(model, frame, colors, *, playable=False):
 
 
 def live_axe_pixels(pixels):
-    # Keep the stock axe crop in the lower right. The smaller view sprite
-    # fits the START compositor's 176-row undo buffer at every swing pose.
+    # The standalone compositor uses its original small lower-right axe.
     x0, y0 = WIDTH - 1, 99
     source_x = [x0 + round((x - x0) * 8 / 5) for x in range(WIDTH)]
     source_y = [y0 + round((y - y0) * 8 / 5) for y in range(y0 + 1)]
     return {(x, y): pixels[sx, sy] for y, sy in enumerate(source_y)
             for x, sx in enumerate(source_x) if (sx, sy) in pixels}
+
+
+# Keep the stock vertical framing and viewport clipping. Compress the two
+# widest swings around the right edge and the center of the grip, respectively.
+AXE_HORIZONTAL_FIT = (
+    (63.5, 0.85), (127, 0.525), (90, 0.425), (63.5, 1), (63.5, 1),
+    (0, 0.46), (0, 0.6), (63.5, 1), (63.5, 0.72),
+)
+AXE_MISSING_OBJ_COLORS = {25: 118, 115: 98}
+# Near matches in fewer OBJ palettes save overlapping tiles in the wide windup swings.
+AXE_FIRST_SWING_COLORS = {
+    16: 142, 17: 142, 18: 114, 19: 114, 20: 114, 21: 22, 116: 22, 141: 1,
+    168: 120, 169: 119, 170: 118, 171: 22, 172: 22, 173: 114, 174: 1, 175: 142,
+}
+
+
+def playable_axe_pixels(pixels: Pixels, frame: int) -> Pixels:
+    anchor, width_scale = AXE_HORIZONTAL_FIT[frame]
+    columns = [round(anchor + (x - anchor) / width_scale) for x in range(WIDTH)]
+    colors = AXE_MISSING_OBJ_COLORS
+    if frame in (1, 5):
+        colors = colors | AXE_FIRST_SWING_COLORS
+    return {(x, y): colors.get(color, color)
+            for y in range(BOB_LIMIT, PLAYABLE_WEAPON_HEIGHT + BOB_LIMIT)
+            for x, source in enumerate(columns) if (color := pixels.get((source, y))) is not None}
 
 
 def build_live_outputs(pak: PakArchive, sequence, *, axe_sequence=(), playable=False, nailgun=False):
@@ -358,12 +383,13 @@ def build_live_outputs(pak: PakArchive, sequence, *, axe_sequence=(), playable=F
     if axe_sequence:
         axe_bytes = pak.read(AXE_MODEL)
         axe_model = parse_mdl(axe_bytes)
-        axe_frames = sorted({frame for _, frame in axe_sequence})
+        axe_frames = list(range(len(axe_model.frames))) if playable else sorted({frame for _, frame in axe_sequence})
         axe_ids = {frame: len(art) + index + 1 for index, frame in enumerate(axe_frames)}
         axe = bytes(axe_ids[frame] for i, (start, frame) in enumerate(axe_sequence)
                     for _ in range(start, axe_sequence[i+1][0] if i+1 < len(axe_sequence) else start+1))
-        art.extend((AXE_MODEL, frame, live_axe_pixels(live_pixels(axe_model, frame, colors)))
-                   for frame in axe_frames)
+        for frame in axe_frames:
+            pixels = live_pixels(axe_model, frame, colors, playable=playable)
+            art.append((AXE_MODEL, frame, playable_axe_pixels(pixels, frame) if playable else live_axe_pixels(pixels)))
     nail_idle = 0
     if nailgun:
         nail_model = parse_mdl(pak.read("progs/v_nail.mdl"))
@@ -397,7 +423,7 @@ def build_live_outputs(pak: PakArchive, sequence, *, axe_sequence=(), playable=F
         records.append(dict(id=frame_id, model=name, animationFrame=frame,
                             flash=entries[-1][3],
                             visiblePixels=sum(y < height for _, y in pixels), rowCount=counts[BOB_LIMIT]))
-    if len(chunks) > (1 if playable else 2):
+    if len(chunks) > 2:
         raise ValueError("live weapon sprite rows exceed the configured FX3 ROM banks")
     data = b"".join(chunks)
     report = dict(schema="quake-live-x2-weapon-v1", model=LIVE_MODEL,

@@ -1,0 +1,20 @@
+SwitchedGridSelectAlternate:
+        ; A tagged descriptor starts with the original pointer and lamp mask.
+        ; The mask high bit selects a multi-state record after the header.
+        BSP_ROM_LOAD_BYTE R6
+        BSP_ROM_LOAD_WORD R4
+        BSP_ROM_LOAD_BYTE R5
+        lm      R0, (GSU_SWITCHED_GRID_MASK_OFFSET)
+        and     R5
+        bne     SwitchedGridAlternateOrChecked
+        nop
+        move    R7, R6
+        GSU_SET_ROM_BUFFER_ADDRESS R4
+SwitchedGridAlternateReady:
+        GSU_ABSOLUTE_GOTO TextureLoadFaceLightmapCache
+SwitchedGridAlternateOrChecked:
+        with    R5                      ; Keep the selected mask in R0.
+        sex
+        bpl     SwitchedGridAlternateReady
+        nop
+        GSU_ABSOLUTE_GOTO SwitchedGridSelectVariant

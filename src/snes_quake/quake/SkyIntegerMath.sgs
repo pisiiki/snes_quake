@@ -18,7 +18,6 @@ SkySquareValue48:
 
         move    R0, R8
         move    R6, R8
-        with    R0
         lmult
         sm      (SKY_SQUARE_LO), R4
         sm      (SKY_SQUARE_MID), R0
@@ -27,7 +26,6 @@ SkySquareValue48:
 
         move    R0, R8
         move    R6, R2
-        with    R0
         lmult
         lm      R1, (SKY_SQUARE_MID)
         with    R1
@@ -40,7 +38,6 @@ SkySquareValue48:
 
         move    R0, R2
         move    R6, R2
-        with    R0
         lmult
         move    R1, R4
         ; Only low product bits 1..0 reach the middle word after <<30.
@@ -60,11 +57,9 @@ SkySquareValue48:
         lsr
   .endrepeat
         lm      R0, (SKY_SQUARE_MID)
-        with    R0
         add     R1
         sm      (SKY_SQUARE_MID), R0
         lm      R0, (SKY_SQUARE_HI)
-        with    R0
         adc     R2
         sm      (SKY_SQUARE_HI), R0
         lm      R11, (SKY_SQUARE_RETURN)
@@ -78,17 +73,14 @@ SkyAccumulateSquares48:
         nop
         lm      R0, (SKY_SUM_LO)
         lm      R1, (SKY_SQUARE_LO)
-        with    R0
         add     R1
         sm      (SKY_SUM_LO), R0
         lm      R0, (SKY_SUM_MID)
         lm      R1, (SKY_SQUARE_MID)
-        with    R0
         adc     R1
         sm      (SKY_SUM_MID), R0
         lm      R0, (SKY_SUM_HI)
         lm      R1, (SKY_SQUARE_HI)
-        with    R0
         adc     R1
         sm      (SKY_SUM_HI), R0
         lm      R11, (SKY_ACCUM_RETURN)
@@ -262,7 +254,6 @@ SkyFloorIsqrt48:
         move    R12, #1
 .if BSP_RENDER_SCALE = 3
         move    R0, R8
-        with    R0
         and     #4
         beq     @TopRootOne
         nop
@@ -363,7 +354,6 @@ SkyFloorIsqrt48:
         with    R5
         adc     R13
         move    R0, R12
-        with    R0
         and     #1
         inc     R0
         with    R4
@@ -425,14 +415,12 @@ SkyUnsignedDivide48By32:
         rol
 
         move    R0, R9
-        with    R0
         cmp     R3
         bcc     @DivideNext
         nop
         bne     @SubtractDenominator
         nop
         move    R0, R8
-        with    R0
         cmp     R2
         bcc     @DivideNext
         nop
@@ -497,13 +485,11 @@ SkySignedQuotient:
         and     R1
         move    R0, R8
         iwt     R6, #BSP_SKY_PROJECTION_SCALE
-        with    R0
         lmult
         move    R8, R4
         move    R9, R0
         move    R0, R2
         iwt     R6, #BSP_SKY_PROJECTION_SCALE
-        with    R0
         lmult
         move    R1, R4
         move    R2, R4
@@ -596,7 +582,6 @@ SkyProjectEndpoint:
         lm      R1, (SKY_QUOTIENT_HI)
         lm      R2, (SKY_PHASE_LO)
         lm      R3, (SKY_PHASE_HI)
-        with    R0
         add     R2
         with    R1
         adc     R3
@@ -613,7 +598,6 @@ SkyProjectEndpoint:
         lm      R1, (SKY_QUOTIENT_HI)
         lm      R2, (SKY_PHASE_LO)
         lm      R3, (SKY_PHASE_HI)
-        with    R0
         add     R2
         with    R1
         adc     R3

@@ -35,7 +35,9 @@ def cover_fire(trace, spawn, program, models, archive):
         result["double" if shells > 1 else "single"] = dict(pellets=pellets, shellCost=cost, sound=sound)
     # Ordinary shell boxes call W_BestWeapon and W_SetCurrentAmmo even while
     # the player holds another gun. Keep those post-pickup branches too.
-    for weapon, items in ((1, 4099), (2, 4099), (4, 4103)):
+    # Cover the nailgun both with and without an owned Super Shotgun, which
+    # otherwise wins the stock best-weapon check and hides the nailgun return.
+    for weapon, items in ((1, 4099), (2, 4099), (4, 4103), (4, 4101)):
         vm = GruntReference(program, models, archive, None)
         vm.s.update(spawn.s)
         vm.e[0] = spawn.e[0].copy()
@@ -43,8 +45,8 @@ def cover_fire(trace, spawn, program, models, archive):
         vm.add(1, {"classname": "player", "health": 100, "flags": 8, "items": items, "weapon": weapon,
                    "ammo_shells": 5, "ammo_nails": 8, "currentammo": 8 if weapon == 4 else 5})
         vm.event(4, "touch", 1)
-        if vm.get(1, "ammo_shells") != 25:
-            raise ValueError("stock shell pickup with the Super Shotgun changed")
+        if vm.get(1, "ammo_shells") != 25 or vm.get(1, "weapon") != weapon:
+            raise ValueError("stock shell pickup or retained weapon changed")
         trace.pcs.update(vm.pcs)
         trace.stats.update(vm.stats)
     return dict(**result, viewSequence=sequence, cooldownSeconds=0.7)

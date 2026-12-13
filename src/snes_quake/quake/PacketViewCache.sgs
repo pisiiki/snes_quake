@@ -5,50 +5,147 @@ PACKET_VIEW_CACHE_RECORD_BYTES = 8
 .assert PACKET_VIEW_CACHE + PACKET_VERTEX_CAPACITY * PACKET_VIEW_CACHE_RECORD_BYTES <= GSU_BRUSH_LEAF_HEADS_OFFSET, error, "Packet view cache overlaps brush state"
 
 BuildPacketViewCache:
-        sm      (TEXTURE_FACE_RETURN), R11
-        lm      R0, (GSU_TELEMETRY_PACKET_VERTEX_COUNT)
-        sm      (CONVEX_EDGE_COUNT), R0
+.if .defined(PLAYABLE_MAP_ID) && !(.defined(PLAYABLE_PACKET_VIEW_REUSE) && (BSP_RENDER_SCALE = 2))
+        lm      R0, (GSU_PACKET_VIEW_CACHE_VALID_OFFSET)
         moves   R0, R0
+        beq     @BuildViewCache
+        nop
+        ret
+        nop
+@BuildViewCache:
+        move    R0, #1
+        sm      (GSU_PACKET_VIEW_CACHE_VALID_OFFSET), R0
+.endif
+        sm      (TEXTURE_FACE_RETURN), R11
+        lm      R9, (GSU_TELEMETRY_PACKET_VERTEX_COUNT)
+        sm      (CONVEX_EDGE_COUNT), R9
+        moves   R9, R9
         beq     BuildPacketViewCacheDone
         nop
-        move    R0, #0
-        sm      (CLIP_VERTEX_INDEX), R0
-        iwt     R0, #PACKET_VIEW_CACHE
-        sm      (CONVEX_OUTPUT_CURSOR), R0
+        move    R13, #0
+        sm      (CLIP_VERTEX_INDEX), R13
+        iwt     R8, #PACKET_VIEW_CACHE
+.ifdef PACKET_DEPTH_INLINE_RIGHT
+        GSU_ABSOLUTE_GOTO BuildPacketViewCacheLoopCached
+BuildPacketViewCacheFinish:
+.else
 BuildPacketViewCacheLoop:
         jal     ClipTransformVertex
+.ifdef PLAYABLE_MAP_ID
+        sm      (CLIP_RIGHT), R0
+        sm      (CLIP_UP), R10
+.endif
+        ; ClipTransformVertex leaves CLIP_DEPTH in R12 and preserves R8/R9/R13.
+        ; Fuse outcode classification with PACKET_VIEW_CACHE writes to avoid
+        ; reloading CLIP_RIGHT/UP/DEPTH or spilling loop state to RAM.
+        move    R0, #0
+        from    R12
+        to      R4
+        asr
+        lm      R5, (CLIP_RIGHT)
+        movew   (R8), R5
+        inc     R8
+        inc     R8
+        with    R5
+        asr
+        from    R4
+        to      R6
+        add     R5
+        bpl     @Plane0Inside
         nop
-        BSP_CLASSIFY_CLIP_OUTCODE PacketClipRightScale, PacketClipUpScale
-        move    R7, R0
-        lm      R10, (CONVEX_OUTPUT_CURSOR)
-        lm      R0, (CLIP_RIGHT)
-        movew   (R10), R0
-        inc     R10
-        inc     R10
-        lm      R0, (CLIP_UP)
-        movew   (R10), R0
-        inc     R10
-        inc     R10
-        lm      R0, (CLIP_DEPTH)
-        movew   (R10), R0
-        inc     R10
-        inc     R10
-        movew   (R10), R7
-        inc     R10
-        inc     R10
-        sm      (CONVEX_OUTPUT_CURSOR), R10
-        lm      R0, (CLIP_VERTEX_INDEX)
-        inc     R0
-        sm      (CLIP_VERTEX_INDEX), R0
-        lm      R0, (CONVEX_EDGE_COUNT)
-        dec     R0
-        sm      (CONVEX_EDGE_COUNT), R0
+        or      #1
+@Plane0Inside:
+        from    R4
+        to      R6
+        sub     R5
+        bpl     @Plane1Inside
+        nop
+        or      #2
+@Plane1Inside:
+        lm      R5, (CLIP_UP)
+        movew   (R8), R5
+        inc     R8
+        inc     R8
+        with    R5
+        asr
+        from    R4
+        to      R6
+        sub     R5
+        bpl     @Plane2Inside
+        nop
+        or      #4
+@Plane2Inside:
+        from    R4
+        to      R6
+        add     R5
+        bpl     @Plane3Inside
+        nop
+        or      #8
+@Plane3Inside:
+        movew   (R8), R12
+        inc     R8
+        inc     R8
+        movew   (R8), R0
+        inc     R8
+        inc     R8
+        inc     R13
+        sm      (CLIP_VERTEX_INDEX), R13
+        dec     R9
         bne     BuildPacketViewCacheLoop
         nop
+.endif
+        sm      (CONVEX_OUTPUT_CURSOR), R8
+        sm      (CONVEX_EDGE_COUNT), R9
 BuildPacketViewCacheDone:
         lm      R11, (TEXTURE_FACE_RETURN)
         ret
         nop
+.if .defined(PACKET_DEPTH_INLINE_RIGHT) && .defined(BSP_WORLD_LIGHTMAP_CLOSED_GRID_PROVEN)
+  .if BSP_WORLD_LIGHTMAP_CLOSED_GRID_PROVEN
+; Buffered replay for fixed-T4 faces with READ_PTR != 0 and WORLD_PROOF == 0.
+; Consumes precomputed TEXTURE_REPLAY_BOUNDS and buffered endpoints directly,
+; bypassing ReplayRows Q7 conversion and unused ReplayCoordinates setup.
+T4ReplayBufferedUnproven:
+        iwt     R0, #T4ReplayBufferedUnprovenNext
+        sm      (TEXTURE_SPAN_RETURN), R0
+        lm      R2, (CONVEX_RASTER_Y)
+        lm      R4, (TEXTURE_LIGHTMAP_FAST_ROUTINE)
+T4ReplayBufferedUnprovenScan:
+        movew   R1, (R10)
+        inc     R10
+        inc     R10
+        movew   R3, (R10)
+        inc     R10
+        inc     R10
+        from    R3
+        sub     R1
+        bmi     T4ReplayBufferedUnprovenEmpty
+        nop
+        sm      (CONVEX_FORWARD_PTR), R10
+        sm      (CONVEX_RASTER_Y), R2
+        sm      (TEXTURE_LIGHTMAP_FAST_ROUTINE), R4
+        sub     R0
+        sm      (LIGHTMAP_BLOCK_FAST), R0
+        sm      (TEXTURE_SPAN_X), R1
+        sm      (TEXTURE_SPAN_END_X), R3
+        iwt     R10, #GSU_TEXTURE_COORD_MAP_OFFSET
+        with    R10
+        add     R2
+        moveb   R0, (R10)
+        sm      (TEXTURE_PLOT_Y), R0
+        GSU_ABSOLUTE_GOTO TexturePerspectiveReciprocalReady
+T4ReplayBufferedUnprovenNext:
+        lm      R2, (CONVEX_RASTER_Y)
+        lm      R10, (CONVEX_FORWARD_PTR)
+        lm      R4, (TEXTURE_LIGHTMAP_FAST_ROUTINE)
+T4ReplayBufferedUnprovenEmpty:
+        dec     R4
+        bne     T4ReplayBufferedUnprovenScan
+        inc     R2
+        GSU_ABSOLUTE_GOTO T4ReplayBufferedExit
+  .endif
+.endif
+        .res $8A - (* - BuildPacketViewCache), $01
 
 LoadPacketViewVertex:
         lm      R0, (CLIP_VERTEX_INDEX)

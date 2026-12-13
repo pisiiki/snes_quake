@@ -1707,6 +1707,11 @@ def world_table_include(info: dict[str, object]) -> bytes:
         f"BSP_WORLD_SHADING_BYTES = {info['shading_bytes']}",
         f"BSP_WORLD_SHADING_GSU_ROM_BANK = {WORLD_SHADING_GSU_ROM_BANK}",
         f"BSP_WORLD_TEXTURE_COUNT = {info['texture_count']}",
+        *(f"BSP_WORLD_SLIPGATE_FRAME_{frame} = {texture_id}"
+          for frame, texture_id in enumerate(info.get("slipgate_texture_ids", ()))),
+        *([".ifndef GSU_DIVIDE_Q12_RECIPROCAL_FIRST_ROM_BANK",
+           f"GSU_DIVIDE_Q12_RECIPROCAL_FIRST_ROM_BANK = {info['reciprocal_first_bank']}",
+           ".endif"] if info.get('reciprocal_first_bank', 38) != 38 else []),
         f"BSP_WORLD_TEXTURE_COORD_RECORD_BYTES = {TEXTURE_COORD_RECORD_BYTES}",
         f"BSP_WORLD_TEXTURE_COORD_BYTES = {info['texture_coordinate_bytes']}",
         f"BSP_WORLD_TEXTURE_COORD_0_BYTES = {info['texture_coordinate_0_bytes']}",

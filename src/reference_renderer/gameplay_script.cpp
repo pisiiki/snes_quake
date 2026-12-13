@@ -1,4 +1,5 @@
 #include "gameplay_script.hpp"
+#include <unordered_set>
 
 namespace quake_bsp_reference {
 namespace {
@@ -157,6 +158,7 @@ Json gameplay_snapshot_json(const GameplayRenderSnapshot& snapshot)
               snapshot.native_camera.pitch}
          )},
         {"eyeQ4", snapshot.eye_q4},
+        {"deathView", snapshot.death_view},
         {"nativeCameraQ2", snapshot.native_camera.position_q2()},
         {"sourceCamera",
          {{"origin",
@@ -187,14 +189,19 @@ Json gameplay_snapshot_json(const GameplayRenderSnapshot& snapshot)
 
 Json run_gameplay_script(GameplaySession& session, const Json& script, const GameplayCapture& capture)
 {
-    require_fields(script, {"schema", "initialMap", "steps", "queuedInput", "initialRenderTechnique", "initialRenderScale", "pickupStorePhases",
-                            "intermissionClockPhases"}, "gameplay script");
+    require_fields(script, {"schema", "initialMap", "initialSkill", "steps", "queuedInput", "initialRenderTechnique", "initialRenderScale", "pickupStorePhases",
+                            "intermissionClockPhases", "intermissionPresentationPhases", "compactServicePhases"}, "gameplay script");
+    const bool compact_phases = script.value("compactServicePhases", false);
     const bool observe_pickup_stores = script.value("pickupStorePhases", false);
     const bool observe_intermission_clock = script.value("intermissionClockPhases", false);
+    const bool observe_intermission_display = script.value("intermissionPresentationPhases", false);
     if (script.value("schema", "") != "quake-gameplay-script-v1")
         fail("unsupported gameplay script schema");
+    if (script.contains("initialSkill") && (!script.contains("initialMap") ||
+        !script.at("initialSkill").is_number_integer() || script.at("initialSkill") < 0 || script.at("initialSkill") > 3))
+        fail("initialSkill requires an initial map and difficulty 0..3");
     if (script.contains("initialMap"))
-        session.reset(script.at("initialMap").get<std::string>());
+        session.reset(script.at("initialMap").get<std::string>(), script.value("initialSkill", std::uint8_t{1}));
     if (script.contains("queuedInput"))
         session.use_queued_input(script.at("queuedInput").get<bool>());
     if (script.contains("initialRenderScale"))
@@ -214,7 +221,7 @@ Json run_gameplay_script(GameplaySession& session, const Json& script, const Gam
     if (!script.contains("steps") || !script.at("steps").is_array())
         fail("gameplay script requires a steps array");
     Json rows = Json::array();
-    std::vector<std::string> labels;
+    std::unordered_set<std::string> labels;
     std::optional<std::pair<std::string, GameplayRenderSnapshot>> frozen_world;
     std::map<std::string, GameplayRenderSnapshot> awaiting_display;
     std::map<std::string, GameplayPaletteSample> palette_samples;
@@ -229,6 +236,7 @@ Json run_gameplay_script(GameplaySession& session, const Json& script, const Gam
              "op",
              "ticks",
              "input",
+             "tapeSamples",
              "map",
              "skill",
              "capture",
@@ -274,13 +282,20 @@ Json run_gameplay_script(GameplaySession& session, const Json& script, const Gam
         if (step.contains("previousVideoSurfaceClocks") &&
             (!observe_world || previous_video_clocks.is_null() || previous_clocks.empty()))
             fail("previous video surface clocks require a frozen world and an earlier replayed VBlank");
-        if (label.empty() || label.size() > 160 || std::ranges::find(labels, label) != labels.end())
+        if (label.empty() || label.size() > 160 || !labels.insert(label).second)
             fail("gameplay step labels must be nonempty and unique (maximum160bytes)");
-        labels.push_back(label);
         const auto ticks =
             tick_count(step, op == "reset" || op == "snapshot" || op == "fixture" || op == "servicePhase" ? 0U : 1U);
         const auto input_json = step.value("input", Json::object());
         const auto input = gameplay_input_from_json(input_json);
+        std::vector<GameplayInput> samples;
+        if (step.contains("tapeSamples"))
+        {
+            if (op != "video" || ticks != 1 || input != GameplayInput{} || !step.at("tapeSamples").is_array())
+                fail("tape samples require one neutral physical video tick");
+            for (const auto& raw : step.at("tapeSamples"))
+                samples.push_back(gameplay_input_from_json(raw));
+        }
         std::optional<RenderCameraOverride> render_camera;
         if (step.contains("renderCamera"))
         {
@@ -330,7 +345,9 @@ Json run_gameplay_script(GameplaySession& session, const Json& script, const Gam
             observed_phase = expected_phase == "service.begin" ? session.begin_service() : session.resume_service();
             // Legacy captures omit the within-service reads and stores.
             while ((!observe_pickup_stores && observed_phase.starts_with("pickup.")) ||
-                   (!observe_intermission_clock && observed_phase.starts_with("intermission.")))
+                   (!observe_intermission_clock && (observed_phase == "intermission.arm" ||
+                                                    observed_phase == "intermission.clock")) ||
+                   (!observe_intermission_display && observed_phase == "intermission.show"))
                 observed_phase = session.resume_service();
             if (observed_phase != expected_phase)
                 fail("gameplay service phase diverged at " + label + ": expected " + expected_phase + ", observed " +
@@ -408,7 +425,9 @@ Json run_gameplay_script(GameplaySession& session, const Json& script, const Gam
                 fail("gameplay service uses the already latched input");
             for (unsigned tick = 0; tick < ticks; ++tick)
             {
-                if (op != "service")
+                if (step.contains("tapeSamples"))
+                    session.tape_video_tick(samples);
+                else if (op != "service")
                     session.video_tick(input);
                 if (op != "video")
                     services += session.service_tick() ? 1U : 0U;
@@ -417,6 +436,8 @@ Json run_gameplay_script(GameplaySession& session, const Json& script, const Gam
         else
             fail("unknown gameplay operation " + op);
         Json result{{"label", label}, {"op", op}, {"ticks", ticks}, {"input", input_json}, {"services", services}};
+        if (step.contains("tapeSamples"))
+            result["tapeSamples"] = step.at("tapeSamples");
         if (op == "snapshot" || capture_requested || record_palette)
         {
             const auto physics_before =
@@ -514,6 +535,7 @@ Json run_gameplay_script(GameplaySession& session, const Json& script, const Gam
                 if (frame.empty() || frame.mapped().map != snapshot.map)
                     fail("presentFrame does not name a completed frame on this map");
                 auto& displayed = frame.mapped();
+                displayed.present_hide_weapon_obj = snapshot.intermission_stats.has_value();
                 displayed.pickup_bonus_ticks = snapshot.pickup_bonus_ticks;
                 displayed.eye_contents = snapshot.eye_contents;
                 displayed.damage_tint = snapshot.damage_tint;
@@ -547,6 +569,16 @@ Json run_gameplay_script(GameplaySession& session, const Json& script, const Gam
             if (physics_before && session.state() != *physics_before)
                 fail("render-only override changed gameplay state during snapshot capture");
         }
+        if (!observed_phase.empty())
+            result["servicePhase"] = observed_phase;
+        // Stock playback observes intermediate service stops for event order.
+        // Always retain state for completed steps, map transitions and captures.
+        if (compact_phases && op == "servicePhase" && observed_phase != "service.end" &&
+            !capture_requested && !record_palette && session.map_name() == clock_map)
+        {
+            rows.push_back(std::move(result));
+            continue;
+        }
         result["state"] = session.state();
         const auto& map = result["state"].at("map").get_ref<const std::string&>();
         if (map != clock_map)
@@ -563,8 +595,6 @@ Json run_gameplay_script(GameplaySession& session, const Json& script, const Gam
             previous_video_clocks = std::move(video_clocks);
             video_clocks = result["state"].at("surfaceClock");
         }
-        if (!observed_phase.empty())
-            result["servicePhase"] = observed_phase;
         rows.push_back(std::move(result));
         // The full-state boundary was captured above. Release only its final
         // return, so a following begin cannot inherit an abandoned worker.

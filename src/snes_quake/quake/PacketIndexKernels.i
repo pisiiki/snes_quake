@@ -30,7 +30,9 @@ IndexBankReady:
 ; Preserve all installed entry addresses while bypassing three redundant
 ; short RAM reads in X2. X3 retains its exact former instruction stream.
 .macro BSP_PACKET_REUSE_SOURCE_INDEX
-  .if BSP_RENDER_SCALE = 2
+  .ifdef PLAYABLE_MAP_ID
+        .assert (PACKET_SOURCE_INDEX <= $01FE) && ((PACKET_SOURCE_INDEX & 1) = 0), error, "Source index no longer uses short even LMS"
+  .elseif BSP_RENDER_SCALE = 2
         .assert (PACKET_SOURCE_INDEX <= $01FE) && ((PACKET_SOURCE_INDEX & 1) = 0), error, "Source index no longer uses short even LMS"
         .res 3, $01
   .else
@@ -49,7 +51,9 @@ IndexBankReady:
 .endmacro
 
 .macro BSP_PACKET_REUSE_FIRST_X
-  .if BSP_RENDER_SCALE = 2
+  .ifdef PLAYABLE_MAP_ID
+        .assert (PACKET_FAN_X0 <= $01FE) && ((PACKET_FAN_X0 & 1) = 0), error, "Reload no longer uses short even LMS"
+  .elseif BSP_RENDER_SCALE = 2
         .assert (PACKET_FAN_X0 <= $01FE) && ((PACKET_FAN_X0 & 1) = 0), error, "Reload no longer uses short even LMS"
         .res 3, $01
   .else

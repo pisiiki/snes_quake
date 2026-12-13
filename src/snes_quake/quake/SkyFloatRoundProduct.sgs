@@ -33,7 +33,6 @@ SkyFloatRoundProduct48:
         adc     R5
         move    R0, R9
         iwt     R1, #$0080
-        with    R0
         and     R1
         beq     @Shift23LowReady
         nop
@@ -69,9 +68,7 @@ SkyFloatRoundProduct48:
         beq     @Publish
         nop
         move    R0, R4
-        with    R0
         and     #1
-        with    R0
         or      R8
         beq     @Publish
         nop

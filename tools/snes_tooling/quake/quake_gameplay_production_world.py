@@ -16,7 +16,8 @@ from snes_tooling.quake.quake_playable_raw_contours import (
     RAW_CONTOUR_DIRECTORY, RAW_CONTOUR_SHARD, verify_raw_contours,
 )
 from snes_tooling.quake.quake_playable_world_lightmap import (
-    RESIDENT_GRIDS, RESIDENT_ORIGINALS, restore_resident_lightmaps,
+    LIGHTMAP, RESIDENT_BANK_NIBBLE_WIDTH_TAG, RESIDENT_GRIDS, RESIDENT_ORIGINALS,
+    build_world_lightmap_plan, pack_resident_lightmap_banks, restore_resident_lightmaps,
 )
 from snes_tooling.quake.quake_playable_world_coordinates import (
     AFFINE_DESCRIPTOR_COUNT_MASK, AFFINE_DESCRIPTOR_SEGMENT, AFFINE_MODE_MASK,
@@ -324,9 +325,10 @@ def recover_packed_files(directory, segments, labels, read_segment, expected, *,
     from snes_tooling.quake.quake_face_colors import FILE, brush_material_location, install_colors
     from snes_tooling.quake.quake_switchable_lights import (
         ALL_ON, COLOR_PAGE_SPLIT, COLOR_ROW_BYTES, FIVE_STYLE_SEGMENT, FOUR_STYLE_SEGMENT, MASK_COUNT,
-        REFERENCE_COLORS, REPAIR_SEGMENT, STREAM_SEGMENT, restore_grid_pointers,
+        REFERENCE_COLORS, REPAIR, REPAIR_SEGMENT, STREAM_SEGMENT, restore_grid_pointers,
     )
     switched = b""
+    switched_world_faces = frozenset()
     modern_lights = STREAM_SEGMENT in segments or FIVE_STYLE_SEGMENT in segments
     if modern_lights or FOUR_STYLE_SEGMENT in segments:
         if STREAM_SEGMENT in segments:
@@ -336,7 +338,11 @@ def recover_packed_files(directory, segments, labels, read_segment, expected, *,
         else:
             segment, extent = FOUR_STYLE_SEGMENT, 16 * 256
         switched = read_segment(segments[segment])[:extent]
-        restore_grid_pointers(raw, brush, read_segment(segments[REPAIR_SEGMENT]))
+        repairs = read_segment(segments[REPAIR_SEGMENT])
+        switched_world_faces = frozenset(
+            index for selector, index, _, _ in REPAIR.iter_unpack(repairs) if (selector & 1) == 0
+        )
+        restore_grid_pointers(raw, brush, repairs)
     location, brush_count = brush_material_location(brush)
     brush_segment = f"BSP_BRUSH_FRAGMENTS_{location['bankIndex']}"
     face_segments = (
@@ -429,6 +435,27 @@ def recover_packed_files(directory, segments, labels, read_segment, expected, *,
                     raw[filename], read_segment(segments[RESIDENT_ORIGINALS]),
                     bank, address, read_segment(hot), canonical)
             continue
+        elif filename == "QuakeBSPWorldLightmapDirectory.bin" and lightmap_stores == {"gsu"} and any(
+                row[2] & RESIDENT_BANK_NIBBLE_WIDTH_TAG for row in LIGHTMAP.iter_unpack(raw[filename])):
+            canonical_dir = (directory / filename).read_bytes()
+            require_identity(canonical_dir, expected[filename], filename)
+            plan = build_world_lightmap_plan(directory)
+            packed = pack_resident_lightmap_banks(
+                canonical_dir, plan, excluded_faces=switched_world_faces, nibbles=True,
+            )
+            locations = []
+            for idx, chunk in enumerate(packed.chunks):
+                sample_name = f"QuakeBSPWorldLightmapSamples{idx}.bin"
+                seg = segments[f"BSP_WORLD_LIGHTMAP_{idx}"]
+                if raw[sample_name] != chunk:
+                    raise ValueError(f"Resident nibble lightmap chunk differs from packed source: {sample_name}")
+                locations.append((seg["gsuBank"], seg["gsuAddress"]))
+                canonical_sample = (directory / sample_name).read_bytes()
+                require_identity(canonical_sample, expected[sample_name], sample_name)
+                raw[sample_name] = canonical_sample
+            if raw[filename] != packed.relocate(canonical_dir, tuple(locations)):
+                raise ValueError("Resident nibble lightmap directory differs from packed source")
+            raw[filename] = canonical_dir
         else:
             raw[filename] = transform(raw[filename], inverse)
     restore_brush_files(raw, brush, inverse, segments=segments)

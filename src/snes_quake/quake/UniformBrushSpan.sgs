@@ -38,7 +38,6 @@ BrushUniformMaterialGate:
 :
 .if BSP_TURBULENCE_ENABLED
         lm      R0, (TEXTURE_WRAP_FLAGS)
-        with    R0
         and     #BSP_WORLD_TEXTURE_FLAG_TURBULENT
         beq     :+
         nop
@@ -48,7 +47,6 @@ BrushUniformMaterialGate:
 .if BSP_SKY_ENABLED
         lm      R0, (TEXTURE_ID)
         move    R1, #BSP_WORLD_SKY_TEXTURE_ID
-        with    R0
         cmp     R1
         bne     :+
         nop
@@ -80,7 +78,6 @@ BrushUniformMaterialGate:
         GSU_SET_ROM_BUFFER_ADDRESS R10
         to      R0
         getb
-        with    R0
         cmp     R5
         beq     @LevelFound
         nop
@@ -111,7 +108,6 @@ BrushUniformMaterialGate:
         GSU_SET_ROM_BUFFER_ADDRESS R4
         BSP_ROM_LOAD_WORD R0
         iwt     R1, #256
-        with    R0
         cmp     R1
         bcc     :+
         nop
@@ -137,7 +133,6 @@ BrushUniformDrawStartROM:
 :
         lm      R0, (LIGHTMAP_ROM_ADDRESS)
         lm      R1, (BRUSH_UNIFORM_LEVEL)
-        with    R0
         cmp     R1
         beq     :+
         nop
@@ -149,7 +144,6 @@ BrushUniformDrawStartROM:
         lm      R5, (TEXTURE_LEFT_SHADE)
         lm      R6, (TEXTURE_RIGHT_SHADE)
         move    R0, R5
-        with    R0
         cmp     R6
         bcc     @NearReady
         nop
@@ -197,7 +191,6 @@ BrushUniformTrimPrefix:
         with    R2
         and     R1
         lm      R0, (TEXTURE_SPAN_X)
-        with    R0
         add     R2
         sm      (TEXTURE_SPAN_X), R0
 BrushUniformDepthSetup:
@@ -236,9 +229,7 @@ BrushUniformDepthSetup:
 :
         lm      R0, (TEXTURE_SPAN_END_X)
         lm      R1, (TEXTURE_SPAN_X)
-        with    R0
         sub     R1
-        with    R0
         sub     #7
         bpl     :+
         nop
@@ -251,7 +242,6 @@ BrushUniformDepthSetup:
 BrushUniformBufferedReady:
         lm      R0, (BRUSH_ARBITER_DEPTH_ROUTINE)
         iwt     R1, #BrushArbiterDepthBuffered
-        with    R0
         cmp     R1
         beq     :+
         nop
@@ -283,7 +273,6 @@ BrushUniformPixel:
         nop
 BrushUniformDepthReady:
         move    R0, R13
-        with    R0
         add     R0
         iwt     R2, #GSU_BRUSH_ARBITER_WINNER_ROW_OFFSET
         with    R2

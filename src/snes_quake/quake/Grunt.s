@@ -62,9 +62,11 @@ GruntSyncPlayer:
         sta     a:shot_player+QC_FIELD_ABSMIN+4
 @Done:  rts
 
+.pushseg
+.segment "BSP_CPU_QUAKEC_BOOT"
 GruntInitRoster:
 .if QC_GRUNT_COUNT = 0
-        rts
+        rtl
 
 .else
         lda     #QC_GRUNT
@@ -108,9 +110,10 @@ GruntInitRoster:
         sta     a:gr_tick_actor
         cmp     #QC_GRUNT_DROP
         bcc     @Actor
-        rts
+        rtl
 
 .endif
+.popseg
 ; Separate the combat clock from the local time used by the pushers. Rebase
 ; active deadlines together before signed Q6 time can overflow.
 GruntTick:
@@ -150,6 +153,9 @@ GruntTick:
         lda     a:grunt_clock
 @BasicTime:
         sta     a:qcg+QC_GLOBAL_TIME
+.ifdef QC_START_LAVA_ROOT
+        jsl     StartHazardTick
+.endif
         rts
 .else
         bcs     :+
@@ -196,6 +202,9 @@ GruntTick:
         lda     a:grunt_clock
 @Time:
         sta     a:qcg+QC_GLOBAL_TIME
+.ifdef PLAYABLE_E1M1_TRACE_LAYOUT
+        sta     z:gr_dp_clock
+.endif
 .ifdef QC_POWERUP_COUNT
 .ifdef QC_INTERMISSION_COUNT
         lda     f:intermission_phase
@@ -207,33 +216,58 @@ GruntTick:
 .endif
         lda     a:shot_player+QC_FIELD_HEALTH
         sta     a:gr_old_health
+.ifdef PLAYABLE_E1M1_TRACE_LAYOUT
+        lda     a:shot_player+QC_FIELD_ORIGIN
+        clc
+        adc     #1024*8
+        sta     z:gr_dp_sight_x
+        lda     a:shot_player+QC_FIELD_ORIGIN+2
+        clc
+        adc     #1024*8
+        sta     z:gr_dp_sight_y
+.endif
         ldx     #QC_GRUNT
 @Thinker:
+.if .defined(QC_GIB_FIRST_ROW) .and .defined(QC_BACKPACK_COUNT)
+        ; GIB_RECORDS+GIB_ROW and PACK_LIFE share one union word (Gibs.s).
+        lda     a:qce+GIB_RECORDS+GIB_ROW,x
+        beq     @CheckThink
+        bpl     @DoPack
+@DoGib: stx     a:gr_tick_actor
+        jsr     GibAdvance
+        ldx     a:gr_tick_actor
+        bra     @Next
+@DoPack:
         stx     a:gr_tick_actor
+        jsr     BackpackAdvance
+        ldx     a:gr_tick_actor
+.else
 .ifdef QC_GIB_FIRST_ROW
         lda     a:qce+GIB_RECORDS+GIB_ROW,x
         bpl     :+
+@DoGib: stx     a:gr_tick_actor
         jsr     GibAdvance
-        jmp     @Next
+        ldx     a:gr_tick_actor
+        bra     @Next
 :
 .endif
 .ifdef QC_BACKPACK_COUNT
         lda     a:qce+PACK_LIFE,x
         beq     :+
+        stx     a:gr_tick_actor
         jsr     BackpackAdvance
         ldx     a:gr_tick_actor
 :
 .endif
-.ifdef QC_DOG_FIRST
-        cpx     #QC_DOG_FIRST
-        bcc     :+
-        jsr     DogAdvance
-        ldx     a:gr_tick_actor
-:
 .endif
+@CheckThink:
+.ifdef PLAYABLE_E1M1_TRACE_LAYOUT
+        lda     z:gr_dp_clock
+.else
         lda     a:grunt_clock
+.endif
         cmp     a:qce+QC_FIELD_NEXTTHINK,x
-        bcc     @Next
+        bcc     @NextC0
         lda     a:qce+QC_FIELD_THINK,x
         beq     @Next
         ldy     a:qce+QC_FIELD_ENEMY,x
@@ -246,6 +280,18 @@ GruntTick:
         bmi     @Invoke
 .endif
         ; Idle actors outside stock sight range can defer their callbacks.
+        ; Carry is already set from the NEXTTHINK compare above.
+.ifdef PLAYABLE_E1M1_TRACE_LAYOUT
+        lda     z:gr_dp_sight_x
+        sbc     a:qce+QC_FIELD_ORIGIN,x
+        cmp     #2048*8
+        bcs     @Next
+        lda     z:gr_dp_sight_y
+        sec
+        sbc     a:qce+QC_FIELD_ORIGIN+2,x
+        cmp     #2048*8
+        bcs     @Next
+.else
         .repeat 2, I
         lda     a:shot_player+QC_FIELD_ORIGIN+2*I
         sec
@@ -255,20 +301,46 @@ GruntTick:
         cmp     #2048*8
         bcs     @Next
         .endrepeat
+.endif
         lda     a:qce+QC_FIELD_THINK,x
 @Invoke:
+        stx     a:gr_tick_actor
         stx     a:qcg+QC_GLOBAL_SELF
         stz     a:qcg+QC_GLOBAL_OTHER
         ldx     #4096
         stx     z:qc_budget
         jsr     QuakeCInvokeOuter
+        ldx     a:gr_tick_actor
 @Next:
-        lda     a:gr_tick_actor
         clc
+@NextC0:
+        txa
         adc     #QC_ENTITY_STRIDE
         tax
+.ifdef QC_DOG_FIRST
+        cmp     #QC_DOG_FIRST
+        bcc     @Thinker
+        cmp     #QC_GRUNT_DROP
+        bcs     @ThinkDone
+@DogThinker:
+  .ifdef QC_GIB_FIRST_ROW
+        lda     a:qce+GIB_RECORDS+GIB_ROW,x
+        bmi     @DoGib
+  .endif
+  .if .defined(PLAYABLE_E1M1_TRACE_LAYOUT) .and .defined(PLAYABLE_MAP_ID)
+        lda     a:qce+QC_FIELD_FLAGS,x
+        bit     #512
+        bne     @CheckThink
+  .endif
+        stx     a:gr_tick_actor
+        jsr     DogAdvance
+        ldx     a:gr_tick_actor
+        bra     @CheckThink
+@ThinkDone:
+.else
         cmp     #QC_GRUNT_DROP
         bcc     @Thinker
+.endif
 .ifdef QC_EXPLOBOX
         jsr     ExploboxTick
 .endif
@@ -468,7 +540,59 @@ GruntSound:
 .endif
         inc
         inc
+.if .defined(PLAYABLE_MAP_ID) && .defined(QC_E1M1_TELEPORT)
+        jsl     E1M1PlayGruntSound
+        rts
+
+E1M1PlayGruntSound:
+        RW_assume a16i16
+        pha                             ; SPC sample selector.
+        ldy     #1000*8                  ; Quake's normal attenuation, in Q3.
+        lda     a:qcg+32                 ; Idle voices use twice the attenuation.
+        cmp     #2*64
+        bne     :+
+        ldy     #500*8
+:       phy
+        ldy     #4
+@Axis:
+        tya
+        clc
+        adc     a:qcg+8                  ; Emitting edict from sound().
+        tax
+        lda     a:qce+QC_FIELD_MINS,x
+        clc
+        adc     a:qce+QC_FIELD_MAXS,x
+        cmp     #$8000
+        ror
+        clc
+        adc     a:qce+QC_FIELD_ORIGIN,x
+        sec
+        sbc     a:shot_player+QC_FIELD_ORIGIN,y
+        bvs     E1M1GruntSoundSilent
+        sec
+        sbc     a:shot_player+QC_FIELD_VIEW_OFS,y
+        bvs     E1M1GruntSoundSilent
+        jsr     QCAbs
+        cmp     1,s
+        bcs     E1M1GruntSoundSilent
+        sta     a:gr_vector,y
+        dey
+        dey
+        bpl     @Axis
+        jsr     GruntVectorSum
+        lda     a:gr_root
+        cmp     1,s
+        bcc     E1M1GruntSoundAudible
+E1M1GruntSoundSilent:
+        ply
+        pla
+        rtl
+E1M1GruntSoundAudible:
+        ply
+        jml     E1M1SendGruntSound
+.else
         jmp     GameplayPlaySound
+.endif
 
 GruntSoundIds:
         .repeat 6, I
@@ -498,13 +622,22 @@ GruntStageRoster:
         pea     $7f7f
         plb
         plb
+.if .defined(PLAYABLE_E1M1_WALK_RESUME_BYTES) .and .defined(PLAYABLE_E1M1_TRACE_LAYOUT) .and .defined(PLAYABLE_MAP_ID)
+        jsl     GruntStageRosterE1M1
+.else
         stz     a:gr_render_offset
         ldy     #QC_GRUNT
 @Actor:
         lda     a:qce+QC_FIELD_MODEL,y
         bne     @Visible
         lda     #GSU_HIDDEN_ACTOR_POSE                  ; No model in this immutable pose.
+.ifdef PLAYABLE_E1M1_TRACE_LAYOUT
+        ldx     a:gr_render_offset
+        sta     f:GSU_LIVE_POSE_ADDRESS,x
+        jmp     @NextActor
+.else
         bra     @Store
+.endif
 @Visible:
 .ifdef QC_GIB_FIRST_ROW
         lda     a:qce+GIB_RECORDS+GIB_ROW,y
@@ -524,9 +657,10 @@ GruntStageRoster:
         bra     @Store
 @Live:
         lda     a:qce+QC_FIELD_FRAME,y
-        .repeat 6
-        lsr
-        .endrepeat
+        asl
+        asl
+        xba
+        and     #$03ff
 .ifdef QC_DOG_FIRST
         cpy     #QC_DOG_FIRST
         bcc     :+
@@ -548,18 +682,22 @@ GruntStageRoster:
         sta     f:GSU_LIVE_POSE_ADDRESS,x
         .repeat 3, I
         lda     a:qce+QC_FIELD_ORIGIN+2*I,y
-        .if I = 2
-        sec
-        sbc     #22*8
-        .endif
         clc
-        adc     #16
-        .repeat 5
-        cmp     #$8000
-        ror
-        .endrepeat
+        .if I = 2
+        adc     #$7f60                          ; (z - 22*8 + 16) ^ $8000 for unsigned >> 5.
+        .else
+        adc     #$8010                          ; (coord + 16) ^ $8000 for unsigned >> 5.
+        .endif
+        lsr
+        lsr
+        lsr
+        lsr
+        lsr
+        sec
+        sbc     #$0400
         sta     f:GSU_LIVE_POSE_ADDRESS+2+2*I,x
         .endrepeat
+@NextActor:
         txa
         clc
         adc     #GSU_GRUNT_POSE_BYTES
@@ -572,6 +710,7 @@ GruntStageRoster:
         bcs     :+
         jmp     @Actor
 :
+.endif
 .ifdef QC_ARMOR_COUNT
         .repeat QC_ARMOR_COUNT, I
         .scope
@@ -643,10 +782,221 @@ store:  sta     f:GSU_LIVE_POSE_ADDRESS+base
         plb
         rtl
 
+.if .defined(PLAYABLE_E1M1_WALK_RESUME_BYTES) .and .defined(PLAYABLE_E1M1_TRACE_LAYOUT) .and .defined(PLAYABLE_MAP_ID)
+.pushseg
+.segment "BSP_CPU_WALK_RESUME"
+; Complete E1M1 actor pose stager with unrolled actor 0, split grunt/dog frame
+; table lookup, DP scratch, and inline WRDIVL/90 overlapped with Q3->Q2 origin.
+GruntStageRosterE1M1:
+        RW_assume a16i16
+        ldy     #QC_GRUNT
+        stz     z:gr_dp_box_x
+        lda     a:qce+QC_FIELD_MODEL,y
+        bne     @Actor0Visible
+        lda     #GSU_HIDDEN_ACTOR_POSE
+        sta     f:GSU_LIVE_POSE_ADDRESS
+        bra     @Actor0Done
+@Actor0Visible:
+.ifdef QC_GIB_FIRST_ROW
+        lda     a:qce+GIB_RECORDS+GIB_ROW,y
+        bpl     :+
+        and     #$00ff
+        xba
+        bra     @AngleOrigin
+:
+.endif
+        lda     a:grunt_frame
+        tax
+        lda     f:GruntFrameRows,x
+        and     #$00ff
+        xba
+        ora     a:grunt_yaw
+        sta     f:GSU_LIVE_POSE_ADDRESS
+        .repeat 3, I
+        lda     a:qce+QC_FIELD_ORIGIN+2*I,y
+        clc
+        .if I = 2
+        adc     #$7f60
+        .else
+        adc     #$8010
+        .endif
+        lsr
+        lsr
+        lsr
+        lsr
+        lsr
+        sec
+        sbc     #$0400
+        sta     f:GSU_LIVE_POSE_ADDRESS+2+2*I
+        .endrepeat
+@Actor0Done:
+        ldx     #0
+        brl     @NextActor
+@GruntLoop:
+        lda     a:qce+QC_FIELD_MODEL,y
+        bne     :+
+        jmp     @Hidden
+:
+.ifdef QC_GIB_FIRST_ROW
+        lda     a:qce+GIB_RECORDS+GIB_ROW,y
+        bpl     :+
+        jmp     @GibRow
+:
+.endif
+        lda     a:qce+QC_FIELD_FRAME,y
+        asl
+        asl
+        xba
+        and     #$03ff
+        tax
+        lda     f:GruntFrameRows,x
+        and     #$00ff
+        xba
+@AngleOrigin:
+        sta     z:gr_dp_box_y
+        ldx     z:gr_dp_box_x
+        lda     a:qce+QC_FIELD_ANGLES+2,y
+        cmp     #90*256
+        bcc     :+
+        jmp     @Saturated
+:       sta     f:WRDIVL
+        RW      a8
+        lda     #90
+        sta     f:WRDIVB
+        RW      a16
+        .repeat 3, I
+        lda     a:qce+QC_FIELD_ORIGIN+2*I,y
+        clc
+        .if I = 2
+        adc     #$7f60
+        .else
+        adc     #$8010
+        .endif
+        lsr
+        lsr
+        lsr
+        lsr
+        lsr
+        sec
+        sbc     #$0400
+        sta     f:GSU_LIVE_POSE_ADDRESS+2+2*I,x
+        .endrepeat
+        lda     f:RDDIVL
+        ora     z:gr_dp_box_y
+        sta     f:GSU_LIVE_POSE_ADDRESS,x
+@NextActor:
+        txa
+        clc
+        adc     #GSU_GRUNT_POSE_BYTES
+        sta     z:gr_dp_box_x
+        tya
+        clc
+        adc     #QC_ENTITY_STRIDE
+        tay
+.ifdef QC_DOG_FIRST
+        cmp     #QC_DOG_FIRST
+        bcs     :+
+        jmp     @GruntLoop
+:       cmp     #QC_GRUNT_DROP
+        bcc     @DogLoop
+.else
+        cmp     #QC_GRUNT_DROP
+        bcs     :+
+        jmp     @GruntLoop
+:
+.endif
+        rtl
+@Hidden:
+        ldx     z:gr_dp_box_x
+        lda     #GSU_HIDDEN_ACTOR_POSE
+        sta     f:GSU_LIVE_POSE_ADDRESS,x
+        bra     @NextActor
+.ifdef QC_GIB_FIRST_ROW
+@GibRow:
+        and     #$00ff
+        xba
+        jmp     @AngleOrigin
+.endif
+.ifdef QC_DOG_FIRST
+@DogLoop:
+        lda     a:qce+QC_FIELD_MODEL,y
+        beq     @Hidden
+  .ifdef QC_GIB_FIRST_ROW
+        lda     a:qce+GIB_RECORDS+GIB_ROW,y
+        bmi     @GibRow
+  .endif
+        lda     a:qce+QC_FIELD_FRAME,y
+        asl
+        asl
+        xba
+        and     #$03ff
+        tax
+        lda     f:GruntFrameRows+QC_DOG_FRAME_MAP_OFFSET,x
+        and     #$00ff
+        xba
+        jmp     @AngleOrigin
+.endif
+@Saturated:
+        lda     #255
+        ora     z:gr_dp_box_y
+        sta     f:GSU_LIVE_POSE_ADDRESS,x
+        .repeat 3, I
+        lda     a:qce+QC_FIELD_ORIGIN+2*I,y
+        clc
+        .if I = 2
+        adc     #$7f60
+        .else
+        adc     #$8010
+        .endif
+        lsr
+        lsr
+        lsr
+        lsr
+        lsr
+        sec
+        sbc     #$0400
+        sta     f:GSU_LIVE_POSE_ADDRESS+2+2*I,x
+        .endrepeat
+        jmp     @NextActor
+.popseg
+.endif
+
 .endif
 ; Entity angles remain Q6 degrees in the VM, while presentation and sine
 ; tables use a byte per turn. One byte-angle step is exactly 90 Q6 units.
 GruntAngleIndex:
+.if .defined(PLAYABLE_E1M1_TRACE_LAYOUT) .and .defined(PLAYABLE_MAP_ID)
+.assert .defined(QC_QUEUED_INPUT), error, "Angle divide requires foreground gameplay"
+        cmp     #90*256
+        bcs     @Saturated
+        ; The playable VBlank handler leaves the S-CPU ALU to foreground.
+        sta     f:WRDIVL
+        RW      a8
+        lda     #90
+        sta     f:WRDIVB
+        RW      a16
+        .repeat 7                    ; At least 16 CPU cycles including REP.
+        nop
+        .endrepeat
+        lda     f:RDDIVL
+        tax
+        beq     @Flags               ; The old loop did not store on a zero quotient.
+        lda     f:RDMPYL
+        sta     a:gr_trial
+        clv                          ; All in-range word subtractions were nonnegative.
+        txa
+@Flags: lsr                          ; The last trial retained the low quotient bit in C.
+        txa
+        rts
+@Saturated:
+        ; All eight trials accepted. Preserve the final subtraction's flags.
+        sbc     #90*254
+        sbc     #90
+        sta     a:gr_trial
+        lda     #255
+        tax
+        rts
+.else
         ldx     #0
         .repeat 8, I
         cmp     #(90 << (7-I))
@@ -661,3 +1011,4 @@ GruntAngleIndex:
 :       .endrepeat
         txa
         rts
+.endif

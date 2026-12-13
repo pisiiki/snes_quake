@@ -174,12 +174,19 @@ class Frame:
 
 
 @dataclass(frozen=True, slots=True)
+class MdlFrameGroup:
+    first_frame: int
+    interval_ends: tuple[float, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class MdlModel:
     header: MdlHeader
     skins: tuple[bytes, ...]
     st_vertices: tuple[StVertex, ...]
     triangles: tuple[Triangle, ...]
     frames: tuple[Frame, ...]
+    frame_groups: tuple[MdlFrameGroup, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -420,9 +427,11 @@ def parse_mdl(data: bytes) -> MdlModel:
             raise FormatError(f"MDL triangle has an invalid vertex index: {triangle}")
 
     frames: list[Frame] = []
+    frame_groups: list[MdlFrameGroup] = []
     for _ in range(frame_count):
         group = reader.i32()
         if group == 0:
+            frame_groups.append(MdlFrameGroup(len(frames), ()))
             frames.append(_read_simple_frame(reader, vertex_count))
         elif group == 1:
             group_count = reader.i32()
@@ -430,8 +439,8 @@ def parse_mdl(data: bytes) -> MdlModel:
                 raise FormatError("MDL frame group is empty")
             _read_packed_vertex(reader)
             _read_packed_vertex(reader)
-            for _ in range(group_count):
-                reader.f32()
+            intervals = tuple(reader.f32() for _ in range(group_count))
+            frame_groups.append(MdlFrameGroup(len(frames), intervals))
             frames.extend(
                 _read_simple_frame(reader, vertex_count)
                 for _ in range(group_count)
@@ -439,7 +448,7 @@ def parse_mdl(data: bytes) -> MdlModel:
         else:
             raise FormatError(f"unsupported MDL frame group type {group}")
 
-    return MdlModel(header, tuple(skins), st_vertices, triangles, tuple(frames))
+    return MdlModel(header, tuple(skins), st_vertices, triangles, tuple(frames), tuple(frame_groups))
 
 
 def decode_positions(

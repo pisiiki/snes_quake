@@ -16,6 +16,14 @@ TryCommitMetadataUpload:
         RW_assume a8i16
         lda     upload_metadata_only
         beq     @Pixels
+.ifdef PLAYABLE_WEAPON_OBJ
+.ifdef PLAYABLE_MAP_ID
+        jsl     WeaponObjPageCanPublish
+.else
+        jsr     WeaponObjPageCanPublish
+.endif
+        bcs     @Handled
+.endif
         lda     upload_palette_mode
         cmp     presented_palette_mode
         beq     @PaletteReady
@@ -24,6 +32,7 @@ TryCommitMetadataUpload:
 .endif
 @PaletteReady:
         jsr     UploadPresented
+@Handled:
         sec
         rts
 @Pixels:

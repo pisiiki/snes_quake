@@ -47,9 +47,9 @@ WorldLightmapC: .res 1
 WorldLightmapPart: .res 1
 WorldLightmapUploads: .res 2
 
-.if .defined(PLAYABLE_WORLD_COORDINATE_STREAM) && (PLAYABLE_MAP_ID <> PLAYABLE_START_MAP_ID)
+.if .defined(PLAYABLE_WORLD_COORDINATE_STREAM)
 PLAYABLE_COORDINATE_CACHE = 1
-.if (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID) .or (PLAYABLE_MAP_ID = PLAYABLE_E1M4_MAP_ID)
+.if (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) .or (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID) .or ((PLAYABLE_MAP_ID = PLAYABLE_E1M4_MAP_ID) && .defined(PLAYABLE_WEAPON_OBJ))
 ; These maps' lightmap working sets leave room for more contour entries.
 WORLD_COORDINATE_CACHE_SLOTS = 512
 .else
@@ -70,12 +70,17 @@ WORLD_KNIGHT_RAM_BYTES = 0
 ; Keep the stock mover and monster state beside the streamed cache.
 WORLD_LIGHTMAP_CACHE_BYTES = $6200
 .elseif PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID
-WORLD_LIGHTMAP_CACHE_BYTES = $B000
+WORLD_LIGHTMAP_CACHE_BYTES = $B000 - WORLD_COORDINATE_CACHE_BYTES
 .elseif PLAYABLE_MAP_ID = PLAYABLE_E1M3_MAP_ID
 ; Leave room in bank $7F for the shared axe callback globals.
 WORLD_LIGHTMAP_CACHE_BYTES = $9F80 - WORLD_COORDINATE_CACHE_BYTES
 .elseif PLAYABLE_MAP_ID = PLAYABLE_E1M4_MAP_ID
+  .ifdef PLAYABLE_WEAPON_OBJ
 WORLD_LIGHTMAP_CACHE_BYTES = $9000 - WORLD_COORDINATE_CACHE_BYTES - WORLD_KNIGHT_RAM_BYTES
+  .else
+; Software weapons use the larger frame slots. Reserve the results cache in $7F.
+WORLD_LIGHTMAP_CACHE_BYTES = $9000 - WORLD_COORDINATE_CACHE_BYTES - WORLD_KNIGHT_RAM_BYTES - $1900
+  .endif
 .else
 WORLD_LIGHTMAP_CACHE_BYTES = $A000 - WORLD_COORDINATE_CACHE_BYTES - WORLD_KNIGHT_RAM_BYTES
 .endif
@@ -112,22 +117,20 @@ WorldLightmapRegionLimit:
 .endif
 
 .segment "CODE"
-; DBR is the current module bank, which mirrors MSU MMIO. In A8/I16 the
-; low byte transfers through Y intact; this also avoids a WRAM scratch round
-; trip. No continuation can run until every requested pair has passed.
-.macro WORLD_LIGHTMAP_READ_PAIR
-        lda     a:$2001
+; DBR is the current module bank (for WorldLightmapA/B/C/Part) while DP is
+; temporarily $2000 so MSU-1 data-port reads use 3-cycle direct-page access.
+; No continuation can run until every requested pair has passed.
+.macro WORLD_LIGHTMAP_READ_PAIR bad_pair
+        lda     z:$01
         tay
-        eor     a:$2001
-        cmp     #$ff
-        beq     :+
-        jmp     WorldLightmapBadPair
-:
+        eor     z:$01
+        inc
+        bne     bad_pair
         tya
 .endmacro
 
-.macro WORLD_LIGHTMAP_DECODE_GROUP tail, done
-        WORLD_LIGHTMAP_READ_PAIR
+.macro WORLD_LIGHTMAP_DECODE_GROUP tail, done, bad_pair
+        WORLD_LIGHTMAP_READ_PAIR bad_pair
         sta     WorldLightmapA
         and     #$3f
         ora     #$c0
@@ -137,7 +140,7 @@ WorldLightmapRegionLimit:
         cpx     WorldLightmapCount
         beq     done
         .endif
-        WORLD_LIGHTMAP_READ_PAIR
+        WORLD_LIGHTMAP_READ_PAIR bad_pair
         sta     WorldLightmapB
         and     #$0f
         asl
@@ -157,7 +160,7 @@ WorldLightmapRegionLimit:
         cpx     WorldLightmapCount
         beq     done
         .endif
-        WORLD_LIGHTMAP_READ_PAIR
+        WORLD_LIGHTMAP_READ_PAIR bad_pair
         sta     WorldLightmapC
         and     #3
         .repeat 4
@@ -205,25 +208,21 @@ WorldLightmapRestoreHit:
         inx
         inx
         ldy     #GSU_LIGHTMAP_CACHE_OFFSET
-.if PLAYABLE_MAP_ID <> PLAYABLE_START_MAP_ID
         cmp     #16
         bcc     @Short
         sec
         jsr     WorldCopyCheckedCache
         bra     @Hit
 @Short:
-.endif
         dec
         phb
         mvn     #$7F, #$71
         plb
-.if PLAYABLE_MAP_ID <> PLAYABLE_START_MAP_ID
 @Hit:
-.endif
         inc     WorldLightmapCacheHits
         rts
 
-.if .defined(PLAYABLE_COORDINATE_COOP) && ((PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID) .or (PLAYABLE_MAP_ID = PLAYABLE_E1M3_MAP_ID) .or (PLAYABLE_MAP_ID = PLAYABLE_E1M4_MAP_ID))
+.if .defined(PLAYABLE_COORDINATE_COOP) && ((PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) .or (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID) .or (PLAYABLE_MAP_ID = PLAYABLE_E1M3_MAP_ID) .or (PLAYABLE_MAP_ID = PLAYABLE_E1M4_MAP_ID))
 PLAYABLE_LIGHTMAP_COOP = 1
 .endif
 .if .defined(PLAYABLE_LIGHTMAP_COOP) && (PLAYABLE_MAP_ID = PLAYABLE_E1M4_MAP_ID)
@@ -316,23 +315,30 @@ WorldLightmapRestoreMiss:
         inc     playable_archive_busy
         jsr     PlayableEnsureArchive
         jsr     PlayableSeekArchive
+        phd
+        pea     $2000
+        pld
 WorldLightmapReadByte:                 ; First checked pair, for archive probes.
         ldx     #0
         cpx     WorldLightmapGroupEnd
         bne     @Group
         jmp     @Tail
 @Group:
-        WORLD_LIGHTMAP_DECODE_GROUP 0, @Done
+        WORLD_LIGHTMAP_DECODE_GROUP 0, @Done, @BadPair
         cpx     WorldLightmapGroupEnd
         beq     @Tail
         jmp     @Group
+@BadPair:
+        pld
+        jmp     WorldLightmapBadPair
 @Tail:
         cpx     WorldLightmapCount
         bne     :+
         jmp     @Done
 :
-        WORLD_LIGHTMAP_DECODE_GROUP 1, @Done
+        WORLD_LIGHTMAP_DECODE_GROUP 1, @Done, @BadPair
 @Done:
+        pld
         stz     playable_archive_busy
         RW_forced a16i16
         inc     WorldLightmapUploads
@@ -344,10 +350,8 @@ WorldLightmapBadPair:
         lda     #3
         jmp     PlayableArchiveFatal
 
-.if PLAYABLE_MAP_ID <> PLAYABLE_START_MAP_ID
 WorldCopyCheckedCache:
         PLAYABLE_COPY_CHECKED_CACHE $7F
-.endif
 
 ; Publish the index entry only after the checked grid has been copied in full.
 ; Every entry begins with its decoded byte count. In region mode the
@@ -424,7 +428,6 @@ WorldLightmapRemember:
         iny
         iny
         lda     WorldLightmapCount
-.if PLAYABLE_MAP_ID <> PLAYABLE_START_MAP_ID
         cmp     #16
         bcc     @CopyShort
         tyx
@@ -437,7 +440,6 @@ WorldLightmapRemember:
         adc     #2
         bra     @Copied
 @CopyShort:
-.endif
         ldx     #GSU_LIGHTMAP_CACHE_OFFSET
         dec
         phb

@@ -1,12 +1,23 @@
         .export FlatBrushAnchorPatch, FlatBrushComposePatch, FlatBrushAdvancePatch, FlatBrushPatchEnd
 FlatBrushAnchorPatch:
-        GSU_ABSOLUTE_GOTO BrushArbiterSpanPixel
+        ; Anchor CBR=$A600 so the entire Flat brush pixel loop ($A609..$A790) stays cached.
+        GSU_ABSOLUTE_GOTO BrushArbiterSpanPixel, shared_delay
+        cache
 FlatBrushComposePatch:
-        lm      R0, (TEXTURE_ROM_BANK)
-        romb
         lm      R0, (TEXTURE_BAKED_COLOR)
         color
         GSU_ABSOLUTE_GOTO BrushArbiterSpanPlot
 FlatBrushAdvancePatch:
-        GSU_ABSOLUTE_GOTO BrushArbiterSpanPixel
+        GSU_ABSOLUTE_GOTO BrushArbiterSpanPixel, shared_delay
+        cache
 FlatBrushPatchEnd:
+.ifdef PLAYABLE_MAP_ID
+  .if .defined(PLAYABLE_FLAT_BRUSH_MATERIAL) && ((PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID))
+        .export FlatBrushStoreFacePatch, FlatBrushCandidateMaterialPatch, FlatBrushMaterialPatchEnd
+FlatBrushStoreFacePatch:
+        lm      R0, (BRUSH_CURRENT_PACKED_FACE)
+FlatBrushCandidateMaterialPatch:
+        GSU_ABSOLUTE_GOTO BakedPrepareArbiterFace
+FlatBrushMaterialPatchEnd:
+  .endif
+.endif

@@ -64,3 +64,12 @@ The standalone `requirements.txt` pins build-time
 [NumPy 2.3.5](https://pypi.org/project/numpy/2.3.5/) and
 [Pillow 12.0.0](https://pypi.org/project/pillow/12.0.0/) by hash. They retain
 their upstream BSD-3-Clause and MIT-CMU licenses respectively.
+
+## Optional desktop reference engine
+
+The [vcpkg manifest](../src/reference_renderer/vcpkg.json) pins the dependency
+baseline for the desktop build. It fetches [SDL3](https://github.com/libsdl-org/SDL)
+(zlib), [Dear ImGui](https://github.com/ocornut/imgui) (MIT),
+[CLI11](https://github.com/CLIUtils/CLI11) (BSD-3-Clause), and
+[nlohmann/json](https://github.com/nlohmann/json) (MIT). These libraries are
+only needed for the desktop application.

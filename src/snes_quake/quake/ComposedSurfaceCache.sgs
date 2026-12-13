@@ -8,14 +8,13 @@
 ; unchanged world-face routine; hits duplicate only the state needed to render.
 BrushTryRenderComposedWorldFace:
         sm      (BRUSH_TOKEN_RETURN), R11
-        lm      R3, (BRUSH_CURRENT_TOKEN)
         sm      (PACKET_SOURCE_INDEX), R3
         ; Technique 7 shares the ordinary lightmap sampler but must never read
         ; these final texture+lightmap indices. CPU dispatch publishes exact
         ; technique-4 eligibility without growing this per-face gate.
         lm      R0, (TEXTURE_COMPOSED_ALLOWED)
         dec     R0
-        bne     BrushTryRenderComposedWorldFaceMiss
+        bne     BrushTryRenderComposedWorldFaceNotAllowed
         nop
         jal     TextureSelectComposedSurface
         nop
@@ -28,14 +27,12 @@ BrushTryRenderComposedWorldFace:
         move    R1, #0
         moveb   R1, (R10)
         sm      (CONVEX_FACE_VERTICES), R1
-        with    R0
         add     R0
         iwt     R10, #INDICES
         with    R10
         add     R0
         sm      (CONVEX_INDEX_PTR), R10
         lm      R0, (BRUSH_WORLD_FACE_POINTER)
-        with    R0
         add     #BSP_FACE_RECORD_BYTES
         sm      (BRUSH_WORLD_FACE_POINTER), R0
 
@@ -71,6 +68,8 @@ BrushTryRenderComposedWorldFace:
         ret
         nop
 BrushTryRenderComposedWorldFaceMiss:
+        lm      R3, (PACKET_SOURCE_INDEX)
+BrushTryRenderComposedWorldFaceNotAllowed:
         lm      R11, (BRUSH_TOKEN_RETURN)
         iwt     R13, #BrushRenderWorldFace
         jmp     R13
@@ -115,8 +114,17 @@ TextureTryRenderComposedFaceMiss:
 ; its cache-local pair only for the duration of that face.
 TexturePublishOrdinaryQ12Routes:
         iwt     R1, #TextureDivideQ12Lookup
+.if .defined(QUAKE_CACHED_LIGHTMAP_BLOCK8) && (BSP_RENDER_SCALE = 2)
+        iwt     R2, #TextureDivideQ12LoadedCold
+.else
         iwt     R2, #TextureDivideQ12LoadedCached
+.endif
         iwt     R3, #TextureDivideQ12Prepared
+.if .defined(PAIR_CACHED_T4_LOOP) && .defined(PLAYABLE_EMPTY_COMPOSED)
+        GSU_ABSOLUTE_GOTO InitShortCarryPairsBank1
+TexturePublishComposedQ12Routes:
+        .res 11, $01
+.else
         bra     TexturePublishQ12RoutesStore
         nop
 TexturePublishComposedQ12Routes:
@@ -125,6 +133,7 @@ TexturePublishComposedQ12Routes:
         iwt     R3, #TextureComposedDivideQ12Prepared
         bra     TexturePublishQ12RoutesStore
         nop
+.endif
 TexturePublishQ12RoutesWithoutComposed:
         ; Publish the ordinary projective helpers when composed-surface reuse
         ; is unavailable. CPU dispatch restores exact technique eligibility
@@ -219,7 +228,6 @@ TextureLoadResidentWorldLightmap:
         GSU_SET_ROM_BUFFER_ADDRESS R4
         BSP_ROM_LOAD_WORD R0
         iwt     R1, #BSP_COMPOSED_CACHE_MISS
-        with    R0
         cmp     R1
         beq     TextureSelectComposedSurfaceMiss
         nop
@@ -268,6 +276,245 @@ TextureSelectComposedSurfaceMiss:
 TextureComposedSpanStart:
 GSU_CACHE_KERNEL_BEGIN GSU_ComposedSurfaceCache
 .assert TextureComposedSpanStart = GSU_ComposedSurfaceCache, lderror, "Composed entry precedes CACHE"
+.ifdef PLAYABLE_EMPTY_COMPOSED
+; Composed surfaces are disabled on playable builds; reuse this pinned
+; bank-$70 RAM slot for FlyWorldMaskClaimBytes so WorldPairedCache and
+; FlatMonotoneRaster reclaim 91 bytes of 512-byte cache RAM.
+TextureComposedDivideQ12Lookup:
+TextureComposedDivideQ12Prepared:
+TextureComposedDivideQ12Loaded:
+TextureComposedLightmapBlock8Setup:
+TextureComposedBlock8CoordinatesReady:
+TextureComposedCoordinateStateSetup:
+TextureComposedCarryFinish:
+        ret
+  .if FLY_MASK_BATCH_WORLD_CLAIMS
+FlyWorldMaskClaimBytes:
+        ; Keep CBR on the caller's edge-walker cache across scanlines.
+        ; Caller passes R0 = FLY_MASK_WORLD_ROW_MODE >> 1 (1=behind world, 2=in-front).
+        dec     R0
+        bne     FlyMaskInFrontBytes
+        nop
+        FLY_WORLD_MASK_CLAIM_BYTES
+
+; Certified in-front span (0 <= left,right <= alias_depth): claim unclaimed
+; world bits (mode=5) and/or set occluder mask bits (mode=4/5) at 8 pixels/byte
+; without per-pixel perspective divides.
+FlyMaskInFrontBytes:
+        lm      R7, (FLY_MASK_LAST_X)
+        sub     R0
+        sub     R1
+        to      R1
+        lob
+        from    R7
+        and     #7
+        iwt     R10, #GSU_PACKET_BIT_MASK_OFFSET
+        with    R10
+        add     R0
+        moveb   R0, (R10)
+        add     R0
+        to      R12
+        sub     #1
+        iwt     R10, #FLY_MASK_BITS
+        with    R10
+        add     R6
+        iwt     R11, #FLY_MASK_WORLD_BITS
+        with    R11
+        add     R6
+        lm      R5, (FLY_MASK_REMAINING)
+        ibt     R8, #0
+        move    R0, #BSP_GSU_ROM2_BANK
+        romb
+        from    R7
+        lsr
+        lsr
+        lsr
+        to      R13
+        sub     R2
+        move    R2, R1
+        iwt     R1, #.loword(.ident("FlyMaskPopcountTable"))
+        iwt     R6, #$00FF
+        lm      R0, (FLY_MASK_WORLD_ROW_MODE)
+        and     #1
+        beq     FlyMaskInFrontStartBrush
+        nop
+        lm      R9, (FLY_MASK_WORLD_REMAINING)
+        moves   R13, R13
+FlyMaskInFrontClipLast:
+        bne     @ByteReady
+        nop
+        with    R2
+        and     R12
+@ByteReady:
+        moveb   R0, (R11)
+        move    R3, R0
+        not
+        and     R2
+        beq     FlyMaskInFrontAdvance
+        nop
+        to      R14                     ; gsu-lint: allow-r14-rom-buffer
+        add     R1
+        move    R2, R0
+        to      R3
+        or      R3
+        moveb   (R11), R3
+        getb
+        with    R9
+        sub     R0
+        moveb   R0, (R10)
+        move    R3, R0
+        not
+        and     R2
+        beq     FlyMaskInFrontAdvance
+        nop
+        to      R14                     ; gsu-lint: allow-r14-rom-buffer
+        add     R1
+        ibt     R8, #1
+        to      R3
+        or      R3
+        moveb   (R10), R3
+        getb
+        with    R5
+        sub     R0
+FlyMaskInFrontAdvance:
+        inc     R10
+        inc     R11
+        move    R2, R6
+        dec     R13
+        bpl     FlyMaskInFrontClipLast
+        nop
+        sm      (FLY_MASK_WORLD_REMAINING), R9
+        bra     FlyMaskInFrontRowExit
+        nop
+FlyMaskInFrontStartBrush:
+        moves   R13, R13
+FlyMaskInFrontBrushClipLast:
+        bne     @BrushByteReady
+        nop
+        with    R2
+        and     R12
+@BrushByteReady:
+        moveb   R0, (R10)
+        move    R3, R0
+        not
+        and     R2
+        beq     @BrushAdvance
+        nop
+        to      R14                     ; gsu-lint: allow-r14-rom-buffer
+        add     R1
+        ibt     R8, #1
+        to      R3
+        or      R3
+        moveb   (R10), R3
+        getb
+        with    R5
+        sub     R0
+@BrushAdvance:
+        inc     R10
+        move    R2, R6
+        dec     R13
+        bpl     FlyMaskInFrontBrushClipLast
+        nop
+FlyMaskInFrontRowExit:
+        GSU_ABSOLUTE_GOTO FlyMaskInFrontRowTail
+FlyMaskRowDone:
+        sm      (FLY_MASK_X), R7
+        GSU_ABSOLUTE_GOTO FlyBrushMaskNextRow
+
+; Shared row-depth classifier for world (R4=1) and brush (R4=0) alias-mask spans.
+; Detects both strictly-behind and strictly-in-front spans to bypass divides.
+; Caller passes R5 = TEXTURE_BASE_DEPTH, R3 = TEXTURE_RIGHT_SHADE; returns R5 = row mode.
+FlyWorldMaskPrepareRowDepthExt:
+        ibt     R4, #1
+        bra     FlyMaskClassifyRowDepth
+        nop
+FlyBrushMaskPrepareRowDepthExt:
+        ibt     R4, #0
+FlyMaskClassifyRowDepth:
+        moves   R2, R2
+        bmi     FlyMaskRowDepthFallback
+        nop
+        move    R0, R5
+        to      R1
+        or      R3
+        bmi     FlyMaskRowDepthFallback
+        nop
+        lm      R1, (FLY_MASK_DEPTH)
+        moves   R1, R1
+        bmi     FlyMaskRowDepthFallback
+        nop
+        from    R1
+        cmp     R0
+        bcs     FlyMaskCheckFront
+        nop
+        from    R1
+        cmp     R3
+        bcs     FlyMaskRowDepthFallback
+        nop
+        ; Both endpoints strictly behind alias (left > alias && right > alias).
+        dec     R4
+        bmi     FlyBrushMaskSkipBehindRow
+        nop
+        ibt     R5, #3
+        bra     FlyMaskPublishRowMode
+        nop
+FlyBrushMaskSkipBehindRow:
+        lm      R7, (FLY_MASK_LAST_X)
+        bra     FlyMaskRowDone
+        nop
+FlyMaskCheckFront:
+        from    R1
+        cmp     R3
+        bcc     FlyMaskRowDepthFallback
+        nop
+        ; Both endpoints in front of alias (0 <= left,right <= alias).
+        ; Store max(left, right) in TEXTURE_BASE_DEPTH for conservative ceiling.
+        cmp     R3
+        bcs     :+
+        nop
+        move    R0, R3
+:       sm      (TEXTURE_BASE_DEPTH), R0
+        from    R4
+        to      R5
+        add     #4                      ; 4=brush in-front, 5=world in-front.
+FlyMaskPublishRowMode:
+        sm      (FLY_MASK_WORLD_ROW_MODE), R5
+        ret
+FlyMaskRowDepthFallback:
+        move    R5, R4
+        sm      (FLY_MASK_WORLD_ROW_MODE), R4
+        GSU_ABSOLUTE_GOTO TexturePrepareDivideQ12
+  .endif
+  .ifdef PLAYABLE_E1M1_SHADED_PROJECTOR
+TextureShadeDepthMissCold:
+        sm      (CONVEX_MIN_Y), R2
+        move    R2, R9
+        sm      (CONVEX_CURRENT_PTR), R10
+        iwt     R10, #TextureShadeDepthMissReturn
+        GSU_ABSOLUTE_GOTO TextureDivideQ12HotMirrorMissCold
+TextureShadeDepthMissReturn:
+        lm      R2, (CONVEX_MIN_Y)
+        lm      R10, (CONVEX_CURRENT_PTR)
+        GSU_ABSOLUTE_GOTO TextureShadeDepthReady
+  .endif
+  .if .defined(PLAYABLE_SHORT_LIGHTMAP_CARRY) && !(.defined(QUAKE_MSU_WORLD_KEEP) && (BSP_RENDER_SCALE = 2))
+.include "quake/TextureDivideUnsignedPlayableFallback.i"
+  .endif
+  .if (BSP_RENDER_SCALE = 2) || (BSP_RENDER_SCALE = 3)
+; Cold ~15% screen-divide correction for TextureEndpointSampleScreenDivideReady.
+; Placed inside the PLAYABLE_EMPTY_COMPOSED slot for both source and relocated
+; builds so P_GSU_AUX_CODE / P_F3_GSU_AUX_CODE size identically.
+TextureEndpointScreenDivideCorrectCold:
+        lm      R9, (CONVEX_MAX_X)
+        lm      R0, (CONVEX_MIN_X)
+        with    R9
+        sub     R0
+        move    R10, R11
+        jal     TextureDivideQ12CorrectionCold
+        move    R11, R10
+        GSU_ABSOLUTE_GOTO TextureEndpointSampleFactorReady
+  .endif
+.else
         lm      R0, (TEXTURE_ROM_BANK)
         romb
         lm      R5, (TEXTURE_SPAN_S)
@@ -370,7 +617,7 @@ TextureComposedSpanDone:
 ; Cache-resident reciprocal mirror lookup. Cold ROM misses retain R10 and
 ; return directly to the selected loaded-multiply continuation.
 TextureComposedDivideQ12Lookup:
-        iwt     R4, #GSU_DIVIDE_Q12_HOT_MIRROR_SAFE_ENTRIES+1
+        iwt     R4, #GSU_DIVIDE_Q12_HOT_MIRROR_FULL_ENTRIES+1
         with    R2
         cmp     R4
         bcs     TextureComposedDivideQ12LookupMiss
@@ -405,16 +652,13 @@ TextureComposedDivideQ12Prepared:
 TextureComposedDivideQ12Loaded:
         move    R6, R12
         move    R0, R8
-        with    R0
         lmult
         move    R3, R4
         move    R6, R13
         move    R0, R8
-        with    R0
         lmult
         with    R4
         add     R4
-        with    R0
         adc     R0
         with    R3
         add     R0
@@ -444,7 +688,6 @@ TextureComposedLightmapBlock8Setup:
 TextureComposedBlock8CoordinatesReady:
         move    R0, R5
         lm      R1, (TEXTURE_SPAN_S)
-        with    R0
         sub     R1
         move    R4, #1
         moves   R0, R0
@@ -461,14 +704,12 @@ TextureComposedLightmapBlock8SPositive:
         with    R9
         and     #7
   .repeat 3
-        with    R0
         lsr
   .endrepeat
         move    R7, R0
 
         move    R0, R10
         lm      R1, (TEXTURE_SPAN_T)
-        with    R0
         sub     R1
         move    R4, #1
         moves   R0, R0
@@ -486,7 +727,6 @@ TextureComposedLightmapBlock8TPositive:
         with    R13
         and     #7
   .repeat 3
-        with    R0
         lsr
         .endrepeat
         move    R8, R0
@@ -513,7 +753,6 @@ TextureComposedCoordinateStateSetup:
         bpl     TextureComposedCoordinateSStepReady
         nop
         move    R0, #0
-        with    R0
         sub     R7
         move    R7, R0
 TextureComposedCoordinateSStepReady:
@@ -521,7 +760,6 @@ TextureComposedCoordinateSStepReady:
         bpl     TextureComposedCoordinateTStepReady
         nop
         move    R0, #0
-        with    R0
         sub     R8
         move    R8, R0
 TextureComposedCoordinateTStepReady:
@@ -566,6 +804,7 @@ TextureComposedBuildCoordinateTReady:
         nop
   .endrepeat
         .byte   $01                     ; one-byte NOP keeps the cache ABI size
+.endif
 .endif
         .assert * - GSU_ComposedSurfaceCache <= 442, error, "Composed loop exceeds its pinned cache body"
         .res 442 - (* - GSU_ComposedSurfaceCache), $01

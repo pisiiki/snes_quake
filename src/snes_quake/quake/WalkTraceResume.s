@@ -8,15 +8,18 @@
         lda     a:w_from+axis
         eor     a:w_to+axis
         and     #$F000
-        bne     @Root
+        bne     WalkResumeRoot
         lda     a:w_from+axis
         clc
         adc     #bias
         cmp     #extent
-        bcs     @Root
+        bcs     WalkResumeRoot
         xba
         and     #$00F0
 .endmacro
+
+WalkResumeRoot:
+        jml     WalkCompiled::Explobox
 
 ; The caller selected the solid explobox hull. All positions are signed Q4.
 ; The grid proves the same child for both endpoints at every skipped node.
@@ -40,7 +43,7 @@ WalkResumePrefix:
         clc
         adc     #$2000
         cmp     #$4000
-        bcs     @Root
+        bcs     WalkResumeRoot
         and     #$F000
         sta     z:w_limit
         lda     a:w_to+4
@@ -49,7 +52,7 @@ WalkResumePrefix:
         sec
         sbc     z:w_limit
         cmp     #$1120
-        bcs     @Root
+        bcs     WalkResumeRoot
         lda     z:w_limit
         xba
         .repeat 4
@@ -67,10 +70,14 @@ WalkResumePrefix:
         sbc     f:WalkResumeGrid+560+2,x
         tay
         lda     f:WalkResumeGrid+560,x
-        rtl
-@Root:
-        lda     #PLAYABLE_WALK_HULL_EXPLOBOX_ROOT
-        rtl
+        cmp     #$8000
+        bcc     :+
+        cmp     #$FFFE
+        bcs     :+
+        and     #$7FFF
+        tax
+        jml     WalkCompiled::Dispatch
+:       rtl
 .delmacro WALK_RESUME_AXIS
 
 WalkResumeRows:
@@ -80,5 +87,7 @@ WalkResumeRows:
 WalkResumeGrid:
         .incbin "Data/PlayableWalkResume.bin"
 .assert * - WalkResumeGrid = PLAYABLE_E1M1_WALK_RESUME_BYTES, error, "Walk resume grid size changed"
+
+        .include "Data/PlayableWalkCompiled.i"
 
 .popseg

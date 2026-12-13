@@ -10,6 +10,10 @@ AliasBuildVisibilityRow:
 
 .segment "GSU_SKY_ROM_CODE"
 AliasBuildVisibilityRowROM:
+.ifdef BSP_START_FIREBALL_SPRITE
+        .include "quake/StartFireballTokens.i"
+        .include "quake/StartFireballRender.sgs"
+.endif
         lm      R4, (GSU_ALIAS_ARCHIVE_ADDRESS_OFFSET)
         iwt     R0, #$FFFF
         with    R4

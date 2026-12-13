@@ -1131,19 +1131,23 @@ void GameplaySession::Impl::trace_shot()
     }
 }
 
-void GameplaySession::Impl::trace_actors(GameplayTrace& result, const GamePoint& from, const GamePoint& to)
+void GameplaySession::Impl::trace_actors(GameplayTrace& result, const GamePoint& from, const GamePoint& to,
+                                         std::optional<GameWord> only_actor)
 {
     const bool has_actors = constant("QC_GRUNT_COUNT") != 0;
-    if (g(20) || (!has_actors && !hub_clue_edict))
+    if (!only_actor && (g(20) || (!has_actors && !hub_clue_edict)))
         return;
-    std::vector<GameWord> actors{gw(has_actors ? 512 : hub_clue_edict)};
-    for (auto a = constant("QC_GRUNT"); a < constant("QC_GRUNT_DROP"); a += 512)
-        actors.push_back(gw(a));
-    if (const auto box = constant("QC_EXPLOBOX"))
-        actors.push_back(gw(box));
+    std::vector<GameWord> actors{only_actor.value_or(gw(has_actors ? 512 : hub_clue_edict))};
+    if (!only_actor)
+    {
+        for (auto a = constant("QC_GRUNT"); a < constant("QC_GRUNT_DROP"); a += 512)
+            actors.push_back(gw(a));
+        if (const auto box = constant("QC_EXPLOBOX"))
+            actors.push_back(gw(box));
+    }
     for (const auto actor : actors)
     {
-        if (actor == g(26) || !field(actor, "SOLID"))
+        if ((!only_actor && actor == g(26)) || !field(actor, "SOLID"))
             continue;
         GameWord enter = 0, exit = result.fraction;
         GamePoint normal{};

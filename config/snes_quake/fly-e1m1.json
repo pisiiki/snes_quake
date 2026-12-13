@@ -8,7 +8,7 @@
   },
   "bspBuild": {"source": "pak"},
   "mesenTarget": "mesence-nightly",
-  "aliasSprites": {"halfbankCount": 27},
+  "aliasSprites": {"halfbankCount": 35},
   "externalBsp": {"enabled": false},
   "sound": {"enabled": false, "sampleRateHz": 8000, "volume": 0.7},
   "sky": {"enabled": true}

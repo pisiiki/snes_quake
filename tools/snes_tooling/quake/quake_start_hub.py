@@ -206,10 +206,11 @@ def hub_descriptor(archive, entities, models):
 
 
 EPISODE_EXITS = {"e1m1": "e1m2", "e1m2": "e1m3", "e1m3": "e1m4"}
+TERMINAL_EPISODE_EXITS = {"e1m4": "e1m5"}
 
 
 def episode_exit_descriptor(entities, models, source):
-    target = EPISODE_EXITS[source]
+    target = (EPISODE_EXITS | TERMINAL_EPISODE_EXITS)[source]
     origin = tuple((models[0][axis] + models[0][axis + 3]) * .5 for axis in range(3))
     exits = [
         dict(entityNumber=index, destination=target, **_trigger_bounds(entity, models, origin))
@@ -220,7 +221,7 @@ def episode_exit_descriptor(entities, models, source):
     if len(exits) != 1:
         raise ValueError(f"original {source} requires one authored {target} exit")
     hub = dict(schema=EPISODE_EXIT_SCHEMA, skills=[], teleports=[], exits=exits)
-    if source == "e1m1":
+    if source in ("e1m1", "e1m4"):
         cameras = []
         for index, entity in enumerate(entities, 1):
             if entity["classname"] != "info_intermission":
@@ -231,10 +232,15 @@ def episode_exit_descriptor(entities, models, source):
             cameras.append(dict(entity=index, eyeQ4=_q4(map(float, entity["origin"].split()), origin),
                                 yaw=round(yaw * 256 / 360) & 255, pitch=-round(pitch * 256 / 360)))
         if len(cameras) != 4:
-            raise ValueError("the original E1M1 intermission requires four camera entities")
+            raise ValueError(f"the original {source} intermission requires four camera entities")
         monsters = [int(e.get("spawnflags", 0)) for e in entities if e["classname"].startswith("monster_")]
         hub["intermission"] = dict(cameras=cameras, monsters=[sum(not flags & mask for flags in monsters)
                                                               for mask in (256, 512, 1024, 1024)])
+    if source in TERMINAL_EPISODE_EXITS:
+        hub["terminal"] = True
+        hub["intermission"]["totalSecrets"] = sum(
+            entity["classname"] == "trigger_secret" for entity in entities)
+    if source == "e1m1":
         trigger, = ((i, e) for i, e in enumerate(entities, 1) if e["classname"] == "trigger_teleport")
         destination, = ((i, e) for i, e in enumerate(entities, 1)
                         if e["classname"] == "info_teleport_destination"
@@ -318,6 +324,8 @@ def hub_outputs(hub=None):
     constants = dict(QC_HUB_ENABLED=int(hub is not None and not episode_exit), QC_HUB_TELEPORT_COOLDOWN=45)
     if episode_exit:
         constants["QC_EPISODE_EXIT_ENABLED"] = 1
+        if hub.get("terminal"):
+            constants["QC_TERMINAL_EPISODE_EXIT"] = 1
     if episode_exit and (hub["skills"] or len(hub["exits"]) != 1 or len(hub["teleports"]) > 1):
         raise ValueError("invalid episode teleport or changelevel roster")
     if episode_exit and hub["teleports"]:
@@ -331,6 +339,8 @@ def hub_outputs(hub=None):
     if hub and "intermission" in hub:
         final = hub["intermission"]
         constants["QC_INTERMISSION_COUNT"] = len(final["cameras"])
+        if "totalSecrets" in final:
+            constants["QC_INTERMISSION_TOTAL_SECRETS"] = final["totalSecrets"]
         for i, camera in enumerate(final["cameras"]):
             for name, value in zip(("X", "Y", "Z", "YAW", "PITCH"),
                                    (*camera["eyeQ4"], camera["yaw"], camera["pitch"]), strict=True):
@@ -362,9 +372,11 @@ def hub_outputs(hub=None):
                 words.append(yaw)
             else:
                 target = row["destination"]
-                if target not in (EPISODE_EXITS.values() if episode_exit else ("e1m1",)):
+                terminal = episode_exit and hub.get("terminal", False)
+                targets = TERMINAL_EPISODE_EXITS.values() if terminal else EPISODE_EXITS.values()
+                if target not in (targets if episode_exit else ("e1m1",)):
                     raise ValueError("authored exit has an unsupported destination")
-                target_id = id_for(target)
+                target_id = 65535 if terminal else id_for(target)
                 words.append(target_id)
                 constants["QC_EPISODE_EXIT_MAP_ID"] = target_id
                 if episode_exit:
@@ -471,10 +483,28 @@ def build_gameplay(archive, bsp, entities, models, row, brushes):
         pack_into("<3h", edicts, CLUE_EDICT + fields[field][1] * 2, *coords)
     pack_into("<H", edicts, CLUE_EDICT + fields["solid"][1] * 2, 2 * 64)  # SOLID_BBOX.
     outputs[edict_path] = bytes(edicts)
-    from snes_tooling.quake.quake_start_ambient import ambient_roster
+    from snes_tooling.quake.quake_start_ambient import IDLE_VOICE, ZOMBIE_VOICE_RATE, ambient_roster, zombie_idle_brr
+    from snes_tooling.quake.quake_start_hazards import hazard_outputs, start_hazards
+    from snes_tooling.quake.quake_start_leaf_audio import leaf_audio_outputs
+    from snes_tooling.quake.quake_start_torches import (
+        TORCH_AUDIO, TORCH_AUDIO_INCLUDE, TORCH_INCLUDE, torch_assembly, torch_audio, torch_roster,
+    )
     from snes_tooling.quake.quake_assets import parse_mdl
     ambient = ambient_roster(archive, bsp, entities, models)
+    hazards = start_hazards(bsp, entities, models)
+    hazard_include, hazard_data = hazard_outputs(hazards)
+    if b"QC_FIELD_RADSUIT_FINISHED = " not in include:
+        hazard_include += f"QC_FIELD_RADSUIT_FINISHED = {2 * fields['radsuit_finished'][1]}\n".encode("ascii")
     outputs[Path("QuakeBSPGruntFrames.bin")] = bytes(len(parse_mdl(archive.read("progs/zombie.mdl")).frames))
+    outputs[Path("QuakeBSPZombieIdle.brr")] = voice = zombie_idle_brr(archive)
+    torches = torch_roster(archive, bsp, entities, models)
+    outputs[TORCH_INCLUDE] = torch_assembly(torches)
+    fire = torch_audio(archive, torches, ambient)
+    outputs[TORCH_AUDIO] = fire.payload
+    outputs[TORCH_AUDIO_INCLUDE] = fire.include
+    outputs.update(leaf_audio_outputs(archive, bsp, entities))
     metadata = {**metadata, "schema": "quake-start-gameplay-v1", "hub": hub, "hubProvenance": provenance,
-                "staticAmbientMdls": ambient}
-    return rows, include, metadata, {**outputs, **hub_outputs(hub)}
+                "staticAmbientMdls": [*ambient, *torches], "startTorchAudio": fire.report, "startHazards": hazards,
+                "zombieIdleVoice": dict(sound=IDLE_VOICE, sampleRateHz=ZOMBIE_VOICE_RATE,
+                    brrBytes=len(voice), brrSha256=sha256(voice).hexdigest())}
+    return rows, include + hazard_include, metadata, {**outputs, **hub_outputs(hub), **hazard_data}

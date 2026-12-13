@@ -69,7 +69,6 @@ SkyFloatReciprocal24:
         bne     @RoundUp
         nop
         move    R0, R4
-        with    R0
         and     #1
         beq     @Publish
         nop

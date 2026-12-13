@@ -32,7 +32,6 @@ PacketScreenFindFace:
         PACKET_LOAD_BIT_MASK
         move    R0, #0
         moveb   R0, (R10)
-        with    R0
         and     R2
         bne     PacketScreenReplay
         nop
@@ -168,7 +167,7 @@ PacketScreenMaxReady:
 
         sm      (CONVEX_MIN_Y), R5
         sm      (CONVEX_MAX_Y), R6
-        sm      (CONVEX_TOP_PTR), R7
+        sm      (CONVEX_FORWARD_PTR), R7
         sm      (CONVEX_CURRENT_PTR), R9
         sm      (CONVEX_SCREEN_PTR), R10
         lm      R0, (CONVEX_COUNT)
@@ -186,3 +185,4 @@ PacketScreenReplayEnd:
 .assert .bankbyte(TextureTryPacketScreenPolygon) = ($80+BSP_GSU_ROM3_BANK), lderror, "Packet screen cache left ROM3"
 .assert .bankbyte(*-1) = ($80+BSP_GSU_ROM3_BANK), lderror, "Packet screen cache crossed ROM3"
 .endif
+.include "quake/WorldScreenCache.sgs"

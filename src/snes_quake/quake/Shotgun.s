@@ -1,7 +1,7 @@
 ; Cartridge host for the stock starting shotgun. Coordinates in the shooting
 ; callback use rebased Q3; VM time, directions and player scalars stay Q6.
 ShotgunService:
-.ifdef QC_CAMPAIGN_ITEMS
+.if .defined(QC_CAMPAIGN_ITEMS) || .defined(QC_E1M4_LIFTS)
         jsr     PowerupServiceTrack
 .endif
         lda     a:shot_clock
@@ -256,7 +256,20 @@ ShotgunMakeVectors:
         sta     a:qcg+QC_GLOBAL_FORWARD+4
         jsr     QCNegate
         sta     a:shot_pitch_sin
+        bne     @ReadPitchCos
         lda     a:shot_pitch_cos
+        cmp     #64
+        bne     @ScaleForward
+        ; Q6 unity leaves both yaw components unchanged. Keep the UP
+        ; multiplies, which also establish the caller's arithmetic scratch.
+        lda     a:shot_yaw_cos
+        sta     a:qcg+QC_GLOBAL_FORWARD
+        lda     a:shot_yaw_sin
+        sta     a:qcg+QC_GLOBAL_FORWARD+2
+        bra     @ProjectUp
+@ReadPitchCos:
+        lda     a:shot_pitch_cos
+@ScaleForward:
         sta     z:qc_rhs
         lda     a:shot_yaw_cos
         jsr     QCMulRound
@@ -264,6 +277,7 @@ ShotgunMakeVectors:
         lda     a:shot_yaw_sin
         jsr     QCMulRound
         sta     a:qcg+QC_GLOBAL_FORWARD+2
+@ProjectUp:
         lda     a:shot_pitch_sin
         sta     z:qc_rhs
         lda     a:shot_yaw_cos
@@ -493,8 +507,20 @@ QCMulRound:
         ora     z:qc_factor
         cmp     #256
         bcs     @Wide
-        ; The common small scalar case needs one hardware product. Use
-        ; the same NMI retry rule as the shared wide walk multiply.
+        ; The common small scalar case needs one hardware product.
+.ifdef PLAYABLE_E1M1_TRACE_LAYOUT
+        ; Playable VBlank leaves the S-CPU ALU to foreground gameplay.
+        RW      a8
+        lda     a:qc_lo
+        sta     f:WRMPYA
+        lda     z:qc_factor
+        sta     f:WRMPYB
+        RW      a16
+        nop
+        nop
+        nop
+        lda     f:RDMPYL
+.else
 @Retry:
         lda     f:video_tick
         sta     a:qc_hi
@@ -512,27 +538,176 @@ QCMulRound:
         lda     f:video_tick
         cmp     a:qc_hi
         bne     @Retry
-        stz     z:qc_prod_hi
-        bra     @Round
+        lda     z:qc_prod_lo
+.endif
+        .repeat 6
+        lsr
+        .endrepeat
+        bra     @RoundCarry
 @Wide:
         lda     a:qc_lo
         ldx     z:qc_factor
         jsr     WalkMultiply
-        lda     z:w_mul_low
-        sta     z:qc_prod_lo
         lda     z:w_mul_high
         sta     z:qc_prod_hi
-@Round:
-        lda     z:qc_prod_lo
-        clc
-        adc     #32
-        sta     z:qc_prod_lo
-        bcc     :+
-        inc     z:qc_prod_hi
-:
+        lda     z:w_mul_low
         .repeat 6
         lsr     z:qc_prod_hi
-        ror     z:qc_prod_lo
+        ror
         .endrepeat
-        lda     z:qc_prod_lo
+@RoundCarry:
+        adc     #0                      ; The last shift leaves the rounding bit in carry.
         jmp     QCApplySign
+
+QCOpDivide:
+.ifdef PLAYABLE_E1M1_LAZY_QC_OPERANDS
+        QC_LOAD_AB_XY 1
+        lda     a:qcg,y
+.else
+        ldx     z:qc_b
+        lda     a:qcg,x
+.endif
+        bne     :+
+        jmp     QuakeCTrap
+:       sta     z:qc_rhs
+.ifndef PLAYABLE_E1M1_LAZY_QC_OPERANDS
+        ldx     z:qc_a
+.endif
+        lda     a:qcg,x
+        jsr     QCAbsOperands
+.ifdef PLAYABLE_E1M1_TRACE_LAYOUT
+        lda     z:qc_factor
+        cmp     #256
+        bcs     @General
+        jsl     QCOpDivideByteFast
+        bcs     @Divided
+@General:
+        ; Fast DP + A register 16-iteration shift-subtract loop (zero WRAM RMW).
+        lda     a:qc_lo
+        sta     z:qc_prod_lo
+        xba
+        and     #$00ff
+        lsr
+        lsr
+        .repeat 6
+        asl     z:qc_prod_lo
+        .endrepeat
+        ldx     #16
+@Divide:
+        asl     z:qc_prod_lo
+        rol
+        bcs     @Subtract
+        cmp     z:qc_factor
+        bcc     @Next
+@Subtract:
+        sec
+        sbc     z:qc_factor
+        inc     z:qc_prod_lo
+@Next:
+        dex
+        bne     @Divide
+        asl
+        cmp     z:qc_factor
+        lda     z:qc_prod_lo
+        adc     #0
+@Divided:
+.else
+        stz     a:qc_hi
+        .repeat 6
+        asl     a:qc_lo
+        rol     a:qc_hi
+        .endrepeat
+        ldx     #16
+@Divide:
+        asl     a:qc_lo
+        rol     a:qc_hi
+        bcs     @Subtract
+        lda     a:qc_hi
+        cmp     z:qc_factor
+        bcc     @Next
+@Subtract:
+        lda     a:qc_hi
+        sec
+        sbc     z:qc_factor
+        sta     a:qc_hi
+        inc     a:qc_lo
+@Next:
+        dex
+        bne     @Divide
+        lda     a:qc_hi
+        asl
+        cmp     z:qc_factor
+        bcc     :+
+        inc     a:qc_lo
+:       lda     a:qc_lo
+.endif
+        jsr     QCApplySign
+        jmp     QCStoreResult
+
+.ifdef PLAYABLE_E1M1_TRACE_LAYOUT
+.pushseg
+.segment "BSP_CPU_QUAKEC_AI_BLOCKS"
+; Hardware WRDIV fast paths for exact Q6 unsigned division when d = z:qc_factor < 256.
+; Returns C=1 and quotient in A, or C=0 when (lo >> 10) >= d to fall back to @General.
+; Playable VBlank leaves the S-CPU hardware divider to foreground gameplay.
+QCOpDivideByteFast:
+        RW_assume a16i16
+        lda     a:qc_lo
+        cmp     #1024
+        bcs     @TwoStep
+        ; Fast path 1: lo < 1024 -> (lo << 6) fits in 16-bit WRDIVL.
+        stz     z:qc_prod_hi
+        .repeat 6
+        asl
+        .endrepeat
+        bra     @FinishDiv
+@TwoStep:
+        ; Fast path 2: lo >= 1024 and (lo >> 10) < d (no 16-bit quotient overflow).
+        xba
+        and     #$00ff
+        lsr
+        lsr
+        cmp     z:qc_factor
+        bcs     @Overflow
+        lda     a:qc_lo
+        lsr
+        lsr
+        sta     f:WRDIVL
+        RW      a8
+        lda     z:qc_factor
+        sta     f:WRDIVB
+        RW      a16
+        ; Compute ((lo & 3) << 6) during the 16-cycle WRDIV latency.
+        lda     a:qc_lo
+        and     #$0003
+        .repeat 6
+        asl
+        .endrepeat
+        sta     z:qc_prod_lo
+        lda     f:RDDIVL
+        xba
+        sta     z:qc_prod_hi
+        lda     f:RDMPYL
+        xba
+        ora     z:qc_prod_lo
+@FinishDiv:
+        sta     f:WRDIVL
+        RW      a8
+        lda     z:qc_factor
+        sta     f:WRDIVB
+        RW      a16
+        .repeat 7                       ; At least 16 CPU cycles including REP.
+        nop
+        .endrepeat
+        lda     f:RDMPYL
+        asl
+        cmp     z:qc_factor
+        lda     f:RDDIVL
+        adc     z:qc_prod_hi
+        sec
+        rtl
+@Overflow:
+        clc
+        rtl
+.popseg
+.endif

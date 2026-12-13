@@ -21,6 +21,37 @@
         move    dest, R0
 .endmacro
 
+; Fast exact nearest12 for a proven interpolation factor in [0,2048] with
+; R6 = factor * 8 (<= 16384) and R8 = $4000 preloaded. Clobbers R0 and R4.
+.macro BSP_SIGNED_MUL_SCALED8_SHIFT_NEAREST12 source
+        from    source
+        lmult
+        with    R4
+        add     R8
+        adc     #0
+        with    R4
+        add     R4
+        rol
+.endmacro
+
+; Fast exact toward-zero Q12 for factor in [0,4095] with R6 = factor * 8.
+.if !.definedmacro(BSP_SIGNED_MUL_SCALED8_SHIFT_TRUNC12)
+.macro BSP_SIGNED_MUL_SCALED8_SHIFT_TRUNC12 source
+        .local Done
+        from    source
+        lmult
+        rol
+        bpl     Done
+        nop
+        with    R4
+        add     R4
+        with    R4
+        sub     #1
+        adc     #0
+Done:
+.endmacro
+.endif
+
 ; Geometry precision changes only in ordinary 2x; F3 retains its established ABI.
 .macro BSP_CLIP_MUL_VIEW12 dest, source, multiplier
   .if BSP_RENDER_SCALE = 2

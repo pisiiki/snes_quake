@@ -17,7 +17,7 @@ QuakeBSPDivideQ12ReciprocalBank2:
   .ifdef PLAYABLE_COMPACT_Q12_RECIPROCALS
         .incbin "Data/QuakeBSPDivideQ12Compact2.bin"
 QuakeBSPDivideQ12ReciprocalEnd:
-        .assert QuakeBSPDivideQ12ReciprocalEnd - QuakeBSPDivideQ12ReciprocalBank2 = $3FFE, error, "Packed Q12 tail has the wrong size"
+        .assert QuakeBSPDivideQ12ReciprocalEnd - QuakeBSPDivideQ12ReciprocalBank2 = $1000, error, "Packed upper Q12 tail has the wrong size"
   .else
         .incbin "Data/QuakeBSPDivideQ12Reciprocal.bin", $10000, $8000
 QuakeBSPDivideQ12ReciprocalBank2End:

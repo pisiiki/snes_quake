@@ -171,6 +171,8 @@ QuakeCE1M2Tick:
 :
 .ifdef QC_E1M3_GOLD_KEY
         jsr     QCE1M3PlatformTick
+.elseif .defined(QC_E1M4_LIFTS)
+        jsr     QCE1M4PlatformsTick
 .endif
         lda     a:qc_exit_updated
         beq     @Done

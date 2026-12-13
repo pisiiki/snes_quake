@@ -25,6 +25,52 @@ FLY_VIS_RESULT            = CLIP_RATIO
 
 .segment "GSU_ALIAS_FLY_CODE"
 
+; Compute FLY_MASK_BITS + (ALIAS_DEST_Y << 4) into ALIAS_MASK_ROW_PTR once per
+; visible row when FlyAliasTestVisibility is active and its mask is resident.
+; Clobbers only R1 and R10; returns R0 = ALIAS_DEST_Y; preserves R2..R9, R12, R13.
+FlyAliasRefreshMaskRowPtr:
+        lm      R1, (BRUSH_CURRENT_TOKEN)
+        lm      R0, (FLY_MASK_TOKEN)
+        cmp     R1
+        bne     @Clear
+        nop
+        lm      R0, (ALIAS_VISIBILITY_ROUTINE)
+        iwt     R1, #FlyAliasTestVisibility
+        cmp     R1
+        bne     @Clear
+        nop
+        lm      R10, (ALIAS_DEST_Y)
+        from    R10
+        add     R10
+        add     R0
+        add     R0
+        add     R0
+        iwt     R1, #FLY_MASK_BITS
+        bra     @Store
+        add     R1
+@Clear:
+        sub     R0
+@Store:
+        sm      (ALIAS_MASK_ROW_PTR), R0
+        lm      R0, (ALIAS_DEST_Y)
+        ret
+        nop
+
+; Cold visibility dispatch from AliasPixelLoop when ALIAS_MASK_ROW_PTR == 0.
+FlyAliasCallVisibilityCold:
+        lm      R8, (ALIAS_VISIBILITY_ROUTINE)
+        link    #2
+        jmp     R8
+        nop
+        moves   R0, R0
+        beq     @Transparent
+        nop
+        jal     FlyAliasRefreshMaskRowPtr
+        nop
+        GSU_ABSOLUTE_GOTO AliasPixelMaskPassed
+@Transparent:
+        GSU_ABSOLUTE_GOTO AliasPixelTransparent
+
 ; Called from the alias pixel loop after a non-transparent texel is decoded.
 ; Preserve every register retained by that loop, restore the sprite ROM bank,
 ; and return nonzero only when the current pixel has no opaque occluder.
@@ -35,7 +81,6 @@ FlyAliasTestVisibility:
 .endif
         lm      R0, (BRUSH_CURRENT_TOKEN)
         lm      R1, (FLY_MASK_TOKEN)
-        with    R0
         cmp     R1
         bne     FlyAliasBuildVisibility
         nop
@@ -43,28 +88,30 @@ FlyAliasTestVisibility:
         ; path in RAM without a ROM-bank switch or saving untouched registers.
 .if FLY_MASK_BATCH_WORLD_CLAIMS
         .assert GSU_PACKET_BIT_MASK_BYTES = 8, error, "Alias lookup requires the packet bit table"
-        lm      R8, (ALIAS_DEST_Y)
+        lm      R0, (ALIAS_DEST_Y)
+  .repeat 4
+        add     R0
+  .endrepeat
+        iwt     R10, #FLY_MASK_BITS
+        with    R10
+        add     R0
+        from    R12
+  .repeat 3
+        lsr
+  .endrepeat
+        with    R10
+        add     R0
+        moveb   R0, (R10)
+        moves   R8, R0
+        beq     FlyAliasMaskReturn
+        inc     R0
         from    R12
         and     #7
         iwt     R10, #GSU_PACKET_BIT_MASK_OFFSET
         with    R10
         add     R0
         moveb   R1, (R10)
-        from    R12
-  .repeat 3
-        lsr
-  .endrepeat
-        move    R10, R0
         from    R8
-        add     R8
-  .repeat 3
-        add     R0
-  .endrepeat
-        add     R10
-        iwt     R10, #FLY_MASK_BITS
-        with    R10
-        add     R0
-        moveb   R0, (R10)
         and     R1
         beq     FlyAliasMaskReturn
         inc     R0
@@ -78,7 +125,6 @@ FlyAliasMaskReturn:
         FLY_MASK_BIT
         move    R0, #0
         moveb   R0, (R10)
-        with    R0
         and     R1
         beq     FlyAliasMaskVisible
         nop
@@ -142,70 +188,88 @@ FlyAliasPixelBankReady:
 
 ; Build one selected world's exact cached Q6 polygon, with unused S/T zero.
 ; FLY_MASK_LINK's high bit distinguishes this phase from dynamic brush links.
+; Place FlyWorldMaskCheckBounds + FlyWorldMaskScan BEFORE FlyWorldBuildDepthView
+; in BOTH X2 and X3 so FlyWorldBuildDepthView runs 100% inside the
+; FlyWorldMaskCheckBoundsR0 512B cache window with ZERO second CACHE instruction
+; and ZERO cache thrash between bounds checks and depth-view construction.
+.assert BSP_FACE_RECORD_BYTES = 5, error, "World mask packet addressing changed"
+.include "fly_full/WorldMaskBounds.sgs"
 FlyWorldBuildDepthView:
         sm      (BRUSH_VERTEX_RETURN), R11
         lm      R0, (FLY_MASK_LINK)
-        iwt     R1, #$7FFF
-        with    R0
-        and     R1
+        add     R0
+        lsr                             ; Clear bit 15 (FLY_MASK_LINK world tag).
         move    R1, R0
   .repeat 2
-        with    R0
         add     R0
   .endrepeat
-        with    R0
         add     R1
         iwt     R10, #FACES
         with    R10
         add     R0
         jal     LoadPacketFaceFirstIndex
-        move    R1, #0
         moveb   R1, (R10)
-        sm      (CONVEX_EDGE_COUNT), R1
-        with    R0
         add     R0
         iwt     R10, #INDICES
         with    R10
         add     R0
-        sm      (CONVEX_INDEX_PTR), R10
-        iwt     R0, #TEXTURE_VIEW_A
-        sm      (CONVEX_OUTPUT_CURSOR), R0
-        move    R0, #0
-        sm      (CONVEX_OUTPUT_COUNT), R0
-        sm      (TEXTURE_CLIP_OUTCODE), R0
-        sm      (TEXTURE_CUR_S), R0
-        sm      (TEXTURE_CUR_T), R0
-        move    R0, #15
-        sm      (TEXTURE_CLIP_AND_OUTCODE), R0
+        iwt     R8, #TEXTURE_VIEW_A
+        move    R12, R1
+        ibt     R11, #15
+        sm      (CONVEX_OUTPUT_COUNT), R12
+        move    R7, #0
+        iwt     R5, #PACKET_VIEW_CACHE
+        iwt     R13, #FlyWorldDepthVertex
 FlyWorldDepthVertex:
-        lm      R10, (CONVEX_INDEX_PTR)
-        movew   R0, (R10)
+        movew   R6, (R10)
         inc     R10
-        inc     R10
-        sm      (CONVEX_INDEX_PTR), R10
-        sm      (CLIP_VERTEX_INDEX), R0
-        jal     LoadPacketViewVertex
-        nop
-        lm      R0, (TEXTURE_CLIP_OUTCODE)
-        with    R0
+        from    R6
+        add     R6
+        add     R0
+        add     R0
+        to      R4
+        add     R5
+        ; Batch all four PACKET_VIEW_CACHE reads before stores to avoid stw->ldw stalls.
+        ldw     (R4)
+        inc     R4
+        inc     R4
+        movew   R1, (R4)
+        inc     R4
+        inc     R4
+        movew   R3, (R4)
+        inc     R4
+        inc     R4
+        movew   R2, (R4)
+        with    R7
         or      R2
-        sm      (TEXTURE_CLIP_OUTCODE), R0
-        lm      R0, (TEXTURE_CLIP_AND_OUTCODE)
-        with    R0
+        with    R11
         and     R2
-        sm      (TEXTURE_CLIP_AND_OUTCODE), R0
-        lm      R0, (CONVEX_EDGE_COUNT)
-        dec     R0
-        sm      (CONVEX_EDGE_COUNT), R0
-        bne     FlyWorldDepthVertex
-        nop
+        stw     (R8)
+        inc     R8
+        inc     R8
+        movew   (R8), R1
+        inc     R8
+        inc     R8
+        movew   (R8), R3
+        with    R8
+        add     #6
+        loop
+        inc     R10
+        sm      (TEXTURE_CLIP_OUTCODE), R7
+        sm      (TEXTURE_CLIP_AND_OUTCODE), R11
         lm      R11, (BRUSH_VERTEX_RETURN)
         ret
         nop
-.assert BSP_FACE_RECORD_BYTES = 5, error, "World mask packet addressing changed"
-
-.include "fly_full/WorldMaskBounds.sgs"
+FlyWorldBuildDepthViewEnd:
+.assert .loword(FlyWorldBuildDepthViewEnd) <= (.loword(FlyWorldMaskCheckBoundsR0 + 1) & $FFF0) + GSU_CACHE_BYTES, lderror, "FlyWorldBuildDepthView left bounds cache"
 .include "fly_full/WorldMaskCoarseBounds.sgs"
+.if .defined(PLAYABLE_E1M1_X3_WORLD_CLIP) && (BSP_RENDER_SCALE = 3)
+  .ifdef __QUAKE_PLAYABLE_LAYOUT_I__
+        BRUSH_ALIAS_DEPTH_ACCUMULATE_HELPER
+  .else
+        .res 54, $01 ; Match relocated BRUSH_ALIAS_DEPTH_ACCUMULATE_HELPER footprint for P_F3_GSU_ALIAS_FLY_CODE sizing.
+  .endif
+.endif
 
 ; ROM mask setup invokes the existing projected-span kernels in bank $70.
 FlyBrushMaskCallRAM:

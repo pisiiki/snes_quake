@@ -426,7 +426,7 @@ def shotgun_hull_outputs(bsp, origin, *, exit_movers=False):
     }, include
 
 
-def static_level_hull_outputs(bsp, origin, *, point, static_models=None, e1m2=False, e1m3=False):
+def static_level_hull_outputs(bsp, origin, *, point, static_models=None, e1m2=False, e1m3=False, e1m4=False):
     """Union world and solid inline hulls with optional axial brush motion."""
     from snes_tooling.quake.quake_bsp_assets import parse_entities
 
@@ -479,6 +479,15 @@ def static_level_hull_outputs(bsp, origin, *, point, static_models=None, e1m2=Fa
         point_targets = (E1M3_STAIR_BUTTON,)
         if not {model for model, _ in axial_movers} <= set(model_ids):
             raise ValueError("E1M3 collision is missing an authored mover")
+    if e1m4:
+        from snes_tooling.quake.quake_e1m3_machinery import excluded_singleplayer_models
+        from snes_tooling.quake.quake_e1m4_machinery import E1M4_AXIAL_MOVERS
+
+        excluded = set(excluded_singleplayer_models(entities))
+        model_ids = tuple(model for model in model_ids if model not in excluded)
+        axial_movers = E1M4_AXIAL_MOVERS
+        if not {model for model, _ in axial_movers} <= set(model_ids):
+            raise ValueError("E1M4 collision is missing an authored mover")
     translated = [
         e
         for e in entities
@@ -492,7 +501,7 @@ def static_level_hull_outputs(bsp, origin, *, point, static_models=None, e1m2=Fa
         )
     payload, metadata, node_bytes, _ = _hull(
         bsp, origin, point=point, static_models=model_ids, axial_movers=axial_movers,
-        moving_bevels=e1m3, point_targets=point_targets,
+        moving_bevels=e1m3 or e1m4, point_targets=point_targets,
     )
     if axial_movers:
         metadata["axialMoverModels"] = [model for model, _ in axial_movers]

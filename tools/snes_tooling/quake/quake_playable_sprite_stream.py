@@ -42,8 +42,8 @@ def pixel_mapper(layout, module):
             if not 1 <= index < VIRTUAL_BANK or len(span.payload) != HALFBANK:
                 raise ValueError("invalid virtual sprite pixel chunk")
             return VIRTUAL_BANK + index, offset - span.original_offset
-        if index or placement.storage != "gsu":
-            raise ValueError("only sprite control chunk zero may remain resident")
+        if placement.storage != "gsu":
+            raise ValueError("resident sprite pixel chunk must be GSU-readable")
         return layout.relocate(module, bank, address)
     return pointer
 
@@ -74,6 +74,8 @@ def stream_files(layout, module):
             if placement.storage != "gsu":
                 raise ValueError("sprite control chunk zero must remain resident")
             seek = 0
+        elif placement.storage == "gsu":
+            seek = 0
         else:
             if placement.storage != "msu" or placement.size != HALFBANK:
                 raise ValueError("sprite pixel chunks must be complete mandatory MSU images")
@@ -86,7 +88,9 @@ def stream_files(layout, module):
     include = ("; Generated final-module sprite stream binding; source baselines omit it.\n"
         ".ifndef __QUAKE_PLAYABLE_SPRITE_STREAM_I__\n"
         "__QUAKE_PLAYABLE_SPRITE_STREAM_I__ = 1\n"
-        + ("PLAYABLE_SPRITE_STREAM = 1\n" if len(spans) > 1 else "")
+        + ("PLAYABLE_SPRITE_STREAM = 1\n" if any(
+            layout.placements[span.key].storage == "msu" for _, span in spans
+        ) else "")
         +
         f"SPRITE_STREAM_BANK_COUNT = {len(table) // 4}\n"
         "SPRITE_STREAM_BANK_RECORD_BYTES = 4\n"

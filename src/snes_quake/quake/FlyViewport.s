@@ -120,8 +120,16 @@ SetFly3MosaicDisplay:
         rts
 
 .segment "FLY_VIEWPORT_DATA"
+.if BSP_START_LARGE_PACKET
+; Keep START's shared viewport table byte-identical to its baseline when
+; playable sprite streaming shifts GSU_RECIPROCAL_OFFSET above $BD20.
+FLY3_RECIPROCAL_TABLE_ENTRIES = (GSU_TEXTURE_COLORMAP_OFFSET - $BD20) / 2
+.else
+FLY3_RECIPROCAL_TABLE_ENTRIES = GSU_RECIPROCAL_RAM_ENTRIES
+.endif
+.assert GSU_RECIPROCAL_RAM_ENTRIES <= FLY3_RECIPROCAL_TABLE_ENTRIES, error, "Fly3 reciprocal table shorter than RAM prefix"
 Fly3Reciprocal:
-  .repeat GSU_RECIPROCAL_RAM_ENTRIES, depth
+  .repeat FLY3_RECIPROCAL_TABLE_ENTRIES, depth
     .if depth < 4
         .word 0
     .else

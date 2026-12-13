@@ -107,8 +107,62 @@ def union_rows(rows, mapping):
     return tuple(bytes(row) for row in merged), changed
 
 
+def liquid_boundary_neighbors(boundaries, contents, leaf_marks):
+    """Find source leaves on opposite sides of the same authored liquid face."""
+    def cycle(points):
+        return min(points[i:] + points[:i] for i in range(len(points)))
+
+    by_winding = {}
+    owners = {face: [] for face, *_ in boundaries}
+    for leaf, marks in enumerate(leaf_marks):
+        if contents[leaf] == -2:
+            continue
+        for face in marks:
+            if face in owners:
+                owners[face].append(leaf)
+
+    for face, plane, side, material, points in boundaries:
+        by_winding.setdefault((plane, side, material, cycle(points)), []).append(face)
+
+    neighbors = [set() for _ in contents]
+    for face, plane, side, material, points in boundaries:
+        opposite = (plane, side ^ 1, material, cycle(points[::-1]))
+        for other in by_winding.get(opposite, ()):
+            for first in owners[face]:
+                for second in owners[other]:
+                    media = {contents[first], contents[second]}
+                    if len(media) == 2 and media.intersection((-3, -4, -5)):
+                        neighbors[first].add(second)
+    return tuple(tuple(sorted(row)) for row in neighbors)
+
+
+def liquid_camera_planes(planes, origin, step):
+    """Return exact signed camera coordinates for reachable axial liquid planes."""
+    coordinates = set()
+    extent = 128 * (16 // step)
+    for row in source_lattice_planes(planes, origin, step):
+        axes = np.flatnonzero(row[:3])
+        if len(axes) != 1:
+            raise ValueError("liquid visibility requires axial boundaries")
+        axis = int(axes[0])
+        value, remainder = divmod(int(row[3]), int(row[axis]))
+        if not remainder and -extent <= value < extent:
+            coordinates.add((axis, value))
+    return sorted(coordinates)
+
+
+def liquid_contact_rows(mapping, neighbors):
+    """Preserve both sides even when packed and source leaf IDs disagree."""
+    contacts = []
+    for leaf, sources in enumerate(mapping):
+        extra = {other for src in (leaf, *sources) for other in neighbors[src]}
+        if extra:
+            contacts.append(dict(packedLeaf=leaf, sourceLeaves=sorted(extra)))
+    return contacts
+
+
 def conservative_rows(rows, *, planes, packed_planes, nodes, leaves, root, origin, scale, camera_step=None,
-                      closed_contacts=False):
+                      closed_contacts=False, liquid_neighbors=None):
     """Exhaustively bind source leaf VIS to the native BSP traversal."""
     if camera_step is None:
         mapping, counts = _camera_mapping(planes, packed_planes, nodes,
@@ -139,6 +193,8 @@ def conservative_rows(rows, *, planes, packed_planes, nodes, leaves, root, origi
         changes=changes)
     if camera_step is not None:
         report['cameraDomain']['quakeUnitsPerStep'] = camera_step
+    if liquid_neighbors is not None:
+        report['liquidContactRows'] = liquid_contact_rows(mapping, liquid_neighbors)
     if closed_contacts:
         report.update(contract='finite-closed-source-camera-pvs-union-v3',
                       planeTie='packed back; union exact nonsolid source contacts')

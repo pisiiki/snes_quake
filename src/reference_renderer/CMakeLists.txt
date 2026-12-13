@@ -61,6 +61,7 @@ add_executable(quake_bsp_reference_renderer
     gameplay_doors.cpp
     gameplay_e1m2.cpp
     gameplay_hub.cpp
+    gameplay_start_hazards.cpp
     gameplay_grunt.cpp
     gameplay_gibs.cpp
     gameplay_tests.cpp

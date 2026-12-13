@@ -2,7 +2,7 @@
 ; frozen E1M1 render. Within the far-to-near alias suffix, tag 01 means
 ; the link cannot cover this alias or a nearer one. Opaque facing treats
 ; it as unknown.
-.assert BSP_ALIAS_LIVE_POSES && !.defined(PLAYABLE_RESIDENT_WORLD), error, "Empty projection tags require fresh brush links"
+.assert !.defined(PLAYABLE_RESIDENT_WORLD), error, "Empty projection tags require fresh brush links"
 FlyBrushMaskProject:
         jal     BrushClipPreparedPolygon
         nop

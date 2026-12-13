@@ -28,9 +28,10 @@ def prepare_source_budget(example, *, source_shader=None, shader_preamble=b""):
         sprite = SPRITE_DIRECTORY.unpack_from(payload, header[10] + index * SPRITE_DIRECTORY.size)
         if sprite[0] >= 0x70:
             raise ValueError("sprite shader source budget requires original resident pixel pointers")
+    streaming = count > 1
     budget = ("; GSU-only source budget; all source sprite pixels remain resident.\n"
               ".ifndef __PLAYABLE_SPRITE_BUDGET_I__\n__PLAYABLE_SPRITE_BUDGET_I__ = 1\n"
-              + ("PLAYABLE_SPRITE_STREAM = 1\n" if count > 1 else "")
+              + ("PLAYABLE_SPRITE_STREAM = 1\n" if streaming else "")
               +
               f"SPRITE_STREAM_BANK_COUNT = {count}\n"
               "SPRITE_STREAM_BANK_RECORD_BYTES = 4\n.endif\n").encode("ascii")
@@ -54,5 +55,5 @@ def prepare_source_budget(example, *, source_shader=None, shader_preamble=b""):
     for path, blob in ((example / INCLUDE, budget), (shader, current)):
         if not path.is_file() or path.read_bytes() != blob:
             path.write_bytes(blob)
-    return dict(gsuOnly=True, residentSourcePixels=True, bankCount=count, streamingCode=count > 1,
+    return dict(gsuOnly=True, residentSourcePixels=True, bankCount=count, streamingCode=streaming,
                 shaderSha256=sha256(current).hexdigest(), includeSha256=sha256(budget).hexdigest())

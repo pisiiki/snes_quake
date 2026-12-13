@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build an SNES-compatible E1M3 BSP with the pinned EricW toolchain."""
+"""Build an SNES-compatible Quake BSP with the pinned EricW toolchain."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -16,7 +17,7 @@ import sys
 import time
 import zipfile
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import snes_tooling.quake.quake_asset_provenance as provenance
 from typing import Any, Sequence
 
@@ -512,6 +513,17 @@ def _extract_map(archive: Path, member_name: str = MAP_SOURCE_NAME) -> bytes:
         return source.read(matches[0])
 
 
+def _map_wad_path(map_payload: bytes) -> PurePosixPath:
+    matches = re.findall(rb'(?im)^[ \t]*"wad"[ \t]+"([^"\r\n]+)"', map_payload)
+    if len(matches) != 1:
+        raise ValueError("expected one map texture WAD declaration")
+    name = matches[0].decode("ascii").replace("\\", "/")
+    path = PurePosixPath(name)
+    if path.is_absolute() or ".." in path.parts or any(c in name for c in ":;") or path.suffix.lower() != ".wad":
+        raise ValueError(f"expected one relative texture WAD path, got {name!r}")
+    return path
+
+
 def build(args: argparse.Namespace) -> dict[str, Any]:
     started = time.monotonic()
     config_path = args.config.resolve()
@@ -547,11 +559,11 @@ def build(args: argparse.Namespace) -> dict[str, Any]:
     tools = _resolve_tools(args, configured, patch)
     profile = _load_profile(args.profile, configured)
     work = args.build_root.resolve() / "map"
-    gfx = work / "gfx"
-    gfx.mkdir(parents=True, exist_ok=True)
+    work.mkdir(parents=True, exist_ok=True)
     map_source_name = Path(str(configured.map_member)).name
     map_entry = str(configured.map_entry)
     map_payload = _extract_map(archive, map_source_name)
+    texture_wad = work / _map_wad_path(map_payload)
     map_path = work / map_source_name
     map_path.write_bytes(map_payload)
 
@@ -567,8 +579,9 @@ def build(args: argparse.Namespace) -> dict[str, Any]:
     )
     wad = shipping_path.with_suffix(".wad")
     if not wad.is_file():
-        raise RuntimeError("bsputil did not produce the expected E1M3 texture WAD")
-    shutil.copyfile(wad, gfx / "wizard.wad")
+        raise RuntimeError(f"bsputil did not extract textures from {map_entry}")
+    texture_wad.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(wad, texture_wad)
 
     commands = {
         "qbsp": [
@@ -672,7 +685,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--profile",
         type=Path,
-        help="experimental JSON override; omission uses the E1M3 reference build profile",
+        help="experimental JSON override; omission uses the configuration's tool flags",
     )
     parser.add_argument("--jobs", type=int, default=physical_core_count())
     parser.add_argument("--light-isa", choices=("sse2", "avx2"), default="sse2")
@@ -717,12 +730,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     if args.map_threads != configured.map_threads:
         parser.error("--map-threads must match the deterministic config value")
     if args.max_world_lightmap_samples != configured.world_lightmap_samples:
-        parser.error("--max-world-lightmap-samples must match the E1M3 reference build profile")
+        parser.error("--max-world-lightmap-samples must match the BSP build configuration")
     if (
         args.max_inline_model_lightmap_samples
         != configured.inline_model_lightmap_samples
     ):
-        parser.error("--max-inline-model-lightmap-samples must match the E1M3 reference build profile")
+        parser.error("--max-inline-model-lightmap-samples must match the BSP build configuration")
     return args
 
 

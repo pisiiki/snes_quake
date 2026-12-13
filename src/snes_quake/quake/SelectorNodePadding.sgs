@@ -1,0 +1,25 @@
+; Keep the selector resume address stable across display modes.
+.if .defined(PLAYABLE_FLAT_BRUSH_FRAGMENT_SELECTOR) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_E1M1_X3_WORLD_CLIP))
+        .include "FlatBrushFragmentPatch.sgs"
+.endif
+.ifdef VISIBILITY_STREAM_SPARSE
+; Only a changed leaf requests a row. Leave the canonical leaf in R0
+; and clear every padded word before yielding the bus to the CPU.
+SelectorNewLeaf:
+.ifdef VISIBILITY_STREAM_REMAP
+        iwt     R10, #GSU_REMAP_SKIP_OFFSET
+        iwt     R12, #GSU_WORLD_VISIBILITY_CAPACITY/2+2
+.else
+        iwt     R10, #WORLD_VISIBILITY
+        iwt     R12, #GSU_WORLD_VISIBILITY_CAPACITY/2
+.endif
+        iwt     R13, #SelectorClearVisibilityLoop
+        move    R1, #0
+SelectorClearVisibilityLoop:
+        movew   (R10), R1
+        inc     R10
+        loop
+        inc     R10
+        bra     SelectorLeafChanged
+        nop
+.endif

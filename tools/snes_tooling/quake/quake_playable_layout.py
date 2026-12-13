@@ -5,7 +5,7 @@ GSU bank/address. CPU-only storage must never be admitted to a GSU pointer.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -21,6 +21,8 @@ CPU_MODULE_METADATA_OFFSET = 0x7F00
 CPU_MODULE_HEADER_OFFSET = 0x7FB0
 ROM_BYTES = 0x400000
 GSU_ROM_BYTES = 0x300000
+STOCK_QUAKEC_PROGRAM = "BSP_CPU_QUAKEC_STOCK_PROGRAM"
+PACKED_CAMERA_COLLISION_PREFIX = "BSP_COLLISION_PACKED_"
 
 
 def cpu_address(offset: int) -> int:
@@ -115,6 +117,31 @@ class Allocator:
         self.intervals.sort()
         return start
 
+    def free_windows(self, *, low, high, alignment=2, window=True, bank_bytes=HALFBANK):
+        """Return aligned free (offset, size) windows inside low..high."""
+        gaps, cursor = [], low
+        for begin, end, _ in sorted(self.intervals):
+            if begin >= high:
+                break
+            if end <= cursor:
+                continue
+            if begin > cursor:
+                gaps.append((cursor, min(begin, high)))
+            cursor = max(cursor, min(end, high))
+        if cursor < high:
+            gaps.append((cursor, high))
+        windows = []
+        for begin, end in gaps:
+            at = (begin + alignment - 1) // alignment * alignment
+            while at < end:
+                stop = min(end, (at // bank_bytes + 1) * bank_bytes) if window else end
+                if stop > at:
+                    windows.append((at, stop - at))
+                if not window:
+                    break
+                at = (stop + alignment - 1) // alignment * alignment
+        return windows
+
     def capacity_diagnostic(self, *, low, high, alignment=2, window=True, bank_bytes=HALFBANK):
         """Describe real free capacity separately from a bank-window limit."""
         gaps, cursor = [], low
@@ -128,15 +155,9 @@ class Allocator:
             cursor = max(cursor, min(end, high))
         if cursor < high:
             gaps.append((cursor, high))
-        largest = 0
-        for begin, end in gaps:
-            at = (begin + alignment - 1) // alignment * alignment
-            while at < end:
-                stop = min(end, (at // bank_bytes + 1) * bank_bytes) if window else end
-                largest = max(largest, stop - at)
-                if not window:
-                    break
-                at = (stop + alignment - 1) // alignment * alignment
+        windows = self.free_windows(low=low, high=high, alignment=alignment,
+                                    window=window, bank_bytes=bank_bytes)
+        largest = max((size for _, size in windows), default=0)
         return dict(totalFreeBytes=sum(end - begin for begin, end in gaps),
                     largestFreeGapBytes=max((end - begin for begin, end in gaps), default=0),
                     largestAlignedWindowBytes=largest, freeGapCount=len(gaps))
@@ -180,6 +201,14 @@ class Allocator:
             fit = None
         return self.reserve(min(candidates, key=fit)[1], size, key)
 
+    def allocate_cpu(self, size, key, *, alignment=2):
+        geometry = dict(alignment=alignment, bank_bytes=0x10000)
+        try:
+            return self.allocate(size, key, low=GSU_ROM_BYTES, high=ROM_BYTES, **geometry)
+        except RomAllocationError:
+            # Lower physical ROM also has a contiguous CPU mirror.
+            return self.allocate(size, key, low=0, high=GSU_ROM_BYTES, **geometry)
+
 
 def read_spans(module: int, rom: Path, debug: Path) -> list[Span]:
     image = rom.read_bytes()
@@ -209,7 +238,7 @@ SHARED_PREFIXES = ("BSP_DIVIDE_Q12_RECIPROCAL_", "BSP_CPU_HDMA_",
 SHARED_RAW_NAMES = frozenset(("BSPDATA", "BSP_CPU_MAP_TILEMAP", "BSP_WEAPON_DATA0",
                              "FLY_VIEWPORT_DATA", "SMPCODE", "BSP_CPU_MENU_FONT",
                              "BSP_QUAKEC_BYTECODE", "BSP_QUAKEC_FUNCTIONS", "BSP_CPU_MAP_SOUND",
-                             "BSP_CPU_WEAPON_SOUND", "LIBSFX_SMP"))
+                             "BSP_CPU_WEAPON_SOUND", "LIBSFX_SMP", STOCK_QUAKEC_PROGRAM))
 
 
 def share_identity(span, address_class):
@@ -227,6 +256,27 @@ CLASSIC_PREFIXES = ("BSP_WORLD_TEXTURE_", "BSP_WORLD_TEXCOORD_",
 REFERENCE_ONLY_WORLD = frozenset(("BSP_WORLD_LEAVES", "BSP_WORLD_MARKSURFACES",
                                  "BSP_WORLD_VISIBILITY_0", "BSP_WORLD_VISIBILITY_1"))
 WORLD_LIGHTMAP_SAMPLES = tuple(f"BSP_WORLD_LIGHTMAP_{i}" for i in range(5))
+
+
+def share_stock_quakec_program(layout: LevelLayout, data: list[Path]) -> None:
+    """Separate both copies of the common far-read program before allocation."""
+    modules = (MAP_NAMES.index("e1m3"), MAP_NAMES.index("start"))
+    canonical, duplicate = (
+        (data[module] / "QuakeBSPQuakeCCode.bin").read_bytes() for module in modules
+    )
+    if not canonical or canonical != duplicate:
+        return
+    size = len(canonical)
+    keys = tuple((module, "BSP_QUAKEC_BYTECODE") for module in modules)
+    spans = tuple(layout.spans[key] for key in keys)
+    if any(len(span.payload) <= size or not span.payload.startswith(canonical) for span in spans):
+        return
+    for span in spans:
+        program = replace(span, name=STOCK_QUAKEC_PROGRAM, payload=canonical)
+        tail = replace(span, original_offset=span.original_offset + size,
+                       run=span.run + size, payload=span.payload[size:])
+        layout.spans[program.key] = program
+        layout.spans[tail.key] = tail
 
 
 def brush_vertex_group(directory: Path, module: int):
@@ -279,6 +329,7 @@ class LevelLayout:
 
     def allocate(self, *, preferred_seed=None):
         reserved = self.allocator.intervals.copy()
+        fixed_placements = self.placements.copy()
         try:
             if preferred_seed is None:
                 return self._allocate()
@@ -290,26 +341,37 @@ class LevelLayout:
         except RomAllocationError as error:
             if not self.reclaim_module_tails or error.region not in ((0, GSU_ROM_BYTES), (GSU_ROM_BYTES, ROM_BYTES)):
                 raise
+        # Try the original size order with texture-friendly fit before shuffling.
+        self.allocator.intervals = reserved.copy()
+        self.placements = fixed_placements.copy()
+        self.allocator.preserve_texture_windows = True
+        try:
+            return self._allocate()
+        except RomAllocationError:
+            pass
+        finally:
+            self.allocator.preserve_texture_windows = False
         # Try deterministic orders for similarly sized spans with both fit
         # policies. If needed, pack the bank-local presentation pages earlier
         # so their CPU spill does not compete with the last texture windows.
         attempts = 128
         try:
-            policies = ((True, 0), (False, 0), (True, 1536), (False, 1536))
-            for preserve_texture_windows, presentation_bias in policies:
+            policies = ((True, 0, 512), (False, 0, 512), (True, 1536, 512), (False, 1536, 512),
+                        (True, 0, 2048), (False, 0, 2048))
+            for preserve_texture_windows, presentation_bias, jitter in policies:
                 self.allocator.preserve_texture_windows = preserve_texture_windows
                 for seed in range(attempts):
                     self.allocator.intervals = reserved.copy()
-                    self.placements.clear()
+                    self.placements = fixed_placements.copy()
                     try:
-                        return self._allocate(Random(seed), presentation_bias=presentation_bias)
+                        return self._allocate(Random(seed), presentation_bias=presentation_bias, jitter=jitter)
                     except RomAllocationError:
-                        if (preserve_texture_windows, presentation_bias) == policies[-1] and seed == attempts - 1:
+                        if (preserve_texture_windows, presentation_bias, jitter) == policies[-1] and seed == attempts - 1:
                             raise
         finally:
             self.allocator.preserve_texture_windows = False
 
-    def _allocate(self, order=None, *, presentation_bias=0):
+    def _allocate(self, order=None, *, presentation_bias=0, jitter=512):
         def group_order(rows):
             return sorted(rows, key=lambda _: order.random()) if order else rows
 
@@ -320,6 +382,8 @@ class LevelLayout:
         shared_weapon_tables = []
         for span in self.spans.values():
             key, size = span.key, len(span.payload)
+            if key in self.placements:
+                continue
             if self.hardware_weapon_obj and span.name == "BSP_WEAPON_TABLES" and span.module:
                 shared_weapon_tables.append(span)
             elif span.name in CODE_NAMES:
@@ -332,9 +396,10 @@ class LevelLayout:
                       and span.module in getattr(self, "world_coordinate_modules", ()))
                   or (span.name in WORLD_LIGHTMAP_SAMPLES and
                       span.module in getattr(self, "world_lightmap_plans", {}))
-                  or (span.name.startswith("BSP_ALIAS_") and span.name[10:].isdigit() and int(span.name[10:]) > 0)):
+                  or (span.name.startswith("BSP_ALIAS_")
+                      and span.name[10:].isdigit() and int(span.name[10:]) > 0)):
                 sidecar_data.append(span)
-            elif span.run >> 16 in (0x70, 0x71) and span.name != "GSU_AUX_CODE":
+            elif span.run >> 16 in (0x70, 0x71):
                 msu_cursor = (msu_cursor + 15) & -16
                 self.placements[key] = Placement(msu_cursor, size, "msu")
                 msu_cursor += size
@@ -346,20 +411,11 @@ class LevelLayout:
             msu_cursor = (msu_cursor + 15) & -16
             self.placements[span.key] = Placement(msu_cursor, len(span.payload), "msu")
             msu_cursor += len(span.payload)
-        for module in self.modules:
-            members = sorted((s for s in pending if s.module == module
-                              and s.name.startswith("BSP_COLLISION_PACKED_")),
-                             key=lambda s: s.original_offset)
-            if members:
-                extent = sum(len(s.payload) for s in members)
-                base = self.allocator.allocate(extent, (module, "collision"),
-                    low=GSU_ROM_BYTES, high=ROM_BYTES, alignment=0x10000, window=False)
-                cursor = base
-                for span in members:
-                    self.placements[span.key] = Placement(cursor, len(span.payload), "cpu")
-                    cursor += len(span.payload)
-                keys = {s.key for s in members}
-                pending = [s for s in pending if s.key not in keys]
+        vm = self._reserve_e1m1_vm()
+        packed_blend = b""
+        if vm is not None:
+            vm_keys, blend_offset, packed_blend = vm
+            pending = [span for span in pending if span.key not in vm_keys]
         # Allocate complete classic-bank runs first. Their readers advance
         # ROMB at 32 KiB boundaries, so arbitrary tail packing is invalid.
         for module in self.modules:
@@ -433,7 +489,8 @@ class LevelLayout:
         # Include bank-local presentation ROM alongside module code and tables in
         # the size-ordered fit. All use the same 64 KiB CPU mirror windows.
         pending.extend(Span(-1, name, 0, 0, data) for name, data in
-                       getattr(self, "presentation_parts", {}).items())
+                       getattr(self, "presentation_parts", {}).items()
+                       if not packed_blend or name != "pickup-blend")
         self.presentation_offsets = {}
         def region(s):
             if s.module == -1:
@@ -449,7 +506,7 @@ class LevelLayout:
                 # Both CPU-only tables fit small tails. Place them after
                 # the spans that require larger or GSU-readable windows.
                 return True, HALFBANK, span.key
-            variation = 512 * (order.random() - .5) if order else 0
+            variation = jitter * (order.random() - .5) if order else 0
             priority = presentation_bias if span.module == -1 else 0
             return region(span) != "classic", -len(span.payload) - priority + variation, span.key
 
@@ -460,21 +517,14 @@ class LevelLayout:
             if identity is not None and identity in shared:
                 offset = shared[identity]
             else:
-                low, high = ((GSU_ROM_BYTES, ROM_BYTES) if kind == "cpu" else
-                             (0, 0x200000 if kind == "classic" else GSU_ROM_BYTES))
-                geometry = dict(alignment=HALFBANK if size > HALFBANK and span.name.startswith("BSP_SHARED_TEXEL_")
-                                else 256 if span.name == "SMPCODE" else 2 if span.module == -1 else 16,
-                                bank_bytes=0x10000 if kind == "cpu" else HALFBANK,
-                                window=not (size > HALFBANK and span.name.startswith("BSP_SHARED_TEXEL_")))
-                try:
-                    offset = self.allocator.allocate(size, span.key, low=low, high=high, **geometry)
-                except RomAllocationError:
-                    if kind != "cpu":
-                        raise
-                    # CPU-only data uses the contiguous $C0..$FF CPU mirror.
-                    # Physical capacity below 3 MiB supports either processor.
-                    # Retain each CPU bank boundary and the original alignment.
-                    offset = self.allocator.allocate(size, span.key, low=0, high=GSU_ROM_BYTES, **geometry)
+                wide_texture = size > HALFBANK and span.name.startswith("BSP_SHARED_TEXEL_")
+                alignment = HALFBANK if wide_texture else 256 if span.name == "SMPCODE" else 2 if span.module == -1 else 16
+                if kind == "cpu":
+                    offset = self.allocator.allocate_cpu(size, span.key, alignment=alignment)
+                else:
+                    high = 0x200000 if kind == "classic" else GSU_ROM_BYTES
+                    offset = self.allocator.allocate(size, span.key, low=0, high=high,
+                                                     alignment=alignment, window=not wide_texture)
                 if identity is not None:
                     shared[identity] = offset
             if span.module == -1:
@@ -498,8 +548,39 @@ class LevelLayout:
             for module, plan in getattr(self, "world_affine_uv", {}).items()
             if plan.descriptor_bytes
         }
-        self._place_e1m1_vm_in_bytecode_bank()
+        if vm is None:
+            self._place_e1m1_vm_in_bytecode_bank()
+        elif packed_blend:
+            self.presentation_offsets["pickup-blend"] = blend_offset
+            self.presentation_parts["pickup-blend"] = self.pickup_blend = packed_blend
+            self.pickup_blend_packed = True
         return self
+
+    def _reserve_e1m1_vm(self):
+        """Keep the E1M1 interpreter, bytecode and exact packed palette together."""
+        from snes_tooling.quake.quake_pickup_notice import pack_pickup_blend
+
+        if not self.reclaim_module_tails:
+            return None
+        module = MAP_NAMES.index("e1m1")
+        keys = ((module, "BSP_QUAKEC_BYTECODE"), (module, "BSP_QUAKEC"))
+        if not all(key in self.spans for key in keys):
+            return None
+        bytecode, code = (self.spans[key] for key in keys)
+        code_offset = (len(bytecode.payload) + 15) & -16
+        blend_offset = (code_offset + len(code.payload) + 1) & -2
+        blend = pack_pickup_blend(self.pickup_blend) if getattr(self, "pickup_blend", None) else b""
+        extent = blend_offset + len(blend)
+        if extent > 0x10000:
+            return None
+        try:
+            base = self.allocator.allocate(extent, (module, "QuakeC VM bank"),
+                                           low=GSU_ROM_BYTES, high=ROM_BYTES, alignment=16, bank_bytes=0x10000)
+        except RomAllocationError:
+            return None
+        for span, offset in ((bytecode, base), (code, base + code_offset)):
+            self.placements[span.key] = Placement(offset, len(span.payload), "cpu")
+        return keys, base + blend_offset, blend
 
     def _place_e1m1_vm_in_bytecode_bank(self):
         """Try a swap within CPU ROM after the renderer placements are fixed."""

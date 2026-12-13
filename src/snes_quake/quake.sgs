@@ -5,11 +5,14 @@
 .include "GSU_Primitives.i"
 .include "MemoryMap.i"
 .ifdef E1M1_FLY_LARGE_PACKET
-PLAYABLE_RECTANGULAR_POT_SAMPLER = 1
 PLAYABLE_SIGNED_LIGHTMAP_INTERPOLATION = 1
 PLAYABLE_LIGHTMAP_ZERO_T = 1
 .endif
 .include "quake/Viewport.i"
+; The fast sampler keeps separate S/T masks in both E1M1 view scales.
+.if (.defined(E1M1_FLY_LARGE_PACKET) && (BSP_RENDER_SCALE = 2)) || (.defined(PLAYABLE_E1M1_X3_WORLD_CLIP) && (BSP_RENDER_SCALE = 3))
+PLAYABLE_RECTANGULAR_POT_SAMPLER = 1
+.endif
 .include "Data/Fly3x/WorldLightmapProof.i"
 .include "Data/QuakeBSPWeaponSpritesMask.i"
 
@@ -71,18 +74,35 @@ Next:
   .endif
 .endmacro
 
-.macro QuakeDecodeWorldLightmap unpack
-        lm      R4, (LIGHTMAP_ROM_ADDRESS)
-        GSU_SET_ROM_BUFFER_ADDRESS R4
+.macro QuakeLightmapSampleCount
         lm      R0, (LIGHTMAP_WIDTH)
+  .ifdef PLAYABLE_SWITCHED_LIGHTS
+        jal     DecodeSwitchedGridCount
+        nop
+  .else
         lm      R6, (LIGHTMAP_HEIGHT)
         with    R0
         umult   R6
+  .endif
+.endmacro
+
+.macro QuakeUnpackLightmap unpack
+  .ifdef PLAYABLE_SWITCHED_LIGHTS
+        jal     SwitchedGridCacheEntry
+  .else
+        jal     unpack
+  .endif
+        nop
+.endmacro
+
+.macro QuakeDecodeWorldLightmap unpack
+        lm      R4, (LIGHTMAP_ROM_ADDRESS)
+        GSU_SET_ROM_BUFFER_ADDRESS R4
+        QuakeLightmapSampleCount
         move    R12, R0
         iwt     R10, #GSU_LIGHTMAP_CACHE_OFFSET
         sm      (LIGHTMAP_ROM_ADDRESS), R10
-        jal     unpack
-        nop
+        QuakeUnpackLightmap unpack
 .endmacro
 
 .macro QuakeRouteWorldLightmap missing, resident
@@ -110,20 +130,21 @@ QUAKE_CACHED_LIGHTMAP_BLOCK8 = 1
 .endif
 
 .ifdef PLAYABLE_LAZY_WORLD_LIGHTMAP
-  .if BSP_RENDER_SCALE = 2
+  .if (BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_E1M1_X3_WORLD_CLIP)
+PLAYABLE_LIGHTMAP_AT_RASTER = 1
     .assert .defined(PLAYABLE_EMPTY_COMPOSED), error, "Deferred world lightmaps require an empty composed cache"
     .assert !.defined(QUAKE_MSU_CACHE), error, "Deferred world lightmap code must run from GSU AUX RAM"
   .endif
 .endif
 
 .macro TexturePrepareWorldLightmap
-  .if (!.defined(PLAYABLE_LAZY_WORLD_LIGHTMAP)) || (BSP_RENDER_SCALE <> 2)
+  .ifndef PLAYABLE_LIGHTMAP_AT_RASTER
         jal     TextureLoadFaceLightmap
   .endif
 .endmacro
 
 .macro TextureWorldLightmapDispatchPadding
-  .if .defined(PLAYABLE_LAZY_WORLD_LIGHTMAP) && (BSP_RENDER_SCALE = 2)
+  .ifdef PLAYABLE_LIGHTMAP_AT_RASTER
         ; Keep the pinned T4 patch boundaries without executing the filler.
         .res 5, $01
   .endif
@@ -132,6 +153,14 @@ QUAKE_CACHED_LIGHTMAP_BLOCK8 = 1
 .include "quake/PacketSelection.sgs"
 .include "quake/PacketEmissionAndTextureSetup.sgs"
 .include "quake/ComposedSurfaceCacheRoutes.i"
+; T4's two- and three-pixel tails must clear the repeat flag in R11
+; before the paired sampler packs it alongside the lightmap stride.
+.if .defined(PLAYABLE_PAIRED_TEXEL_REUSE) && !.defined(PLAYABLE_PAIRED_NO_PIXEL_REPEAT)
+PAIR_PIXEL_REPEAT = 1
+.endif
+.if .defined(PLAYABLE_PAIRED_WORLD_CODE) && ((BSP_RENDER_SCALE = 2) || ((BSP_RENDER_SCALE = 3) && .defined(PLAYABLE_E1M1_SHADED_PROJECTOR))) && .defined(PLAYABLE_PAIRED_CACHED_SHORT_SPANS) && .defined(PLAYABLE_PAIRED_TEXEL_REUSE) && (BSP_COMPOSED_CACHE_SELECTED_FACE_COUNT = 0) && .defined(PLAYABLE_SHORT_LIGHTMAP_CARRY) && .defined(PLAYABLE_PAIRED_FAST_INTERPOLATION) && .defined(BSP_WORLD_LIGHTMAP_CLOSED_GRID_PROVEN) && (BSP_WORLD_LIGHTMAP_CLOSED_GRID_PROVEN <> 0)
+PAIR_CACHED_T4_LOOP = 1
+.endif
 .include "quake/TextureRasterAndSampling.sgs"
 ; Keep the shared lightmapped helpers adjacent to their callers. The standalone
 ; albedo span follows them so its independent code cannot perturb that layout.
@@ -181,7 +210,7 @@ ClassifyClipOutcodeReturn:
 .include "quake/fly_full/MaskLightmapCold.sgs"
 
 .include "Data/Fly3x/quake.sgs.inc"
-.if .defined(PLAYABLE_PAIRED_WORLD_CODE) && (BSP_RENDER_SCALE = 2)
+.if .defined(PLAYABLE_PAIRED_WORLD_CODE) && ((BSP_RENDER_SCALE = 2) || ((BSP_RENDER_SCALE = 3) && .defined(PLAYABLE_E1M1_SHADED_PROJECTOR)))
 .include "quake/PairedWorldLightmap.sgs"
 .endif
 .if BSP_RENDER_SCALE = 2
@@ -213,6 +242,10 @@ ClassifyClipOutcodeReturn:
 .endif
 
 .include "quake/PacketScreenCache.sgs"
+
+.if .defined(PLAYABLE_MAP_ID) && (BSP_RENDER_SCALE = 2)
+.include "quake/DeathView.sgs"
+.endif
 
 .if .defined(PLAYABLE_RESIDENT_WORLD) && (BSP_RENDER_SCALE = 2) && !BSP_ALIAS_LIVE_POSES
 .include "quake/BrushResidentWorld.sgs"

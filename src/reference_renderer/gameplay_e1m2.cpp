@@ -1,6 +1,7 @@
 #include "gameplay_internal.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 
 namespace quake_bsp_reference {
 namespace {
@@ -84,6 +85,101 @@ void GameplaySession::Impl::e1m3_mover_tick(std::size_t index, const Json& mover
     exit_poses.at(index) = pose;
 }
 
+bool GameplaySession::Impl::e1m4_platform_blocked(const GamePoint& eye, const Json& mover,
+                                                 std::size_t index, int next)
+{
+    const auto& rider = mover.at("rider");
+    if (gs(player("HEALTH")) <= 0 ||
+        eye[0] < rider.at("eyeMinQ4").at(0).get<int>() || eye[0] > rider.at("eyeMaxQ4").at(0).get<int>() ||
+        eye[1] < rider.at("eyeMinQ4").at(1).get<int>() || eye[1] > rider.at("eyeMaxQ4").at(1).get<int>())
+        return false;
+    auto& offset = exit_offsets_q4.at(index);
+    const int delta = next - offset;
+    const bool on_top = walk.grounded && std::abs(eye[2] - offset - rider.at("floorQ4").get<int>()) <= 4;
+    auto relative = eye;
+    relative[2] = gs(eye[2] - (on_top ? 5 : delta));
+    const auto support = trace(eye, relative);
+    const auto plane = (support.plane & 0x1ff8U) |
+        (constant("WALK_HULL_EXTENDED_PLANES") ? (support.plane & 2U) << 12 : 0U);
+    const auto base = std::size_t(constant("WALK_HULL_PLANES"));
+    if (!support.hit || (support.plane & 0xe004) != 0xa004 ||
+        game_u16(bytes("QuakeBSPWalkHull.bin"), base + plane) != index + 1)
+        return false;
+    auto pushed = eye;
+    pushed[2] = gs(eye[2] + delta);
+    const int previous = offset;
+    if (delta < 0 && on_top)
+        offset = next;
+    if (trace(eye, pushed).hit)
+    {
+        offset = previous;
+        return true;
+    }
+    walk.from = walk.pending_xyz = pushed;
+    walk.pending = true;
+    return false;
+}
+
+void GameplaySession::Impl::e1m4_platforms_tick(const GamePoint& eye, const Json& movers)
+{
+    const auto first = std::size_t(constant("QC_E1M4_PLATFORM_FIRST"));
+    for (std::size_t slot = 0; slot < platform_phase.size(); ++slot)
+    {
+        const auto index = first + slot;
+        const auto& mover = movers.at(index);
+        auto& motion = platform_phase[slot];
+        auto& age = platform_age[slot];
+        auto& wait = platform_wait[slot];
+        const bool touched = gs(player("HEALTH")) > 0 && touches_box(eye, mover.at("centerTouch"));
+        if (motion == 0)
+        {
+            if (!touched)
+                continue;
+            motion = 1;
+            age = 0;
+        }
+        else if (motion == 2)
+        {
+            if (touched)
+                wait = mover.at("occupiedWaitQ6").get<GameWord>();
+            if (--wait)
+                continue;
+            motion = 3;
+            age = 0;
+            continue;
+        }
+        const auto duration = mover.at("ticksQ6").get<GameWord>();
+        const auto next = mover.at(motion == 1 ? "trajectoryQ4" : "descentQ4").at(age + 1).get<int>();
+        auto& offset = exit_offsets_q4[index];
+        if (offset != next)
+        {
+            if (e1m4_platform_blocked(eye, mover, index, next))
+            {
+                field(512, "HEALTH") = gw(gs(player("HEALTH")) - environmental_damage(1));
+                damage_flash = 4;
+                motion = motion == 1 ? 3 : 1;
+                age = std::min<GameWord>(gw(duration - age), gw(duration - 1));
+                continue;
+            }
+            offset = next;
+            walk.support_valid = false;
+        }
+        ++age;
+        const auto elapsed = motion == 1 ? age : duration - age;
+        auto& pose = exit_poses[index];
+        pose = 0;
+        for (const auto& threshold : mover.at("poseThresholds"))
+            if (elapsed >= threshold.get<int>())
+                ++pose;
+        if (age == duration)
+        {
+            motion = motion == 1 ? 2 : 0;
+            if (motion == 2)
+                wait = mover.at("platformWaitQ6").get<GameWord>();
+        }
+    }
+}
+
 void GameplaySession::Impl::e1m2_machinery_tick()
 {
     const auto& machinery = metadata().at("stockExitMachinery");
@@ -152,6 +248,8 @@ void GameplaySession::Impl::e1m2_machinery_tick()
             }
         }
     }
+    if (constant("QC_E1M4_LIFTS"))
+        e1m4_platforms_tick(point, movers);
     if (e1m3)
     {
         const auto index = std::size_t(constant("QC_E1M3_PLATFORM"));

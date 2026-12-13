@@ -1,6 +1,7 @@
 #include "gameplay_application.hpp"
 #include "audio.hpp"
 #include "gameplay_render.hpp"
+#include "gameplay_leaf_audio.hpp"
 #include "gameplay_script.hpp"
 #include "gameplay_tape.hpp"
 #include "viewport.hpp"
@@ -35,11 +36,11 @@ std::vector<GameplayAssets> load_maps(const std::vector<fs::path>& inputs)
     return result;
 }
 
-void write_json(const fs::path& path, const Json& value)
+void write_json(const fs::path& path, const Json& value, int indent = 2)
 {
     if (!path.parent_path().empty())
         fs::create_directories(path.parent_path());
-    const auto text = value.dump(2) + "\n";
+    const auto text = value.dump(indent) + "\n";
     write_file(path, {reinterpret_cast<const std::uint8_t*>(text.data()), text.size()});
 }
 
@@ -120,7 +121,7 @@ class PlayableWindow
 {
   public:
     PlayableWindow(GameplaySession& session, GameplayRenderer& renderer, const GameplayApplicationOptions& options,
-                   std::vector<std::string> map_names, bool has_face_colors) :
+                   std::vector<std::string> map_names, bool has_face_colors, std::vector<Vec3> start_fire_emitters) :
     session_(session),
     renderer_(renderer),
     options_(options),
@@ -130,6 +131,7 @@ class PlayableWindow
     recording_dir_(options.tape_record_dir.empty() ? fs::path("gameplay-tapes") : options.tape_record_dir),
     selected_map_(options.initial_map),
     has_face_colors_(has_face_colors),
+    start_fire_emitters_(std::move(start_fire_emitters)),
     sound_enabled_(!options.no_sound),
     sound_volume_(options.sound_volume)
     {
@@ -168,6 +170,8 @@ class PlayableWindow
         imgui_renderer_ = true;
         audio_pak_ = read_file(options_.pak);
         audio_ = std::make_unique<QuakeAudioSession>(std::span<const std::uint8_t>(audio_pak_));
+        if (std::ranges::find(map_names_, "start") != map_names_.end())
+            start_leaf_audio_.emplace(extract_pak_entry(audio_pak_, "maps/start.bsp"));
         session_.set_live_sound(sound_enabled_);
     }
 
@@ -337,7 +341,12 @@ class PlayableWindow
         {
             audio_->reset_live();
             audio_generation_ = generation;
+            if (snapshot_.map == "start")
+                for (const Vec3 origin : start_fire_emitters_)
+                    audio_->play_live("ambience/fire1.wav", 0, 0, 128, 192, origin, true);
         }
+        if (snapshot_.map == "start" && start_leaf_audio_)
+            audio_->set_live_leaf_ambience(start_leaf_audio_->volumes(snapshot_.eye_q4));
         audio_->synchronize(0.0, 0, source_view_transform(snapshot_.source_camera),
                             sound_enabled_, sound_volume_, true, {}, paused_);
         for (const auto& event : session_.take_sounds())
@@ -916,7 +925,9 @@ class PlayableWindow
     GameplayFrame last_frame_;
     std::vector<std::uint8_t> audio_pak_;
     std::unique_ptr<QuakeAudioSession> audio_;
+    std::optional<GameplayLeafAudio> start_leaf_audio_;
     std::uint64_t audio_generation_{};
+    std::vector<Vec3> start_fire_emitters_;
     bool sound_enabled_{};
     float sound_volume_{0.7F};
 };
@@ -931,8 +942,18 @@ int run_gameplay_application(const GameplayApplicationOptions& options)
         return asset.payloads.contains("QuakeBSPFaceColors.bin");
     });
     std::vector<std::string> map_names;
+    std::vector<Vec3> start_fire_emitters;
     for (const auto& asset : assets)
+    {
         map_names.push_back(asset.map);
+        const auto& gameplay = asset.manifest.at("metadata").at("gameplay");
+        if (asset.map == "start" && gameplay.contains("startTorchAudio"))
+            for (const auto& emitter : gameplay.at("startTorchAudio").at("emitters"))
+            {
+                const auto point = emitter.at("origin").get<std::array<double, 3>>();
+                start_fire_emitters.push_back({point[0], point[1], point[2]});
+            }
+    }
     GameplaySession session(std::move(assets), options.initial_map);
     int result = 0;
     if (!options.script.empty())
@@ -951,7 +972,7 @@ int run_gameplay_application(const GameplayApplicationOptions& options)
         for (const auto& path : options.assets)
             report["assetManifests"].push_back(fs::absolute(path).string());
         report["elapsedSeconds"] = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
-        write_json(options.report, report);
+        write_json(options.report, report, script.value("compactServicePhases", false) ? -1 : 2);
     }
     else
     {
@@ -960,7 +981,8 @@ int run_gameplay_application(const GameplayApplicationOptions& options)
             fail("baked face colors require an updated playable gameplay asset bundle");
         if (options.face_colors)
             session.set_render_technique(3);
-        result = PlayableWindow(session, renderer, options, std::move(map_names), has_face_colors).run();
+        result = PlayableWindow(session, renderer, options, std::move(map_names), has_face_colors,
+                                std::move(start_fire_emitters)).run();
     }
     std::cout << "Gameplay " << (result == 0 ? "passed" : "failed") << "; elapsed="
               << std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count() << "s\n";

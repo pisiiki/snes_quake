@@ -70,8 +70,9 @@ def planar_stream(archive, palette):
     for start in (0, RECORDS):
         maximum = len(packets[start]) + sum(max(len(packet) - 2 for packet in packets[pos:pos + 10])
                                            for pos in range(start + 1, start + RECORDS, 10))
-        if maximum > (8192 if start else 8192 - 1024):
-            raise ValueError("intermission overlay overlaps the live thinker cache")
+        # Match the terminal map's shared WRAM cache and include the sentinel.
+        if maximum > 0x1900:
+            raise ValueError("intermission overlay exceeds its WRAM allocation")
     index = bytearray()
     payload = bytearray()
     for packet in packets:

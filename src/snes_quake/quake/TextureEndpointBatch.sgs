@@ -33,7 +33,7 @@ TexturePrepareFaceEndpointBatch:
         sm      (GSU_TEXTURE_ENDPOINT_RETURN_OFFSET), R11
         ; A partial stream must never become observable. Publish only after
         ; every staged row has fit in the bounded arena.
-        move    R0, #0
+        sub     R0
         sm      (GSU_TEXTURE_ENDPOINT_READ_PTR_OFFSET), R0
         sm      (GSU_TEXTURE_ENDPOINT_WORLD_PROOF_OFFSET), R0
         lm      R0, (TEXTURE_LIGHTMAP_FAST_ROUTINE)
@@ -54,7 +54,6 @@ TextureEndpointBatchEligible:
 TextureEndpointBatchMathCall:
         jal     TextureEndpointBatchMath
 .assert * - TextureEndpointBatchMathCall = 5, error, "Endpoint math JAL operand contract changed"
-        nop
 
 TextureEndpointBatchNextRow:
         lm      R0, (GSU_TEXTURE_ENDPOINT_ROWS_LEFT_OFFSET)
@@ -72,39 +71,48 @@ TextureEndpointBatchRowAvailable:
 TextureEndpointLoadRowCall:
         jal     TextureEndpointLoadRow
 .assert * - TextureEndpointLoadRowCall = 5, error, "Endpoint loader JAL operand changed"
-        nop
 
         ; Match ReplayRows' covered-interval conversion byte for byte.
         ; The raw endpoints loaded by the cached helper are still live, so
         ; covered-interval conversion does not reload either word.
-        iwt     R0, #59
-        with    R1
+        ibt     R0, #59
+        from    R1
         add     R0
-        BSP_ARITH_SHIFT7 R1, R2
-        moves   R1, R1
-        bpl     TextureEndpointBatchFirstReady
-        nop
-        move    R1, #0
-TextureEndpointBatchFirstReady:
-        iwt     R0, #60
-        with    R3
+        bpl     TextureEndpointBatchFirstPos
+        add     R0
         sub     R0
-        BSP_ARITH_SHIFT7 R3, R4
+TextureEndpointBatchFirstPos:
+        to      R1
+        hib
+        ibt     R0, #60
+        from    R3
+        sub     R0
+        bmi     TextureEndpointBatchNextRow
+        add     R0
+        to      R3
+        hib
         move    R0, #BSP_VIEW_WIDTH-1
-        to      R4
-        sub     R3
+        cmp     R3
         bpl     TextureEndpointBatchLastReady
         nop
         move    R3, R0
 TextureEndpointBatchLastReady:
         from    R3
         sub     R1
-        bpl     TextureEndpointBatchNonempty
+        bmi     TextureEndpointBatchNextRow
         nop
-        GSU_ABSOLUTE_GOTO TextureEndpointBatchNextRow
 TextureEndpointBatchNonempty:
+.if (.defined(QUAKE_MSU_WORLD_KEEP) || .defined(PLAYABLE_MAP_ID)) && ((BSP_RENDER_SCALE = 2) || (BSP_RENDER_SCALE = 3))
+        ; Pack R12 = (END_X << 8) | SPAN_X (both <= 159 < 256); R12 is unused
+        ; across the entire endpoint math & divide closure.
+        from    R3
+        swap
+        to      R12
+        or      R1
+.else
         sm      (TEXTURE_SPAN_X), R1
         sm      (TEXTURE_SPAN_END_X), R3
+.endif
 
         ; As in the live span path, one reciprocal lookup serves every screen
         ; factor in this row. Depth-factor divides still perform their own
@@ -113,24 +121,23 @@ TextureEndpointBatchNonempty:
         lm      R0, (CONVEX_MIN_X)
         with    R2
         sub     R0
-        moves   R2, R2
         beq     TextureEndpointBatchSample
         nop
         jal     TextureEndpointPrepareDivideQ12
 
 TextureEndpointBatchSample:
-        ; Test capacity before doing an expensive exact projective sample.
+        ; Reuse the cached capacity gate and projective dispatch inside
+        ; TextureEndpointBatchMath instead of duplicating it in cold RAM.
+.if (.defined(QUAKE_MSU_WORLD_KEEP) || .defined(PLAYABLE_MAP_ID)) && ((BSP_RENDER_SCALE = 2) || (BSP_RENDER_SCALE = 3))
+        lm      R1, (GSU_TEXTURE_ENDPOINT_WRITE_PTR_OFFSET)
+        from    R12
+        lob
+        GSU_ABSOLUTE_GOTO TextureEndpointBatchSampleCheckTrampoline
+.else
         lm      R10, (GSU_TEXTURE_ENDPOINT_WRITE_PTR_OFFSET)
-        iwt     R1, #GSU_TEXTURE_ENDPOINT_STAGE_END
-        with    R10
-        cmp     R1
-        bcc     TextureEndpointBatchSampleFits
-        nop
-        GSU_ABSOLUTE_GOTO TextureEndpointBatchOverflow
-TextureEndpointBatchSampleFits:
         lm      R0, (TEXTURE_SPAN_X)
-        iwt     R11, #TextureEndpointCoordinates
-        GSU_ABSOLUTE_GOTO TextureEndpointProjectiveFactor
+        GSU_ABSOLUTE_GOTO TextureEndpointBatchSampleCached
+.endif
 
 ; Prepare ceil(2^27 / R2) for repeated screen-factor divisions in one row.
 TextureEndpointPrepareDivideQ12:
@@ -139,11 +146,14 @@ TextureEndpointPrepareDivideQ12:
 TextureEndpointBatchComplete:
   .ifdef BSP_WORLD_LIGHTMAP_CLOSED_GRID_PROVEN
     .if BSP_WORLD_LIGHTMAP_CLOSED_GRID_PROVEN
+      .ifdef PLAYABLE_E1M1_SHADED_PROJECTOR
+        GSU_ABSOLUTE_GOTO TextureEndpointValidateWorldFastRAM
+      .endif
+TextureEndpointValidateWorldSlowROM:
         ; Validate the actual reconstructed stream, including clipped edges.
         ; Source-vertex bounds alone do not constrain every legacy endpoint.
         move    R11, #BSP_LIGHTMAP_UNPACK_ROM_BANK
         iwt     R0, #.loword(TextureEndpointValidateWorldROM)
-        from    R0
         ljmp    R11
         nop
     .endif
@@ -154,9 +164,8 @@ TextureEndpointBatchPublish:
 TextureEndpointBatchReturn:
         lm      R11, (GSU_TEXTURE_ENDPOINT_RETURN_OFFSET)
         ret
-        nop
 TextureEndpointBatchOverflow:
-        move    R0, #0
+        sub     R0
         sm      (GSU_TEXTURE_ENDPOINT_READ_PTR_OFFSET), R0
         sm      (GSU_TEXTURE_ENDPOINT_WORLD_PROOF_OFFSET), R0
         bra     TextureEndpointBatchReturn
@@ -164,6 +173,7 @@ TextureEndpointBatchOverflow:
 
 ; Aligned Q15 reciprocals for widths1..8. Width1 has no remainder; its dummy
 ; coefficient is harmless. ROMB/R14 stay untouched by the bank0 word lookup.
+        .align  2, $01
 TextureCoordinateFractionScale:
         .assert (TextureCoordinateFractionScale & 1) = 0, lderror, "Coordinate fraction table must be word-aligned"
         .word   $0001, $4000, $2AAB, $2000
@@ -181,109 +191,257 @@ BrushPublishCoordinateCursor:
         iwt     R0, #GSU_TEXTURE_BLOCK_COORDS_OFFSET+4
         sm      (TEXTURE_COORD_PTR), R0
         ret
-        nop
 TexturePerspectiveSampleSpanBufferedFallback:
         GSU_ABSOLUTE_GOTO TexturePerspectiveSampleSpan
+        .align  2, $01
+TextureShortCarryPairs:
+.assert (TextureShortCarryPairs & 1) = 0, lderror, "Short carry pair table must be word-aligned"
+        .word   $2AAB, 2, $2000, 0, $199A, 4, $1556, 8, $124A, 12
+
+; Rare clamped-end exits live right before the pinned math cache so short
+; branches reach them without spending hot cache bytes or evicting CBR.
+.if (.defined(QUAKE_MSU_WORLD_KEEP) || .defined(PLAYABLE_MAP_ID)) && ((BSP_RENDER_SCALE = 2) || (BSP_RENDER_SCALE = 3))
+TextureEndpointBatchSampleCheckTrampoline:
+        ibt     R11, #BSP_LIGHTMAP_UNPACK_ROM_BANK
+        iwt     R0, #.loword(TextureEndpointBatchSampleCheckExactROM)
+        ljmp    R11
+        nop
+.endif
+TextureEndpointFactorZero:
+        lm      R5, (TEXTURE_BASE_DEPTH)
+        move    R3, #0
+        ret
+TextureEndpointFactorUnityLoad:
+        lm      R5, (TEXTURE_BASE_DEPTH)
+        lm      R7, (TEXTURE_DELTA_DEPTH)
+TextureEndpointFactorUnity:
+        iwt     R3, #4096
+        ret
+.if !((.defined(QUAKE_MSU_WORLD_KEEP) || .defined(PLAYABLE_MAP_ID)) && ((BSP_RENDER_SCALE = 2) || (BSP_RENDER_SCALE = 3)))
+TextureEndpointSampleReturn:
+        lm      R10, (GSU_TEXTURE_ENDPOINT_WRITE_PTR_OFFSET)
+        GSU_ABSOLUTE_GOTO TextureEndpointBatchSampleStoreCached
+.endif
+        ; Pin TextureEndpointDivideHotMirrorMiss to the exact 4 bytes directly
+        ; before TextureEndpointBatchMath so bcs from TextureEndpointDivideLookup
+        ; stays in short-branch range on all 5 maps.
+        .res $100 - 4 - (* - TexturePrepareFaceEndpointBatch)
+TextureEndpointDivideHotMirrorMiss:
+.if (.defined(QUAKE_MSU_WORLD_KEEP) || .defined(PLAYABLE_MAP_ID)) && ((BSP_RENDER_SCALE = 2) || (BSP_RENDER_SCALE = 3))
+        GSU_ABSOLUTE_GOTO TextureEndpointDivideHotMirrorMissSaveR1
+.else
+        GSU_ABSOLUTE_GOTO TextureEndpointDivideHotMirrorMissCold
+.endif
 
 ; The complete exact sample/divide dependency closure is one private cache
 ; window. TextureEndpointBatchMath executes CACHE once; the cold controller
 ; subsequently calls interior labels without evicting this window.
 ; Keep the window at B2A0 as cold entry points shrink or move.
-        .res $100 - (* - TexturePrepareFaceEndpointBatch)
 GSU_CACHE_KERNEL_BEGIN TextureEndpointBatchMath
         ret
-        nop
 
+.if !((.defined(QUAKE_MSU_WORLD_KEEP) || .defined(PLAYABLE_MAP_ID)) && ((BSP_RENDER_SCALE = 2) || (BSP_RENDER_SCALE = 3)))
 TextureEndpointPrepareDivideReady:
-        sm      (TEXTURE_RECIPROCAL_HIGH), R12
+        sm      (TEXTURE_RECIPROCAL_HIGH), R6
         sm      (TEXTURE_RECIPROCAL_LOW), R13
+TextureEndpointPrepareDivideRet:
         ret
-        nop
-
+.endif
 
 ; Evaluate one pixel center exactly like TexturePerspectiveSampleSpan.
 ; R5/R7 retain base/delta depth and R3 returns the perspective factor.
 ; R11 selects coordinate reconstruction or the buffered-depth continuation.
 TextureEndpointProjectiveFactor:
         BSP_SCALE_LOGICAL_TO_Q7 R0
-        iwt     R1, #64
-        add     R1
-        lm      R1, (CONVEX_MIN_X)
-        sub     R1
-        bpl     TextureEndpointSampleNumeratorPositive
-        nop
-        move    R0, #0
+        ibt     R4, #64
+        add     R4
+        lm      R4, (CONVEX_MIN_X)
+        sub     R4
+        dec     R0
+        bmi     TextureEndpointFactorZero
+        inc     R0
 TextureEndpointSampleNumeratorPositive:
-        lm      R2, (CONVEX_MAX_X)
-        with    R2
-        sub     R1
-        moves   R2, R2
-        bne     TextureEndpointSampleDenReady
-        nop
-        move    R3, #0
-        bra     TextureEndpointSampleFactorReady
+        lm      R9, (CONVEX_MAX_X)
+        with    R9
+        sub     R4
+        beq     TextureEndpointFactorZero
         nop
 TextureEndpointSampleDenReady:
-        to      R4
-        sub     R2
-        bmi     TextureEndpointSampleScreenDivide
-        nop
-        iwt     R3, #4096
-        bra     TextureEndpointSampleFactorReady
+        move    R8, R0
+        sub     R9
+        bpl     TextureEndpointFactorUnityLoad
         nop
 TextureEndpointSampleScreenDivide:
-        move    R8, R0
-        move    R9, R2
-        lm      R12, (TEXTURE_RECIPROCAL_HIGH)
+TextureEndpointSampleScreenDivideReady:
+        lm      R6, (TEXTURE_RECIPROCAL_HIGH)
         lm      R13, (TEXTURE_RECIPROCAL_LOW)
+.if (.defined(QUAKE_MSU_WORLD_KEEP) || .defined(PLAYABLE_MAP_ID)) && ((BSP_RENDER_SCALE = 2) || (BSP_RENDER_SCALE = 3))
+        ; Inline screen-divide multiply so the 85%+ exact path falls straight
+        ; into TextureEndpointSampleFactorReady with zero taken branches (-12c).
+        from    R8
+        lmult
+        move    R3, R4
+        move    R6, R13
+        from    R8
+        lmult
+        with    R4
+        add     R4
+        rol
+        with    R3
+        add     R0
+        from    R4
+        lsr
+        sub     R8
+        bcs     TextureEndpointSampleFactorReady
+        nop
+        GSU_ABSOLUTE_GOTO TextureEndpointScreenDivideCorrectCold
+.else
         iwt     R10, #TextureEndpointSampleFactorReady
-        GSU_ABSOLUTE_GOTO TextureEndpointDivideMultiply
+        GSU_ABSOLUTE_GOTO TextureEndpointDivideMultiplyR6
+.endif
 
 TextureEndpointSampleFactorReady:
-        ; Convert the screen factor to the exact perspective world factor.
+        ; Screen divide has R0 < R2 strictly so R3 <= 4095 (8*R3 < 32768).
         lm      R5, (TEXTURE_BASE_DEPTH)
-        ; R0 is dead before either multiply/unity continuation. The final
-        ; ADD has the original 4*factor operands, including all16-bit flags.
+        lm      R7, (TEXTURE_DELTA_DEPTH)
         from    R3
         add     R3
         add     R0
         to      R6
         add     R0
-        bmi     TextureEndpointFactorUnityProducts
-        nop
-        BSP_SIGNED_MUL_SCALED8_SHIFT12 R5
-        move    R12, R0
-        lm      R7, (TEXTURE_DELTA_DEPTH)
-        BSP_SIGNED_MUL_SCALED8_SHIFT_TRUNC12 R7
-        move    R1, R0
-        bra     TextureEndpointFactorProductsReady
-        nop
-        ; Both paths already exited; retain every following public entry.
-  .repeat 3
-        nop
-  .endrepeat
-TextureEndpointFactorUnityProducts:
-        move    R12, R5
-        lm      R7, (TEXTURE_DELTA_DEPTH)
-        move    R1, R7
-TextureEndpointFactorProductsReady:
-        to      R2
+        ; lmult computes R8=q=floor(R5*R3/4096) and R4+R4=16*((R5*R3) mod 4096).
         from    R5
+        lmult
+        to      R8
+        rol
+        moves   R7, R7
+        beq     TextureEndpointConstDepth
+        nop
+        BSP_SIGNED_MUL_SCALED8_SHIFT_TRUNC12 R7
+        ; Compute R2 = R5 + R7 - R0 in 4 bytes without spilling R0 into R1.
+        from    R5
+        sub     R0
+        to      R2
         add     R7
-        with    R2
-        sub     R1
-        from    R12
-        cmp     R2
+        from    R8
+        sub     R2
         beq     TextureEndpointFactorUnity
         nop
-        ; Preserve the factor continuation in R11 across reciprocal lookup.
-        move    R8, R12
+TextureEndpointDivideLaunch:
+        ; Preserve the factor continuation in R11 across reciprocal lookup;
+        ; fall straight into TextureEndpointDivideLookup without a branch.
         move    R9, R2
         iwt     R10, #TextureEndpointDivideFactorLoaded
-        GSU_ABSOLUTE_GOTO TextureEndpointDivideLookup
-TextureEndpointFactorUnity:
-        iwt     R3, #4096
+
+; Exact Q12 division using the same ceil-reciprocal and one-high correction as
+; TextureDivideQ12, but with a private multiply tail resident in this window.
+TextureEndpointDivideLookup:
+        ; Most perspective-depth denominators fit the RAM-resident reciprocal
+        ; mirror. Use its one-based biased addressing before falling back to
+        ; the complete banked ROM table.
+.ifdef PLAYABLE_WORLD_SCREEN_CACHE_FLAT_ONLY
+        ; Flat brush depths share this divider. Its cache occupies the
+        ; upper reciprocal mirror only while the Flat overlay is installed.
+        .export FlatBrushDepthMirrorLimit
+FlatBrushDepthMirrorLimit = * + 1
+.endif
+        iwt     R4, #GSU_DIVIDE_Q12_HOT_MIRROR_FULL_ENTRIES+1
+        from    R2
+        sub     R4
+        bcs     TextureEndpointDivideHotMirrorMiss
+        ; The miss stub's GSU_ABSOLUTE_GOTO (IWT R15) resets the unused prefix.
+        from    R2
+        add     R2
+        add     R0
+        iwt     R4, #GSU_DIVIDE_Q12_HOT_MIRROR_OFFSET-GSU_DIVIDE_Q12_RECIPROCAL_ENTRY_BYTES
+        with    R4
+        add     R0
+        sub     R0
+        ramb
+        movew   R6, (R4)
+        inc     R4
+        inc     R4
+        movew   R13, (R4)
+        inc     R0
+        ramb
+        jmp     R10
+        nop
+
+TextureEndpointDivideFactorLoaded:
+.if !((.defined(QUAKE_MSU_WORLD_KEEP) || .defined(PLAYABLE_MAP_ID)) && ((BSP_RENDER_SCALE = 2) || (BSP_RENDER_SCALE = 3)))
+        move    R10, R11
+.endif
+TextureEndpointDivideMultiply:
+TextureEndpointDivideMultiplyR6:
+        from    R8
+        lmult
+        move    R3, R4
+        move    R6, R13
+        from    R8
+        lmult
+        with    R4
+        add     R4
+        rol
+        with    R3
+        add     R0
+
+        ; R4 is twice the low-15-bit product remainder. As in the shared
+        ; divide tail, t>=numerator proves the estimate exact; only ambiguous
+        ; inputs leave this cache window for the complete correction compare.
+        from    R4
+        lsr
+        sub     R8
+.if (.defined(QUAKE_MSU_WORLD_KEEP) || .defined(PLAYABLE_MAP_ID)) && ((BSP_RENDER_SCALE = 2) || (BSP_RENDER_SCALE = 3))
+        bcs     TextureEndpointDivideReady
+        nop
+TextureEndpointDivideCorrect:
+        ; Inline exact one-high correction (4096*R8 - R3*R9 in [-R9, R9-1]) inside cache.
+        move    R6, R9
+        from    R3
+        lmult
+        from    R8
+        lob
+        swap
+        add     R0
+        add     R0
+        add     R0
+        add     R0
+        sub     R4
+        bpl     TextureEndpointDivideReady
+        nop
+        dec     R3
+TextureEndpointDivideReady:
         ret
+.else
+        bcs     TextureEndpointDivideReady
+        nop
+        GSU_ABSOLUTE_GOTO TextureEndpointDivideCorrectionCold
+TextureEndpointDivideReady:
+        jmp     R10
+        nop
+.endif
+
+; Constant-depth spans (DELTA_DEPTH=0): floor(4096*q/R5) = R3 - ceil(r/R5),
+; so r=0 -> R3, 0<r<=R5 -> R3-1, else fall back to exact divide.
+TextureEndpointConstDepth:
+        with    R4
+        add     R4
+        beq     TextureEndpointDivideReady
+        nop
+        iwt     R0, #$F000
+        and     R5
+        bne     TextureEndpointDivideReady
+        dec     R3
+        from    R5
+        add     R5
+        add     R0
+        add     R0
+        add     R0
+        cmp     R4
+        bcs     TextureEndpointDivideReady
+        nop
+        move    R2, R5
+        bra     TextureEndpointDivideLaunch
         nop
 
 TextureEndpointCoordinates:
@@ -299,92 +457,59 @@ TextureEndpointCoordinates:
         bmi     TextureEndpointCoordinatesUnity
         nop
         BSP_SIGNED_MUL_SCALED8_SHIFT_TRUNC12 R7
-        to      R8
+        to      R5
         add     R5
-        lm      R5, (TEXTURE_BASE_T)
+        lm      R2, (TEXTURE_BASE_T)
         lm      R7, (TEXTURE_DELTA_T)
+.if (.defined(QUAKE_MSU_WORLD_KEEP) || .defined(PLAYABLE_MAP_ID)) && ((BSP_RENDER_SCALE = 2) || (BSP_RENDER_SCALE = 3))
+        ; R1 holds GSU_TEXTURE_ENDPOINT_WRITE_PTR_OFFSET live across the row.
+        ; Start R5's 10-cycle RAM write now so it drains in parallel with T's multiply,
+        ; and fold both inc R1 steps into the bpl and GOTO delay slots.
+        movew   (R1), R5
+        from    R7
+        lmult
+        rol
+        bpl     @EndpointTTruncDone
+        inc     R1
+        with    R4
+        add     R4
+        with    R4
+        sub     #1
+        adc     #0
+@EndpointTTruncDone:
+        to      R6
+        add     R2
+        bra     TextureEndpointBatchSampleStoreTPlus2
+        inc     R1
+.else
+        lm      R10, (GSU_TEXTURE_ENDPOINT_WRITE_PTR_OFFSET)
+        ; Start R5's 10-cycle RAM write now so it drains in parallel with T's multiply.
+        movew   (R10), R5
         BSP_SIGNED_MUL_SCALED8_SHIFT_TRUNC12 R7
         to      R6
-        add     R5
-        move    R5, R8
-        bra     TextureEndpointSampleReturn
-        nop
-        ; Both paths already exited; retain every following public entry.
-  .repeat 3
-        nop
-  .endrepeat
+        add     R2
+        GSU_ABSOLUTE_GOTO TextureEndpointBatchSampleStoreTPlus1, shared_delay
+        inc     R10
+.endif
 TextureEndpointCoordinatesUnity:
-        lm      R0, (TEXTURE_DELTA_S)
+.if (.defined(QUAKE_MSU_WORLD_KEEP) || .defined(PLAYABLE_MAP_ID)) && ((BSP_RENDER_SCALE = 2) || (BSP_RENDER_SCALE = 3))
+        GSU_ABSOLUTE_GOTO TextureEndpointCoordinatesUnityCold
+.else
         with    R5
-        add     R0
+        add     R7
         lm      R6, (TEXTURE_BASE_T)
         lm      R0, (TEXTURE_DELTA_T)
         with    R6
         add     R0
-TextureEndpointSampleReturn:
-        lm      R10, (GSU_TEXTURE_ENDPOINT_WRITE_PTR_OFFSET)
-        GSU_ABSOLUTE_GOTO TextureEndpointBatchSampleStoreCached
-
-; Exact Q12 division using the same ceil-reciprocal and one-high correction as
-; TextureDivideQ12, but with a private multiply tail resident in this window.
-TextureEndpointDivideLookup:
-        ; Most perspective-depth denominators fit the RAM-resident reciprocal
-        ; mirror. Use its one-based biased addressing before falling back to
-        ; the complete banked ROM table.
-        iwt     R4, #GSU_DIVIDE_Q12_HOT_MIRROR_SAFE_ENTRIES+1
-        with    R2
-        cmp     R4
-        bcs     TextureEndpointDivideHotMirrorMiss
-        nop
-        with    R2
-        add     R2
-        with    R2
-        add     R2
-        iwt     R4, #GSU_DIVIDE_Q12_HOT_MIRROR_OFFSET-GSU_DIVIDE_Q12_RECIPROCAL_ENTRY_BYTES
-        with    R4
-        add     R2
-        move    R0, #0
-        ramb
-        movew   R12, (R4)
-        inc     R4
-        inc     R4
-        movew   R13, (R4)
-        move    R0, #1
-        ramb
-        jmp     R10
-        nop
-TextureEndpointDivideHotMirrorMiss:
-        GSU_ABSOLUTE_GOTO TextureEndpointDivideHotMirrorMissCold
-
-TextureEndpointDivideFactorLoaded:
-        move    R10, R11
-TextureEndpointDivideMultiply:
-        move    R6, R12
-        from    R8
-        lmult
-        move    R3, R4
-        move    R6, R13
-        from    R8
-        lmult
-        with    R4
-        add     R4
-        adc     R0
-        with    R3
-        add     R0
-
-        ; R4 is twice the low-15-bit product remainder. As in the shared
-        ; divide tail, t>=numerator proves the estimate exact; only ambiguous
-        ; inputs leave this cache window for the complete correction compare.
-        with    R4
-        lsr
-        with    R4
-        cmp     R8
-        bcs     TextureEndpointDivideReady
-        nop
-        GSU_ABSOLUTE_GOTO TextureEndpointDivideCorrectionCold
-TextureEndpointDivideReady:
-        jmp     R10
-        nop
+        GSU_ABSOLUTE_GOTO TextureEndpointSampleReturn
+.endif
+.if (.defined(QUAKE_MSU_WORLD_KEEP) || .defined(PLAYABLE_MAP_ID)) && ((BSP_RENDER_SCALE = 2) || (BSP_RENDER_SCALE = 3))
+TextureEndpointPrepareDivideReady:
+        sm      (TEXTURE_RECIPROCAL_HIGH), R6
+        sm      (TEXTURE_RECIPROCAL_LOW), R13
+        ret
+.endif
+        .res    $117 - (* - TextureEndpointBatchMath), $01
 
 ; Load one staged row while the private math cache is resident. Keep R1/R3 as
 ; the raw X endpoints for the cold controller's interval conversion.
@@ -437,77 +562,126 @@ TextureEndpointLoadRowStoreEnd:
 .assert TextureEndpointLoadRowStoreEnd - TextureEndpointLoadRowStore = 3, error, "Endpoint loader patch footprint changed"
         ret
         nop
+        .res    14, $01
 TextureEndpointLoadRowEnd:
-.assert TextureEndpointLoadRowEnd - TextureEndpointLoadRow = 68, error, "Original row loader extent changed"
+.assert TextureEndpointLoadRowEnd - TextureEndpointLoadRow = 82, error, "Original row loader extent changed"
 
-; Once a row has produced its first endpoint, keep the capacity gate and the
-; next projective dispatch in the same private window as the sampler. This is
-; ordinary face setup shared by sequenced playback and live fly rendering.
+; Once a row has passed its per-row stage-capacity gate, keep the endpoint
+; store and next-X projective dispatch in the same private window as the sampler.
+.if (.defined(QUAKE_MSU_WORLD_KEEP) || .defined(PLAYABLE_MAP_ID)) && ((BSP_RENDER_SCALE = 2) || (BSP_RENDER_SCALE = 3))
 TextureEndpointBatchSampleCached:
-        ; The store/advance tail passes the live write pointer and next X.
-        iwt     R1, #GSU_TEXTURE_ENDPOINT_STAGE_END
-        with    R10
-        cmp     R1
-        bcc     TextureEndpointBatchSampleCachedFits
-        nop
-        GSU_ABSOLUTE_GOTO TextureEndpointBatchOverflow
-TextureEndpointBatchSampleCachedFits:
+        from    R12
+        lob
         iwt     R11, #TextureEndpointCoordinates
+TextureEndpointBatchSampleGoProjective:
         GSU_ABSOLUTE_GOTO TextureEndpointProjectiveFactor
-
+TextureEndpointBatchSampleStoreTPlus2:
+        movew   (R1), R6
+        inc     R1
+        ; Unpack R12 = (END_X << 8) | SPAN_X while movew (R1), R6 drains;
+        ; the second inc R1 runs in beq's delay slot on both taken and fall-through paths.
+        from    R12
+        lob
+        from    R12
+        to      R2
+        hib
+        sub     R2
+        beq     TextureEndpointBatchSampleRowDoneSave
+        inc     R1
+        add     #8
+        bpl     @FinalEndpoint
+        add     R2
+        ; Interior endpoint (SPAN_X + 8 < END_X): 0 < num < MAX_X - MIN_X proven.
+        ; Defer CONVEX_MAX_X - CONVEX_MIN_X load (R9=0) to the ~15% correction path.
+        with    R12
+        add     #8
+        BSP_SCALE_LOGICAL_TO_Q7 R0
+        ibt     R4, #64
+        add     R4
+        lm      R4, (CONVEX_MIN_X)
+        to      R8
+        sub     R4
+        GSU_ABSOLUTE_GOTO TextureEndpointSampleScreenDivideReady
+@FinalEndpoint:
+        ; Setting R12=0 makes lob(R12)==hib(R12)==0 so StoreTPlus2 exits the row.
+        move    R0, R2
+        ibt     R12, #0
+        bra     TextureEndpointBatchSampleGoProjective
+        nop
+        ; Keep TextureEndpointBatchSampleRowDone pinned at $B442 (offset $1A2)
+        ; so T4EndpointNextRow overlays it cleanly across all maps.
+        .res    $1A2 - 3 - (* - TextureEndpointBatchMath), $01
+TextureEndpointBatchSampleRowDoneSave:
+        sm      (GSU_TEXTURE_ENDPOINT_WRITE_PTR_OFFSET), R1
+.else
+TextureEndpointBatchSampleCached:
+        iwt     R11, #TextureEndpointCoordinates
+        bra     TextureEndpointBatchSampleNextCached
+        nop
 TextureEndpointBatchSampleStoreCached:
         movew   (R10), R5
+TextureEndpointBatchSampleStoreT:
         inc     R10
+TextureEndpointBatchSampleStoreTPlus1:
         inc     R10
         movew   (R10), R6
         inc     R10
         inc     R10
-        sm      (GSU_TEXTURE_ENDPOINT_WRITE_PTR_OFFSET), R10
-
         lm      R0, (TEXTURE_SPAN_X)
         lm      R1, (TEXTURE_SPAN_END_X)
+        ; Overlap WRITE_PTR's 10-cycle RAM store with the end-of-row / next-X ALU.
+        sm      (GSU_TEXTURE_ENDPOINT_WRITE_PTR_OFFSET), R10
         cmp     R1
         beq     TextureEndpointBatchSampleRowDone
         nop
         ; Advance the next endpoint in the same private window. Only row and
         ; capacity control remain in the cold batch controller.
-        with    R0
         add     #8
-        to      R2
-        sub     R1
-        bmi     TextureEndpointBatchSampleNextXReady
+        cmp     R1
+        bcc     TextureEndpointBatchSampleNextXReady
         nop
         move    R0, R1
 TextureEndpointBatchSampleNextXReady:
         sm      (TEXTURE_SPAN_X), R0
-        GSU_ABSOLUTE_GOTO TextureEndpointBatchSampleCached
+TextureEndpointBatchSampleNextCached:
+        ; The store/advance tail passes the live write pointer and next X.
+        iwt     R1, #GSU_TEXTURE_ENDPOINT_STAGE_END
+        with    R10
+        cmp     R1
+        bcs     TextureEndpointBatchSampleOverflowStub
+        nop
+        GSU_ABSOLUTE_GOTO TextureEndpointProjectiveFactor
+TextureEndpointBatchSampleOverflowStub:
+        GSU_ABSOLUTE_GOTO TextureEndpointBatchOverflow
+.endif
 TextureEndpointBatchSampleRowDone:
         GSU_ABSOLUTE_GOTO TextureEndpointBatchNextRow
+        .res    10, $01
 
 ; The depth prepass returns each exact factor directly to this cached loop.
 ; Only span setup/completion crosses into the brush controller.
 TextureEndpointDepthBatch:
         lm      R0, (TEXTURE_SPAN_X)
+        lm      R1, (GSU_TEXTURE_ENDPOINT_WRITE_PTR_OFFSET)
         iwt     R11, #TextureEndpointDepthProduct
         GSU_ABSOLUTE_GOTO TextureEndpointProjectiveFactor
 TextureEndpointDepthProduct:
         BSP_SIGNED_MUL_UNIT_FACTOR_TRUNC12 R7, R3
         to      R5
         add     R5
-        lm      R10, (GSU_TEXTURE_ENDPOINT_WRITE_PTR_OFFSET)
-        movew   (R10), R5
-        inc     R10
-        inc     R10
-        sm      (GSU_TEXTURE_ENDPOINT_WRITE_PTR_OFFSET), R10
         lm      R0, (TEXTURE_SPAN_X)
-        lm      R1, (TEXTURE_SPAN_END_X)
-        cmp     R1
+        lm      R2, (TEXTURE_SPAN_END_X)
+        movew   (R1), R5
+        inc     R1
+        inc     R1
+        cmp     R2
         bne     TextureEndpointDepthNext
         inc     R0
+        sm      (GSU_TEXTURE_ENDPOINT_WRITE_PTR_OFFSET), R1
         GSU_ABSOLUTE_GOTO BrushArbiterPreparedDepthReady
 TextureEndpointDepthNext:
         sm      (TEXTURE_SPAN_X), R0
-        ; R0 is the next X; R11 still selects the depth product.
+        ; R0 is the next X; R1 holds the live write pointer; R11 selects depth product.
         GSU_ABSOLUTE_GOTO TextureEndpointProjectiveFactor
 
         ; Preserve the following auxiliary code and the pinned cache manifest.
@@ -522,23 +696,33 @@ GSU_CACHE_KERNEL_END TextureEndpointBatchMath
   .endrepeat
 
 .segment "GSU_TEXTURE_TAIL_CODE"
-TextureEndpointDivideCorrectionCold:
-.if .defined(QUAKE_MSU_WORLD_KEEP) && (BSP_RENDER_SCALE = 2)
-        ; q is exact or one high: signed low residual is within +/-32766.
-        move    R6, R9
-        from    R3
-        lmult
-        move    R12, R4
-        iwt     R6, #4096
-        from    R8
-        lmult
-        with    R12
-        sub     R4
-        bmi     TextureEndpointDivideCorrectionColdReady
+.if (.defined(QUAKE_MSU_WORLD_KEEP) || .defined(PLAYABLE_MAP_ID)) && ((BSP_RENDER_SCALE = 2) || (BSP_RENDER_SCALE = 3))
+TextureEndpointCoordinatesUnityCold:
+        with    R5
+        add     R7
+        movew   (R1), R5
+        inc     R1
+        lm      R6, (TEXTURE_BASE_T)
+        lm      R0, (TEXTURE_DELTA_T)
+        with    R6
+        add     R0
+        GSU_ABSOLUTE_GOTO TextureEndpointBatchSampleStoreTPlus2, shared_delay
+        inc     R1
+TextureEndpointDivideHotMirrorMissSaveR1:
+        iwt     R0, #TextureEndpointDivideFactorLoaded
+        from    R10
+        cmp     R0
+        bne     TextureEndpointDivideHotMirrorMissDirect
         nop
-        beq     TextureEndpointDivideCorrectionColdReady
-        nop
+        sm      (GSU_TEXTURE_ENDPOINT_WRITE_PTR_OFFSET), R1
+        iwt     R10, #TextureEndpointDivideFactorLoadedRestoreR1
+TextureEndpointDivideHotMirrorMissDirect:
+        GSU_ABSOLUTE_GOTO TextureEndpointDivideHotMirrorMissCold
+TextureEndpointDivideFactorLoadedRestoreR1:
+        lm      R1, (GSU_TEXTURE_ENDPOINT_WRITE_PTR_OFFSET)
+        GSU_ABSOLUTE_GOTO TextureEndpointDivideFactorLoaded
 .else
+TextureEndpointDivideCorrectionCold:
         move    R6, R9
         from    R3
         lmult
@@ -559,12 +743,12 @@ TextureEndpointDivideCorrectionCold:
         nop
         beq     TextureEndpointDivideCorrectionColdReady
         nop
-.endif
 TextureEndpointDivideCorrectionColdApply:
         dec     R3
 TextureEndpointDivideCorrectionColdReady:
         jmp     R10
         nop
+.endif
 
 .segment "GSU_AUX_CODE"
 ; Cold coordinate-block setup was displaced from the active lightmap cache by
@@ -660,20 +844,24 @@ TextureBuildCoordinateTPositive:
 ; estimate exact. Inputs and output match TextureDivideQ12LoadedCached:
 ; R8=numerator, R9=denominator, R3=estimate; returns exact quotient in R3.
 TextureDivideQ12CorrectionCold:
-.if .defined(QUAKE_MSU_WORLD_KEEP) && (BSP_RENDER_SCALE = 2)
-        ; q is exact or one high: signed low residual is within +/-32766.
+.if (.defined(QUAKE_MSU_WORLD_KEEP) || .defined(PLAYABLE_MAP_ID)) && ((BSP_RENDER_SCALE = 2) || (BSP_RENDER_SCALE = 3))
+        ; q is exact or one high: signed low residual 4096*R8 - R3*R9 is in [-R9, R9-1].
         move    R6, R9
         from    R3
         lmult
-        move    R12, R4
-        iwt     R6, #4096
         from    R8
-        lmult
-        with    R12
+        lob
+        swap
+        add     R0
+        add     R0
+        add     R0
+        add     R0
         sub     R4
-        bmi     TextureDivideQ12CorrectionColdReady
+        bpl     TextureDivideQ12CorrectionColdReady
         nop
-        beq     TextureDivideQ12CorrectionColdReady
+        dec     R3
+TextureDivideQ12CorrectionColdReady:
+        ret
         nop
 .else
         move    R6, R9
@@ -696,12 +884,12 @@ TextureDivideQ12CorrectionCold:
         nop
         beq     TextureDivideQ12CorrectionColdReady
         nop
-.endif
 TextureDivideQ12CorrectionColdApply:
         dec     R3
 TextureDivideQ12CorrectionColdReady:
         ret
         nop
+.endif
 
 .if BSP_RENDER_SCALE = 2
   .ifdef PLAYABLE_Q12_QUOTIENT_PROOF
@@ -771,7 +959,7 @@ TextureEndpointValidateWorldSMax:
         iwt     R0, #$FFFF
 TextureEndpointValidateWorldTMax:
         move    R4, R0
-.if .defined(PLAYABLE_ENDPOINT_RANGE_CHECK) && (BSP_RENDER_SCALE = 2)
+.ifdef PLAYABLE_ENDPOINT_RANGE_CHECK
         ; Keep the saturated bounds. Subtracting the raw signed minimum
         ; wraps below-range values above the inclusive interval length.
         with    R2
@@ -792,7 +980,7 @@ TextureEndpointValidateWorldTMax:
         beq     TextureEndpointValidateWorldDone
         nop
 TextureEndpointValidateWorldLoop:
-.if .defined(PLAYABLE_ENDPOINT_RANGE_CHECK) && (BSP_RENDER_SCALE = 2)
+.ifdef PLAYABLE_ENDPOINT_RANGE_CHECK
         movew   R0, (R10)
         sub     R1
         cmp     R2
@@ -840,3 +1028,42 @@ TextureEndpointValidateWorldDone:
         ljmp    R11
         nop
 GSU_CACHE_KERNEL_END TextureEndpointValidateWorldROM
+
+.if (BSP_RENDER_SCALE = 2) || (BSP_RENDER_SCALE = 3)
+; Exact per-row stage overflow check used only when WRITE_PTR is within one
+; maximum-width row of GSU_TEXTURE_ENDPOINT_STAGE_END (<0.5% of rows).
+; Emitted unconditionally for scales 2 and 3 so source sizing matches relocated links.
+TextureEndpointBatchSampleCheckExactROM:
+        from    R12
+        to      R2
+        hib
+        from    R12
+        lob
+        from    R2
+        sub     R0
+        add     #7
+        lsr
+        lsr
+        lsr
+        add     R0
+        add     R0
+        add     R1
+        iwt     R2, #GSU_TEXTURE_ENDPOINT_STAGE_END
+        cmp     R2
+        bcs     @Overflow
+        nop
+        from    R12
+        lob
+        iwt     R11, #TextureEndpointBatchSampleCached
+        ibt     R9, #$70
+        iwt     R4, #TextureEndpointBatchMath
+        from    R4
+        ljmp    R9
+        nop
+@Overflow:
+        ibt     R9, #$70
+        iwt     R4, #TextureEndpointBatchOverflow
+        from    R4
+        ljmp    R9
+        nop
+.endif

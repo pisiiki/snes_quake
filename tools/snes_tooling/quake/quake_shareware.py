@@ -100,8 +100,8 @@ def find_bsdtar() -> str:
         if executable is not None and _is_libarchive_bsdtar(executable):
             return executable
     raise FileNotFoundError(
-        "libarchive bsdtar was not found; install a libarchive bsdtar package "
-        "or pass its executable with --tar"
+        "libarchive bsdtar was not found. Install it and add it to PATH. "
+        "On Debian or Ubuntu, install libarchive-tools."
     )
 
 

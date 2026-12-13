@@ -258,7 +258,7 @@ PlayableServiceSwitch:
         sta     INIDISP
         sta     SFX_inidisp
         jsr     PlayableWaitApuIdle
-.ifdef QC_E1M1_TELEPORT
+.if .defined(QC_E1M1_TELEPORT) || .defined(BSP_START_TORCH_SMALL_END)
         ; Return to the original directory and static samples on the next boot.
         lda     #GAMEPLAY_SAMPLE_IPL
         sta     SMPIO2
@@ -377,6 +377,10 @@ PlayableClearFxRam:
 ; No helper is called from NMI, so its seek and copy state are not shared.
 PlayableCopyInline:
         RW_forced a16i16
+.if .defined(PLAYABLE_E1M4_INITIAL_SEEK) || .defined(PLAYABLE_START_LEAF_AUDIO_SEEK)
+        ldy     #0
+PlayableCopyInlineExtended:
+.endif
         lda     1,s
         inc     a
         tax                             ; First descriptor byte.
@@ -394,6 +398,13 @@ PlayableCopyInline:
         jmp     PlayableArchiveFatal
 :
         inc     playable_archive_busy
+.if .defined(PLAYABLE_E1M4_INITIAL_SEEK) || .defined(PLAYABLE_START_LEAF_AUDIO_SEEK)
+        ; Extended descriptors carry the fourth seek byte in Y.
+        tya
+        sta     playable_archive_seek+3
+.else
+        stz     playable_archive_seek+3
+.endif
         ; Copy the template only on the first call after BootVector clears WRAM.
         lda     PlayableCopyKernel
         cmp     #$AD                    ; LDA absolute at template entry.
@@ -417,7 +428,6 @@ PlayableCopyInline:
         inx
         lda     a:$0000,x
         sta     playable_archive_seek+2
-        stz     playable_archive_seek+3
         inx
         lda     a:$0000,x
         sta     PlayableCopyDestination
@@ -480,10 +490,10 @@ PlayableCopyKernelEnd:
 .assert PlayableCopyKernelAfterStore - PlayableCopyKernelStore = 4, error, "Checked copy store operand changed"
 .assert PlayableCopyKernelAfterLimit - PlayableCopyKernelLimit = 3, error, "Checked copy length operand changed"
 
-.ifdef PLAYABLE_X3_SOFTWARE_WEAPON
+.if .defined(PLAYABLE_FINE_FOOTING_SEEK) || .defined(PLAYABLE_LIGHTMAP_COLORMAP_SEEK) || .defined(PLAYABLE_MAP_SOUND_SEEK)
 ; A16 entry/return, caller already owns the module DB mirror. Boot's
 ; static overlays initialized the checked LoRAM copy kernel.
-X3WeaponSeekLong:
+PlayableSeekExclusiveLong:
         RW_assume a16i16
         RW      a8
         lda     playable_archive_busy

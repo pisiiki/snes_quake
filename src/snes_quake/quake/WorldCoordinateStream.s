@@ -22,6 +22,11 @@ WorldCoordinateCopyCheckedCache = PlayableCopyCheckedCache7e
 .elseif .defined(PLAYABLE_COORDINATE_CACHE)
 WORLD_COORDINATE_CACHE_BANK = $7F
 WorldCoordinateCopyCheckedCache = WorldCopyCheckedCache
+  .if (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) && .defined(PLAYABLE_SPRITE_STREAM)
+.segment "CODE"
+PlayableCopyCheckedCache7e:
+        PLAYABLE_COPY_CHECKED_CACHE $7E
+  .endif
 .endif
 
 .ifdef PLAYABLE_COORDINATE_CACHE
@@ -112,19 +117,38 @@ WorldCoordinateValidCount:
         jsr     PlayableEnsureArchive
         jsr     PlayableSeekArchive
         ldx     #0
+        ; Use DP=$2000 for MSU-1 data port and DBR=^WorldCoordinateStreamBuffer
+        ; so each checked byte uses 14 cycles (with Carry kept set by ADC).
+        phy
+        phd
+        pea     $2000
+        pld
+        cld
+        RW      a16
+        lda     a:playable_copy_remaining
+        lsr
+        lsr
+        tay
+        RW      a8
+        phb
+        lda     #^WorldCoordinateStreamBuffer
+        pha
+        plb
+        sec
 @Copy:
-        ; DBR is the module bank, which mirrors MSU MMIO. Each contour
-        ; vertex is four bytes, so test the bound once per complete S/T.
+        ; Each contour vertex is four bytes, so count down vertices in Y.
         .repeat 4
-        lda     a:$2001
-        sta     f:WorldCoordinateStreamBuffer,x
-        eor     a:$2001
-        inc                             ; Zero only for complementary bytes.
+        lda     z:$01
+        sta     a:.loword(WorldCoordinateStreamBuffer),x
+        adc     z:$01
         bne     @BadPair
         inx
         .endrepeat
-        cpx     playable_copy_remaining
+        dey
         bne     @Copy
+        plb
+        pld
+        ply
         stz     playable_archive_busy
         RW      a16
 .ifdef PLAYABLE_COORDINATE_CACHE
@@ -132,6 +156,9 @@ WorldCoordinateValidCount:
 .endif
         rts
 @BadPair:
+        plb
+        pld
+        ply
         RW_forced a8i16
         lda     #3
         jmp     PlayableArchiveFatal

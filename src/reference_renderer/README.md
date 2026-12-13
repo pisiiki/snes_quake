@@ -9,6 +9,8 @@ On Windows, install the Visual Studio C++ desktop workload. On Linux, install
 your distribution's development libraries for X11, Wayland, EGL, XKB and IBus
 for SDL3. The build fetches the pinned vcpkg dependencies.
 
+Use the [cartridge build environment](../../README.md#build-from-source).
+In these examples, `python` is the interpreter in that virtual environment.
 From the repository root, run the build and then the renderer's self-test.
 
 ```sh
@@ -36,6 +38,7 @@ reference asset export and renderer.
 
 Use **Record tape** (F7) and **Play tape** (F6) in the gameplay window.
 Pass `--gameplay-record-dir out/reference_renderer/gameplay-tapes` to save and
-replay recordings from that directory. To compare with the ROM, use the same
-tape, map, difficulty, and renderer settings on both sides.
+replay recordings from that directory. These controls work in the desktop
+renderer. Automated comparisons with the ROM use additional development
+tools and benchmark tapes that are outside this source release.
 

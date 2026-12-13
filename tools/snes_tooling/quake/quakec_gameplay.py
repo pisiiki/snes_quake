@@ -674,6 +674,8 @@ def build_gameplay(archive, bsp, entities, models, row, brushes, *, cover_soldie
         constants["QC_KNIGHT_ROSTER"] = 1
         for index, name in enumerate(KNIGHT_SOUNDS):
             constants[f"QC_KNIGHT_SOUND_{index}"] = spawn.string_ids.setdefault(name, len(spawn.string_ids))
+    if include_exit or include_knights:
+        constants["QC_GLOBAL_KILLED_MONSTERS"] = global_map[program.globals["killed_monsters"]]
     for i, sound_name in enumerate(GRUNT_SOUNDS):
         constants[f"QC_GRUNT_SOUND_{i}"] = spawn.string_ids[sound_name]
     constants.update(QC_SHELL_COUNT=len(shells), QC_SHELL_SOUND=spawn.string_ids[SHELL_SOUND])
@@ -714,14 +716,14 @@ def build_gameplay(archive, bsp, entities, models, row, brushes, *, cover_soldie
                                                     for kind, offset in program.fields.values())
         constants["QC_GIB_FIRST_ROW"] = constants["QC_SSG_ROW"] + 1
         constants["QC_EXPLOSION_ROW"] = constants["QC_GIB_FIRST_ROW"] + len(quakec_gibs.MODELS)
+        if constants["QC_EXPLOSION_ROW"] > 254:
+            raise ValueError("directional MDL rows exceed the native pose byte")
         from snes_tooling.quake import quake_explosion_particles as explosion
         first = constants["QC_EXPLOSION_ROW"] + len(box["frames"])
         box["particleModel"] = explosion.MODEL
         box["particleRows"] = []
         for frame, tiles in enumerate(explosion.tile_frames()):
             end = first + len(tiles)
-            if end > 255:
-                raise ValueError("explosion particle rows exceed the native pose byte")
             constants[f"QC_EXPLOSION_FIRST_{frame}"] = first
             constants[f"QC_EXPLOSION_END_{frame}"] = end
             box["particleRows"].append([first, end])
@@ -733,10 +735,9 @@ def build_gameplay(archive, bsp, entities, models, row, brushes, *, cover_soldie
         constants["QC_TELEPORT_FOG_ROW"] = first
         from snes_tooling.quake import quake_combat_particles as impacts, quake_teleport_particles as teleport
         constants["QC_IMPACT_ROW"] = first + teleport.FRAMES * teleport.STRIPS
-        if constants["QC_IMPACT_ROW"] + impacts.FRAMES * len(impacts.STYLES) > 256:
-            raise ValueError("combat particle rows exceed the native pose byte")
+        if constants["QC_IMPACT_ROW"] + impacts.FRAMES * len(impacts.STYLES) - constants["QC_EXPLOSION_ROW"] > 256:
+            raise ValueError("single-view particle rows exceed the native $FE pose byte")
         constants["QC_TELEFRAG_KILLED"] = program.function_ids["Killed"]
-        constants["QC_GLOBAL_KILLED_MONSTERS"] = global_map[program.globals["killed_monsters"]]
         constants["QC_BACKPACK_MODEL"] = spawn.string_ids["progs/backpack.mdl"]
         constants["QC_GIB_SOUND"] = spawn.string_ids[quakec_gibs.DEATH_SOUND]
         constants["QC_FIELD_AVELOCITY"] = 2 * program.fields["avelocity"][1]

@@ -1,9 +1,11 @@
 ; X2 weapon pixels are already on the logical framebuffer grid.
+.ifndef PLAYABLE_WEAPON_OBJ
 WEAPON_CODE_ROM_BANK = ^WeaponBlitX2 & $7F
 
 .import WeaponBlitX2, WeaponBlitShiftedX2, WeaponRestoreX2
 .assert ^WeaponBlitShiftedX2 = ^WeaponBlitX2, lderror, "Shifted weapon code must share the weapon FX3 ROM bank"
 .assert BSP_WEAPON_MAX_ROWS <= WEAPON_UNDO_MAX_ROWS, error, "Weapon sprite exceeds FX3 undo scratch"
+.endif
 
 .segment "CODE"
 
@@ -11,6 +13,14 @@ WEAPON_CODE_ROM_BANK = ^WeaponBlitX2 & $7F
 SelectRenderWeapon:
         RW_assume a16i16
         stz     render_weapon_frame
+.ifdef PLAYABLE_MAP_ID
+        lda     f:ShotgunPlayer+QC_FIELD_HEALTH
+        beq     @HiddenByDeath
+        bpl     :+
+@HiddenByDeath:
+        jmp     SelectRenderWeaponComplete
+:
+.endif
 .ifdef QC_INTERMISSION_COUNT
         lda     f:intermission_phase
         cmp     #2
@@ -60,6 +70,12 @@ SelectRenderWeapon:
 :       tax
         lda     f:QuakeBSPWeaponAxeFrames,x
         and     #$00FF
+        tay
+        lda     f:axe_swings
+        lsr
+        tya
+        bcs     @Selected
+        adc     #4                      ; Alternate swing (v_axe frames 5..8).
         bra     @Selected
 @Shotgun:
   .if .defined(QC_NAIL_COUNT) || .defined(QC_CAMPAIGN_ITEMS)
@@ -120,12 +136,115 @@ SelectRenderWeapon:
 :
 .endif
         sta     render_weapon_frame
+.if .defined(PLAYABLE_MAP_ID) && .defined(QC_QUEUED_INPUT) && BSP_PLAYER_WALK
+        lda     render_demo_pose
+        inc
+        bne     @Done
+        jsl     LiveWeaponBob
+        ora     render_weapon_frame
+        sta     render_weapon_frame
+.endif
 @Done:
 SelectRenderWeaponComplete:
         rts
 
+.if .defined(PLAYABLE_MAP_ID) && .defined(QC_QUEUED_INPUT) && BSP_PLAYER_WALK
+.pushseg
+.ifdef QC_E1M1_HINTS
+.segment "BSP_CPU_WEAPON_BOB"
+.else
+.segment "BSP_CPU_WALK_RUN"
+.endif
+; Approximate horizontal speed as max + 3*min/8 in Q4 per 20 Hz step.
+; Quantize the stock 0.6 s bob and view-model projection to signed rows.
+LiveWeaponBob:
+        RW_assume a16i16
+        lda     f:walk_ticks
+        sta     f:WRDIVL
+        RW      a8
+        lda     #12                     ; Stock 0.6 s at the 20 Hz walk rate.
+        sta     f:WRDIVB
+        RW      a16
+        ; The foreground owns the CPU divider. Speed calculation runs
+        ; while the divider computes the phase remainder.
+        lda     f:walk_velocity_x
+        bpl     :+
+        neg
+:       pha
+        lda     f:walk_velocity_y
+        bpl     :+
+        neg
+:       cmp     1,s
+        bcc     @XMajor
+        tay
+        pla
+        bra     @Speed
+@XMajor:
+        ply
+@Speed:
+        pha
+        asl
+        clc
+        adc     1,s
+        plx
+        adc     #4
+        lsr
+        lsr
+        lsr
+        phy
+        clc
+        adc     1,s
+        ply
+        tay
+
+        lda     f:RDMPYL
+        asl
+        asl
+        asl
+        tax
+        tya
+        cmp     f:LiveWeaponBobThresholds,x
+        bcc     @Still
+        ldy     #$0100
+        cmp     f:LiveWeaponBobThresholds+2,x
+        bcc     @Apply
+        ldy     #$0200
+        cmp     f:LiveWeaponBobThresholds+4,x
+        bcc     @Apply
+        ldy     #$0300
+@Apply:
+        lda     f:LiveWeaponBobThresholds+6,x
+        bpl     @Down
+        tya
+        neg
+        rtl
+@Down:
+        tya
+        rtl
+@Still:
+        lda     #0
+        rtl
+
+; First speed at which each half-pixel crossing rounds to 1, 2 or 3 rows.
+LiveWeaponBobThresholds:
+        .word 85, 259, 440, $8000
+        .word 39, 120, 203, $8000
+        .word 28,  86, 146, $8000
+        .word 26,  78, 132, $8000
+        .word 28,  86, 146, $8000
+        .word 39, 120, 203, $8000
+        .word 85, 259, 440, $8000
+        .word 495, 1455, 2377, 0
+        .word  81,  238,  388, 0
+        .word  62,  182,  298, 0
+        .word  81,  238,  388, 0
+        .word 495, 1455, 2377, 0
+.popseg
+.endif
+
 ; Compose only while the immutable producer image is being staged. Restore
 ; the underlying world afterward: X2 deliberately retains unwritten pixels.
+.ifndef PLAYABLE_WEAPON_OBJ
 BlitStagingWeapon:
         RW_assume a16i16
         stz     weapon_undo_count
@@ -237,6 +356,7 @@ JoinWeaponJob:
         sta     FX3_PBR
         RW      a16
         rts
+.endif
 
 ; Mode 2 selects the precomputed flash palette for this immutable upload slot.
 SelectUploadWeaponPalette:
@@ -257,7 +377,9 @@ SelectUploadWeaponPalette:
 
 .segment "LORAM"
 weapon_idle_frame:      .res 2
+.ifndef PLAYABLE_WEAPON_OBJ
 weapon_undo_count:      .res 2
+.endif
 render_weapon_frame:    .res 2
 staging_weapon_frame:   .res 2
 scheduled_weapon_frame: .res 2

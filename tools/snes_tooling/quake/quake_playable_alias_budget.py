@@ -254,6 +254,63 @@ def compact_empty_alias_spans(directory, spans, *, module):
             if span.key == old.key else span for span in spans], proof
 
 
+def compact_start_ambient_banks(directory, spans, *, module, stream_extra_banks=False):
+    """Trim unused suffix padding from resident START ambient sprite banks."""
+    from snes_tooling.quake.quake_alias_packing import gsu_location
+
+    metadata = json.loads((directory / "QuakeBSPAliasAssets.json").read_bytes())
+    if metadata.get("mode") != "animated-level-ambient":
+        return spans
+    fmt = metadata["format"]
+    control = next(span.payload for span in spans if span.key == (module, "BSP_ALIAS_0"))
+    header = alias.HEADER.unpack_from(control)
+    sprite_rows = tuple(alias.SPRITE_DIRECTORY.unpack_from(control, header[10] + i * alias.SPRITE_DIRECTORY.size)
+                        for i in range(header[4]))
+    sizes = fmt["residentBytes"]
+    if len(sizes) != fmt["chunkCount"] or sizes[0] < header[10] + header[4] * alias.SPRITE_DIRECTORY.size:
+        raise ValueError("START resident extents omit their sprite directory")
+    for index, size in enumerate(sizes):
+        if stream_extra_banks and index > 0:
+            continue
+        segment = f"BSP_ALIAS_{index}"
+        span_index = next(i for i, span in enumerate(spans) if span.key == (module, segment))
+        span = spans[span_index]
+        bank, base = gsu_location(index, physical_halfbanks=tuple(fmt["storagePhysicalHalfbanks"]))
+        ends = [address - base + width * height for sprite_bank, _, address, width, height, *_ in sprite_rows
+                if sprite_bank == bank and base <= address < base + 32768]
+        expected = metadata["outputs"][f"QuakeBSPAliasRuntime{index}.bin"]
+        if (not ends or not max(ends) <= size <= 32768 or len(span.payload) != 32768
+                or span.payload[size:] != b"\xff" * (32768 - size)
+                or sha256(span.payload).hexdigest() != expected["sha256"]):
+            raise ValueError("START resident sprite bank differs from its source directory")
+        spans[span_index] = replace(span, payload=span.payload[:size])
+    return spans
+
+
+def compact_start_ambient_files(example, layout, module, files):
+    """Apply the resident bank reservations to the exact relocated bytes."""
+    data = Path(example) / "Data"
+    metadata = json.loads((data / "QuakeBSPAliasAssets.json").read_bytes())
+    if metadata.get("mode") != "animated-level-ambient":
+        return
+    assembly = "Data/QuakeBSPAliasAssets.s"
+    source = files[assembly].decode("utf-8")
+    for index in range(metadata["format"]["chunkCount"]):
+        placement = layout.placements[module, f"BSP_ALIAS_{index}"]
+        if getattr(placement, "storage", "gsu") == "msu":
+            continue
+        size = placement.size
+        filename = f"QuakeBSPAliasRuntime{index}.bin"
+        relative = f"Data/{filename}"
+        payload = files[relative] if relative in files else (data / filename).read_bytes()
+        old = f"QuakeBSPAliasRuntime{index}End - QuakeBSPAliasRuntime{index} = $8000"
+        if len(payload) != 32768 or payload[size:] != b"\xff" * (32768 - size) or source.count(old) != 1:
+            raise ValueError("START resident sprite suffix differs from its allocated extent")
+        files[relative] = payload[:size]
+        source = source.replace(old, f"QuakeBSPAliasRuntime{index}End - QuakeBSPAliasRuntime{index} = ${size:X}")
+    files[assembly] = source.encode("utf-8")
+
+
 def compact_empty_alias_files(example, layout, module, files):
     proof = empty_alias_prefix(Path(example) / "Data")
     tail = getattr(layout, "sprite_tails", {}).get(module)

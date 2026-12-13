@@ -1,0 +1,55 @@
+; Both dynamic-state callers provide the decoded (token & $7f) * 8 in R0.
+; In START, that range is partitioned into original QBA1 and frozen shots.
+.pushseg
+.segment "GSU_ALIAS_FLY_CODE"
+AliasStartFireballState:
+        iwt     R1, #(GSU_START_FIREBALL_TOKEN & $7F)*8
+        cmp     R1
+        bcs     AliasStartFireballSprite
+        nop
+        lm      R4, (ALIAS_DYNAMIC_ADDRESS)
+        with    R4
+        add     R0
+        lm      R0, (ALIAS_DYNAMIC_BANK)
+        GSU_ABSOLUTE_GOTO AliasStatePointerReady
+AliasStartFireballSprite:
+        iwt     R10, #GSU_START_FIREBALL_POSES-(GSU_START_FIREBALL_TOKEN & $7F)*8
+        with    R10
+        add     R0
+        movew   R0, (R10)
+        sm      (ALIAS_SPRITE_ID), R0
+        jal     AliasReadStartFireballOrigin
+        nop
+        GSU_ABSOLUTE_GOTO AliasProjectOrigin
+
+AliasStartFireballDepthState:
+        iwt     R1, #(GSU_START_FIREBALL_TOKEN & $7F)*8
+        cmp     R1
+        bcs     AliasStartFireballDepth
+        nop
+        lm      R4, (ALIAS_DYNAMIC_ADDRESS)
+        with    R4
+        add     R0
+        lm      R0, (ALIAS_DYNAMIC_BANK)
+        GSU_ABSOLUTE_GOTO AliasRenderDepthStateReady
+AliasStartFireballDepth:
+        iwt     R10, #GSU_START_FIREBALL_POSES-(GSU_START_FIREBALL_TOKEN & $7F)*8
+        with    R10
+        add     R0
+        jal     AliasReadStartFireballOrigin
+        nop
+        GSU_ABSOLUTE_GOTO AliasDepthProjectOrigin
+
+AliasReadStartFireballOrigin:
+        inc     R10
+        inc     R10
+        movew   R1, (R10)
+        inc     R10
+        inc     R10
+        movew   R2, (R10)
+        inc     R10
+        inc     R10
+        movew   R3, (R10)
+        ret
+        nop
+.popseg

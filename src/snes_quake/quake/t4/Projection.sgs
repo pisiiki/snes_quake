@@ -5,45 +5,88 @@
 .segment "GSU_T4_PROJECTION_CODE"
 .export T4ConvexProjectComponentCached, ConvexProjectComponent
 .export TextureShadeProjectRightCall, TextureShadeProjectUpCall
-T4ConvexProjectComponentCached:
-.if .defined(PLAYABLE_E1M1_SHADED_PROJECTOR) && (BSP_RENDER_SCALE = 2)
-        ; These two shaded-polygon callers need the signed screen delta only.
-        ; R2 holds the original sign through both exact divider continuations.
-        move    R9, R2
-        move    R2, R1
-        moves   R0, R1
-        bpl     @Magnitude
-        nop
-        not
-        inc     R0
-@Magnitude:
-        cmp     R9
-        bcc     @Divide
-        nop
-        iwt     R0, #12288
-        bra     @Sign
-        nop
-@Divide:
-        move    R8, R0
-        move    R7, R11
-        jal     T4TextureProjectionDivideInputsReady
-        nop
-        move    R11, R7
-        move    R0, R3
+.if .defined(PLAYABLE_E1M1_SHADED_PROJECTOR) && ((BSP_RENDER_SCALE = 2) || (BSP_RENDER_SCALE = 3))
+.include "quake/t4/X3ProjectionBody.i"
+        DEFINE_CACHED_COMPONENT_PROJECTOR T4ConvexProjectComponentCached, T4TextureProjectionDivideLoaded, T4TextureProjectionDivideReady, BSP_RENDER_SCALE
+T4ProjectionCachedEnd:
+  .ifdef PLAYABLE_WORLD_SCREEN_CACHE
+; Technique-4 unclipped world-face screen replay in the free $DA15..$DA7F tail
+; of GSU_T4_PROJECTION_CODE (direct CACHE at $DA15 avoids refilling straight-line
+; TextureShadeProjectLoopDone lines at 7c/B).
+; Caller sets R12 = CONVEX_SCREEN_COUNT, TEXTURE_PROJECT_RETURN.
+ReplayWorldScreenShadedRAM:
+        cache
+        from    R12
+        add     R12
+        lm      R10, (CONVEX_INDEX_PTR)
+        with    R10
+        sub     R0                      ; start of face vertex indices
+        iwt     R2, #24576
+        iwt     R3, #-8192
+        iwt     R7, #TEXTURE_VIEW_A+4   ; +0=depth, +2=S, +4=T
+        iwt     R5, #TEXTURE_SCREEN
+        iwt     R13, #GSU_WORLD_SCREEN_CACHE_OFFSET
+@Loop:
+        movew   R0, (R10)               ; vertex idx (bank $71)
         add     R0
-        add     R3
-@Sign:
-        moves   R2, R2
-        bpl     @Done
-        nop
-        not
+        add     R0                      ; idx * 4
+        to      R4
+        add     R13                     ; &GSU_WORLD_SCREEN_CACHE[idx]
+        sub     R0
+        ramb                            ; bank $70
+        movew   R6, (R4)                ; screen_x_Q7
+        inc     R4
+        inc     R4
+        movew   R1, (R4)                ; screen_y_Q7
         inc     R0
-@Done:
-        ret
-        nop
-        ; Keep the copied overlay size and its exact divider addresses pinned.
-        .res $51-(*-T4ConvexProjectComponentCached), $01
+        ramb                            ; bank $71
+        movew   (R5), R6                ; TEXTURE_SCREEN.x
+        inc     R5
+        inc     R5
+        movew   (R5), R1                ; TEXTURE_SCREEN.y
+        inc     R5
+        inc     R5
+        movew   R8, (R7)                ; depth
+        inc     R7
+        inc     R7
+        movew   R0, (R7)                ; S
+        movew   (R5), R0                ; TEXTURE_SCREEN.S
+        inc     R7
+        inc     R7
+        inc     R5
+        inc     R5
+        movew   R0, (R7)                ; T
+        movew   (R5), R0                ; TEXTURE_SCREEN.T
+        inc     R5
+        inc     R5
+        movew   (R5), R8                ; TEXTURE_SCREEN.depth
+        with    R7
+        add     #6                      ; R7 += 10 total
+        from    R3
+        cmp     R1
+        bpl     @MaxReady
+        inc     R10
+        move    R3, R1
+@MaxReady:
+        from    R1
+        cmp     R2
+        bpl     @MinReady
+        inc     R10                     ; R10 += 2 total
+        move    R2, R1
+        from    R5
+        to      R9
+        sub     #8                      ; &TEXTURE_SCREEN[i].x
+@MinReady:
+        inc     R5
+        dec     R12
+        bne     @Loop
+        inc     R5                      ; R5 += 10 total
+        sm      (CONVEX_MAX_Y), R3
+        sm      (CONVEX_FORWARD_PTR), R9
+        GSU_ABSOLUTE_GOTO TextureShadeProjectLoopDone
+  .endif
 .else
+T4ConvexProjectComponentCached:
         move    R4, #0
         move    R0, #0
         sm      (CONVEX_CUR_INSIDE), R0
@@ -109,7 +152,6 @@ T4ProjectionScale:
 .else
         GSU_ABSOLUTE_GOTO ConvexProjectScale
 .endif
-.endif
 
 ; Exact copy of the prepared reciprocal multiply and its cold correction
 ; continuation. Neither the cold correction nor the public scale uses CACHE.
@@ -117,8 +159,10 @@ T4TextureProjectionDividePrepared:
         move    R8, R0
         move    R9, R2
 T4TextureProjectionDivideInputsReady:
+.if !.defined(PLAYABLE_E1M1_SHADED_PROJECTOR)
         lm      R12, (TEXTURE_RECIPROCAL_HIGH)
         lm      R13, (TEXTURE_RECIPROCAL_LOW)
+.endif
 T4TextureProjectionDivideLoaded:
         move    R6, R12
         from    R8
@@ -138,12 +182,37 @@ T4TextureProjectionDivideLoaded:
         cmp     R8
         bcs     T4TextureProjectionDivideReady
         nop
+.if .defined(PLAYABLE_E1M1_SHADED_PROJECTOR)
+        ; Exact signed-residual correction preserving R12/R13 across X and Y.
+        move    R6, R9
+        from    R3
+        lmult
+        move    R1, R4
+        iwt     R6, #4096
+        from    R8
+        lmult
+        with    R4
+        sub     R1
+        bpl     T4TextureProjectionDivideReady
+        nop
+        dec     R3
+.else
         GSU_ABSOLUTE_GOTO TextureDivideQ12CorrectionCold
+.endif
 T4TextureProjectionDivideReady:
         ret
         nop
 T4ProjectionCachedEnd:
+.endif
+.if .defined(PLAYABLE_E1M1_SHADED_PROJECTOR) && ((BSP_RENDER_SCALE = 2) || (BSP_RENDER_SCALE = 3))
+.assert T4ConvexProjectComponentCached = FlatCachedProjectComponent, lderror, "T4 projector moved away from Flat cached projector"
+.else
 .assert T4ConvexProjectComponentCached = TextureRasterPolygon, lderror, "T4 projector moved away from the retired T2 raster"
+.endif
 .assert .loword(T4ConvexProjectComponentCached) = GSU_T4_PROJECTION_CODE_OFFSET, lderror, "T4 projector cache prefix moved"
-.assert T4ProjectionCachedEnd - T4ConvexProjectComponentCached <= GSU_T4_PROJECTION_CODE_CAPACITY, error, "T4 projector exceeds its cache suffix"
+.assert * - T4ConvexProjectComponentCached <= GSU_T4_PROJECTION_CODE_CAPACITY, error, "T4 projector exceeds its cache suffix"
+.ifdef PLAYABLE_E1M1_SHADED_PROJECTOR
+.assert .loword(T4ProjectionCachedEnd) <= (.loword(TextureShadeProjectLoopCache) & $FFF0) + GSU_CACHE_BYTES, lderror, "T4 projector leaves the shaded projection cache window"
+.else
 .assert .loword(T4ProjectionCachedEnd) <= (.loword(TextureProjectPolygonShaded) & $FFF0) + GSU_CACHE_BYTES, lderror, "T4 projector leaves the shaded projection cache window"
+.endif

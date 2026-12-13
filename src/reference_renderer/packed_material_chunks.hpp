@@ -82,7 +82,8 @@ PackedMaterialStreams read_packed_material_streams(
         read_material_chunk_family(exact, "coordinate_chunks", "coordinate_bytes",
                                    "QuakeBSPWorldTextureCoordinates", 4, available, reader),
         read_material_chunk_family(exact, "pixel_chunks", "stored_pixel_bytes",
-                                   "QuakeBSPWorldTexturePixels", 12, available, reader),
+                                   "QuakeBSPWorldTexturePixels", exact.contains("slipgate_frame_ids") ? 13 : 12,
+                                   available, reader),
     };
 }
 

@@ -35,7 +35,7 @@ ShotResumeVertical:
         cmp     #PLAYABLE_SHOT_RESUME_DELTA+1
         bcc     @Grid
 @Root:
-  .if .defined(PLAYABLE_E1M1_POINT_OBLIQUE) .and .defined(PLAYABLE_SHOT_PAIR_BYTES)
+  .if .defined(PLAYABLE_E1M1_POINT_OBLIQUE) .and .defined(PLAYABLE_SHOT_PAIR_VISITS)
         jml     ::ShotResumePair
   .elseif .defined(PLAYABLE_E1M1_POINT_OBLIQUE)
         lda     #PLAYABLE_SHOT_HULL_ROOT
@@ -116,7 +116,11 @@ ShotResumeVertical:
         lda     f:::ShotResumeGrid+PLAYABLE_SHOT_RESUME_INDEX_BYTES+2,x
         tay
         lda     f:::ShotResumeGrid+PLAYABLE_SHOT_RESUME_INDEX_BYTES,x
+.ifdef PLAYABLE_E1M1_SHOT_COMPILED
+        jml     ::ShotCompiled::VerticalDispatch
+.else
         SHOT_RESUME_RETURN
+.endif
 
 .ifdef PLAYABLE_SHOT_TAIL_MASK_BYTES
 ShotTailHeightMask:

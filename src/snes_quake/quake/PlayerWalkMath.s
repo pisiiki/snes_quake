@@ -33,14 +33,17 @@ WalkMultiply:
         RW      a8
 @LatchByte:
   .if .defined(PLAYABLE_LARGE_DISTANCE_CACHE) || .defined(PLAYABLE_FAST_WALK_PPU_MUL)
-        ; A holds the multiplicand. Retry the two stores if VBlank
-        ; writes the shared BG1 scroll latch between them.
+    .ifndef PLAYABLE_E1M1_M7_LATCH_RESTORE
+        ; Retry the pair if VBlank writes the shared BG1 scroll latch.
         stz     z:w_ppu_latch_nmi
+    .endif
         sta     f:M7A
         xba
         sta     f:M7A
+    .ifndef PLAYABLE_E1M1_M7_LATCH_RESTORE
         lda     z:w_ppu_latch_nmi
         bne     @RetryLatch
+    .endif
   .else
         ; Compare the low video tick across the bounded M7A write pair.
         lda     f:video_tick
@@ -61,19 +64,23 @@ WalkMultiply:
         lda     z:w_mul_b
   .endif
         sta     f:M7B
+  .ifdef WALK_PPU_SIGNED_DIGITS
+        ; Read MPYH while A is still 8-bit to avoid the 16-bit XBA/mask path.
+        lda     f:MPYH
+        sta     z:w_mul_high
+        stz     z:w_mul_high+1
+        bpl     :+
+        dec     z:w_mul_high+1
+:       RW      a16
+        lda     f:MPYL
+        sta     z:w_mul_low
+  .else
         RW      a16
         lda     f:MPYL
         sta     z:w_mul_low
-  .ifdef WALK_PPU_SIGNED_DIGITS
-        ; The preceding word load already retained the middle byte.
-        RW      a8
-        lda     f:MPYH
-        sta     z:w_mul_high
-  .else
         lda     f:MPYM
         sta     z:w_mul_low+1
         RW      a8
-  .endif
         bpl     :+
         lda     #$ff
         bra     @ExtendLow
@@ -81,6 +88,7 @@ WalkMultiply:
 @ExtendLow:
         sta     z:w_mul_high+1
         RW      a16
+  .endif
   .ifdef WALK_PPU_SIGNED_DIGITS
         txa
   .else
@@ -92,24 +100,29 @@ WalkMultiply:
         ; The carry from rounding can only occur for a signed-byte factor.
         ; BIT retains both carry and the overflow needed for +128 high.
         bit     #$ff00
-        beq     @DoneByte
+        beq     @Done16
         bvs     @HighOverflow
 @AddHighDigit:
         xba
+        RW      a8
+        sta     f:M7B
+        lda     f:MPYL
+        adc     z:w_mul_low+1
+        sta     z:w_mul_low+1
+        RW      a16
+        lda     f:MPYM
+        adc     z:w_mul_high
+        sta     z:w_mul_high
+        rts
   .else
         cmp     #256
         bcc     @Done16
-  .endif
         RW      a8
-  .ifndef WALK_PPU_SIGNED_DIGITS
         lda     z:w_mul_b+1
-  .endif
         sta     f:M7B
         RW      a16
         lda     f:MPYL
-  .ifndef WALK_PPU_SIGNED_DIGITS
         clc
-  .endif
         adc     z:w_mul_low+1
         sta     z:w_mul_low+1
         RW      a8
@@ -117,7 +130,6 @@ WalkMultiply:
         adc     z:w_mul_high+1
         sta     z:w_mul_high+1
 
-  .ifndef WALK_PPU_SIGNED_DIGITS
         ; A negative low digit represents B.low - 256. Add A to the
         ; upper three-byte lane to restore the unsigned low digit.
         lda     z:w_mul_b
@@ -137,21 +149,17 @@ WalkMultiply:
         adc     z:w_mul_high+1
         sta     z:w_mul_high+1
 @Done8:
-  .endif
         RW      a16
+  .endif
 @Done16:
         rts
-  .ifdef WALK_PPU_ZERO_DIGITS
+  .if .defined(WALK_PPU_ZERO_DIGITS) && !.defined(PLAYABLE_E1M1_M7_LATCH_RESTORE)
 @RetryLatch:
         RW_forced a16i16
         lda     z:w_mul_a
         bra     @Latch
   .endif
   .ifdef WALK_PPU_SIGNED_DIGITS
-@DoneByte:
-        ; Preserve all flags from the original signed-byte return.
-        cmp     #256
-        rts
 @HighOverflow:
         ; The high digit +128 was sent as -128. Add A * 65536.
         jsr     @AddHighDigit
@@ -163,22 +171,15 @@ WalkMultiply:
 @ZeroLowDigit:
         ; B is its signed high byte times 256. Shift the one product by a byte.
         RW_assume a8
-        RW      a16
-        txa
-        xba
-        RW      a8
+        stx     z:w_mul_b
+        lda     z:w_mul_b+1
         sta     f:M7B
-        RW      a16
-        lda     f:MPYL
-        sta     z:w_mul_low+1
-        RW      a8
         stz     z:w_mul_low
         lda     f:MPYH
         sta     z:w_mul_high+1
         RW      a16
-    .ifdef WALK_PPU_ZERO_DIGITS
-        sec                            ; Preserve carry from the former CPX.
-    .endif
+        lda     f:MPYL
+        sta     z:w_mul_low+1
         rts
   .endif
 .else
@@ -275,7 +276,39 @@ WalkMultiply:
 ; For n < d < 256, divide n*4096 in one or two hardware operations.
 ; The two-operation case takes eight quotient bits first, then four
 ; more from the exact remainder. NMI may use the same result registers.
+.ifdef PLAYABLE_MAP_ID
+  .ifdef PLAYABLE_E1M1_MAP_ID
+    .if ::PLAYABLE_MAP_ID = ::PLAYABLE_E1M1_MAP_ID
+WALK_FRACTION_BYTE_DIRECT = 1
+    .endif
+  .endif
+.endif
 WalkFractionByte:
+.ifdef WALK_FRACTION_BYTE_DIRECT
+        lda     z:w_numerator
+        cmp     #16
+        bcc     @SingleDigit
+        xba
+        WALK_DIVIDE_WORD_BY_BYTE w_denominator
+        .repeat 4
+        asl
+        .endrepeat
+        sta     z:w_fraction
+        lda     f:RDMPYL
+@FinalDigit:
+        .repeat 4
+        asl
+        .endrepeat
+        WALK_DIVIDE_WORD_BY_BYTE w_denominator
+        ora     z:w_fraction
+        rts
+@SingleDigit:
+        xba
+        .repeat 4
+        asl
+        .endrepeat
+        jmp     WalkDivideByte
+.else
 @Retry:
         lda     f:video_tick
         sta     z:w_mul_nmi
@@ -304,6 +337,7 @@ WalkFractionByte:
         bne     @Retry
         txa
         rts
+.endif
 
 WalkDivideByte:
         WALK_DIVIDE_WORD_BY_BYTE w_denominator

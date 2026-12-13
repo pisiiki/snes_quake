@@ -57,46 +57,50 @@ BrushResolvePlatformVertex:
         nop
   .ifdef QC_SECRET_DOOR_COUNT
 @Horizontal:
-        lm      R5, (BRUSH_CURRENT_SLOT)
-        from    R5
-        add     R5
+        lm      R0, (BRUSH_CURRENT_SLOT)
+        add     R0
         add     R0
         add     R0
         iwt     R5, #BRUSH_SLOT_TABLE+BRUSH_SLOT_ORIGIN_X_Q3
         with    R5
         add     R0
-        movew   R2, (R5)
-.repeat 5
-        with    R2
-        asr
-.endrepeat
+        movew   R0, (R5)
+        move    R3, R0
+        inc     R5
+        inc     R5
+        movew   R0, (R5)
+        or      R3
+        beq     @HorizontalZeroOrigin
+        nop
         from    R7
         hib
+        to      R2
         and     #3
+        from    R3
+.repeat 5
+        asr
+.endrepeat
         add     R2
-        move    R2, R0
-        and     #3
-        sm      (BRUSH_VERTEX_X_Q2), R0 ; Scratch until the decoded vertex is stored.
-        from    R2
+        to      R1
+        and     #3                      ; Keep X residual in R1 (dead until exit).
         asr
         asr
         add     R4
         to      R3
         lob
-        inc     R5
-        inc     R5
-        movew   R2, (R5)
-.repeat 5
-        with    R2
-        asr
-.endrepeat
         from    R7
         hib
         lsr
         lsr
+        to      R2
         and     #3
+        movew   R0, (R5)
+.repeat 5
+        asr
+.endrepeat
         add     R2
-        move    R2, R0
+        to      R2
+        and     #3
         asr
         to      R5
         asr
@@ -108,19 +112,24 @@ BrushResolvePlatformVertex:
         to      R4
         or      R3
         from    R2
-        and     #3
+        add     R2
         add     R0
-        add     R0
-        lm      R3, (BRUSH_VERTEX_X_Q2)
-        or      R3
+        or      R1
+        to      R3
         swap
-        move    R3, R0
         iwt     R5, #$30ff
-        from    R7
+        with    R7
         and     R5
-        to      R7
+        with    R7
         or      R3
         move    R1, R4                  ; Full raster also consumes X via R1.
+        ret
+        nop
+@HorizontalZeroOrigin:
+        iwt     R5, #$3fff
+        with    R7
+        and     R5
+        move    R1, R4
         ret
         nop
   .endif

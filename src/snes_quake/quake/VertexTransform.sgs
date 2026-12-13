@@ -1,81 +1,56 @@
 ; Transform signed Q2 world coordinates already resident in R1/R2/R3. Keep
-; this cache entry in the line immediately before the generic decoder: its
-; 512-byte window contains the shared transform core without adding a branch
-; to the much hotter packet-vertex entry.
-ClipTransformQ2Registers:
-        cache
-        GSU_ABSOLUTE_GOTO ClipTransformQ2Coordinates
+; this entry in the same 16-byte cache line as ClipTransformVertex so world
+; and brush vertex batches share one CBR without flushing the 512B cache.
+GSU_CACHE_KERNEL_BEGIN ClipTransformQ2Registers
+        bra     ClipTransformQ2Coordinates
+        nop
 
 ; Transform one raw compact packet vertex into signed Q6 view coordinates.
-GSU_CACHE_KERNEL_BEGIN ClipTransformVertex
+ClipTransformVertex:
+        cache
         lm      R0, (CLIP_VERTEX_INDEX)
-        move    R1, R0
-        with    R1
-        add     R1
-        with    R1
-        add     R1
+ClipTransformVertexR0:
+        add     R0
+        add     R0
         iwt     R10, #VERTICES
         with    R10
-        add     R1
-
-        move    R0, #0
-        moveb   R0, (R10)
+        add     R0
+ClipTransformVertexPtr:
+        movew   R4, (R10)
+        move    R1, R4
+        from    R4
+        to      R2
+        hib
         inc     R10
-        with    R0
-        sex
-        move    R1, R0
-
-        move    R0, #0
-        moveb   R0, (R10)
         inc     R10
-        with    R0
-        sex
-        move    R2, R0
+        movew   R7, (R10)
+        move    R3, R7
+        with    R7
+        hib
 
-        move    R0, #0
-        moveb   R0, (R10)
-        inc     R10
-        with    R0
-        sex
-        move    R3, R0
-        move    R7, #0
-        moveb   R7, (R10)
-
-; R1/R2/R3 are signed-byte bases; R7 holds their packed two-bit residuals.
-; The depth-only brush adapter enters here without another packet load.
+; R1/R2/R3 hold signed-byte bases in their low bytes; R7 holds packed residuals.
+; MULT #4 reads only the signed low byte, so prior SEX is redundant.
 ClipTransformPackedQ2Coordinates:
         with    R1
-        add     R1
-        with    R1
-        add     R1
-        move    R0, R7
-        with    R0
+        mult    #4
+        from    R7
         and     #3
         with    R1
         add     R0
         with    R2
-        add     R2
-        with    R2
-        add     R2
-        move    R0, R7
-  .repeat 2
-        with    R0
+        mult    #4
+        from    R7
         lsr
-  .endrepeat
-        with    R0
+        lsr
+        move    R7, R0
         and     #3
         with    R2
         add     R0
         with    R3
-        add     R3
-        with    R3
-        add     R3
-        move    R0, R7
-  .repeat 4
-        with    R0
+        mult    #4
+        from    R7
         lsr
-  .endrepeat
-        with    R0
+        lsr
         and     #3
         with    R3
         add     R0
@@ -90,7 +65,9 @@ ClipTransformQ2Coordinates:
 .endif
         with    R1
         sub     R0
+.ifndef PLAYABLE_MAP_ID
         sm      (DX), R1
+.endif
 .if BSP_QUAKEC_GAMEPLAY
         lm      R0, (GSU_PLAYABLE_CAMERA_Q2_Y)
 .else
@@ -100,7 +77,9 @@ ClipTransformQ2Coordinates:
 .endif
         with    R2
         sub     R0
+.ifndef PLAYABLE_MAP_ID
         sm      (DY), R2
+.endif
 .if BSP_QUAKEC_GAMEPLAY
         lm      R0, (GSU_PLAYABLE_CAMERA_Q2_Z)
 .else
@@ -110,12 +89,93 @@ ClipTransformQ2Coordinates:
 .endif
         with    R3
         sub     R0
-        sm      (DZ), R3
 
 ; The selector enters here with signed-word deltas, after its own subtraction.
 ; Never write the old return scratch: it aliases the selector's cached camera Y.
 ; R11 is the leaf return; R12 retains depth for the Fly brush classifier.
 ClipTransformQ2Deltas:
+  .if .defined(PLAYABLE_MAP_ID)
+    ; Compute UP -> DEPTH -> RIGHT and return R0=CLIP_RIGHT, R10=CLIP_UP,
+    ; R12=CLIP_DEPTH while preserving R1/R2/R3 with zero RAM stores.
+ClipTransformQ2Up:
+    ; UX/UY are exact 0 at level pitch, so unconditional 3-term accumulation
+    ; saves 11 cycles on pitched views (~95% of gameplay) inside the cache window.
+    lm R6,(GSU_VIEW_MATRIX_UZ)
+    from R3
+    lmult
+    BSP_VIEW_DOT_SAVE
+    lm R6,(GSU_VIEW_MATRIX_UX)
+    from R1
+    lmult
+    BSP_VIEW_DOT_ACCUM
+    BSP_VIEW_DOT_PRODUCT R2, GSU_VIEW_MATRIX_UY
+    BSP_VIEW_DOT_ADD
+ClipTransformQ2UpRound:
+    lob
+    to R5
+    swap
+    from R4
+    swap
+    bpl @UpNoRound
+    lob
+    inc R0
+@UpNoRound:
+    add R5
+    move R10, R0
+    BSP_VIEW_DOT_PRODUCT R1, GSU_VIEW_MATRIX_DX
+    BSP_VIEW_DOT_SAVE
+    BSP_VIEW_DOT_PRODUCT R2, GSU_VIEW_MATRIX_DY
+    BSP_VIEW_DOT_ACCUM
+    BSP_VIEW_DOT_PRODUCT R3, GSU_VIEW_MATRIX_DZ
+    BSP_VIEW_DOT_ADD
+    lob
+    to R5
+    swap
+    from R4
+    swap
+    bpl @DepthNoRound
+    lob
+    inc R0
+@DepthNoRound:
+    add R5
+    move R12, R0
+    ; Keep CLIP_DEPTH live in R12 by using R5 for low(CY*dy).
+    lm R6,(GSU_VIEW_MATRIX_CY)
+    from R2
+    lmult
+    move R7, R0
+    move R5, R4
+    lm R6,(GSU_VIEW_MATRIX_SY)
+    from R1
+    lmult
+    from R5
+    to R4
+    sub R4
+    from R7
+    sbc R0
+    .repeat 2
+    asr
+    with R4
+    ror
+    .endrepeat
+    from R4
+    adc #0
+    jmp R11
+    nop
+  .if !PACKET_BATCH_SELECTOR
+ClipTransformQ2DepthOnly:
+    BSP_VIEW_DOT_PRODUCT R1, GSU_VIEW_MATRIX_DX
+    BSP_VIEW_DOT_SAVE
+    BSP_VIEW_DOT_PRODUCT R2, GSU_VIEW_MATRIX_DY
+    BSP_VIEW_DOT_ACCUM
+    BSP_VIEW_DOT_PRODUCT R3, GSU_VIEW_MATRIX_DZ
+    BSP_VIEW_DOT_ADD
+    BSP_VIEW_DOT_ROUND_STORE8 CLIP_DEPTH
+    move R12,R0
+    jmp R11
+    nop
+  .endif
+  .else
     BSP_VIEW_DOT_RIGHT CLIP_RIGHT
     BSP_VIEW_DOT_AXIS3 GSU_VIEW_MATRIX_UX, GSU_VIEW_MATRIX_UY, GSU_VIEW_MATRIX_UZ, CLIP_UP
 ClipTransformQ2DepthOnly:
@@ -123,4 +183,5 @@ ClipTransformQ2DepthOnly:
     move R12,R0
     jmp R11
     nop
-GSU_CACHE_KERNEL_END ClipTransformVertex
+  .endif
+GSU_CACHE_KERNEL_END ClipTransformQ2Registers

@@ -1,8 +1,67 @@
 .include "quake/ViewDotArithmetic.i"
-PacketProjectDepthRejected:
-        ; Existing projector initializes the far/near flags and cached marker.
-        GSU_ABSOLUTE_GOTO PacketProjectTransformedWorldVertex
 PacketProjectDepthUp:
-        BSP_VIEW_DOT_AXIS3 GSU_VIEW_MATRIX_UX, GSU_VIEW_MATRIX_UY, GSU_VIEW_MATRIX_UZ, CLIP_UP
-        sm      (PACKET_VIEW_UP), R0
-        GSU_ABSOLUTE_GOTO PacketProjectTransformedWorldVertex
+  .if (BSP_RENDER_SCALE = 3) || .defined(PLAYABLE_MAP_ID)
+        ; Keep pitched up-dot inside PacketLoadProjectedWorldVertex's 512B
+        ; cache window; UX/UY are exact 0 at level pitch so unconditional 3-term
+        ; accumulation saves 9B and 9 cycles on pitched views (~95% of gameplay).
+        BSP_VIEW_DOT_PRODUCT R3, GSU_VIEW_MATRIX_UZ
+PacketProjectDepthUpPitched:
+        BSP_VIEW_DOT_SAVE
+        BSP_VIEW_DOT_PRODUCT R1, GSU_VIEW_MATRIX_UX
+        BSP_VIEW_DOT_ACCUM
+        BSP_VIEW_DOT_PRODUCT R2, GSU_VIEW_MATRIX_UY
+        BSP_VIEW_DOT_ADD
+    .if PACKET_SELECTOR_FAN_CACHE && .defined(PACKET_DEPTH_INLINE_UP)
+.assert * - PacketLoadProjectedWorldVertex <= GSU_CACHE_BYTES, error, "Inlined pitched depth up escaped PacketLoadProjectedWorldVertex cache"
+    .endif
+PacketProjectRoundUp:
+        lob
+        to      R5
+        swap
+        from    R4
+        swap
+        bpl     PacketProjectUpNoRound
+        lob
+        inc     R0
+PacketProjectUpNoRound:
+        to      R3
+        add     R5
+        ; Forward RIGHT in R2 and UP in R3 directly into PacketProjectInRange.
+        move    R2, R10
+    .if !(PACKET_SELECTOR_FAN_CACHE && .defined(PLAYABLE_MAP_ID))
+      .ifdef PACKET_DEPTH_INLINE_UP
+        bra     PacketProjectInRange
+        nop
+      .else
+        GSU_ABSOLUTE_GOTO PacketProjectInRange
+      .endif
+    .endif
+  .else
+        BSP_VIEW_DOT_PRODUCT R1, GSU_VIEW_MATRIX_UX
+        BSP_VIEW_DOT_SAVE
+        BSP_VIEW_DOT_PRODUCT R2, GSU_VIEW_MATRIX_UY
+        BSP_VIEW_DOT_ACCUM
+        BSP_VIEW_DOT_PRODUCT R3, GSU_VIEW_MATRIX_UZ
+        BSP_VIEW_DOT_ADD
+        to      R5
+        lob
+        with    R5
+        swap
+        from    R4
+        swap
+        bpl     PacketProjectUpLegacyNoRound
+        lob
+        inc     R0
+PacketProjectUpLegacyNoRound:
+        to      R3
+        add     R5
+        ; Forward RIGHT in R2 and UP in R3 directly into PacketProjectInRange.
+        move    R2, R10
+        GSU_ABSOLUTE_GOTO PacketProjectInRange
+  .endif
+  .if .defined(PACKET_DEPTH_INLINE_RIGHT) && !(PACKET_SELECTOR_FAN_CACHE && .defined(PLAYABLE_MAP_ID))
+PacketProjectDepthTooFar:
+        GSU_ABSOLUTE_GOTO PacketProjectTooFar
+PacketProjectDepthBehindNear:
+        GSU_ABSOLUTE_GOTO PacketProjectBehindNear
+  .endif

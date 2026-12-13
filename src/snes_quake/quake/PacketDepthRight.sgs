@@ -1,6 +1,26 @@
 .include "quake/ViewDotArithmetic.i"
 PacketProjectDepthRight:
-        BSP_VIEW_DOT_RIGHT CLIP_RIGHT
-        sm      (PACKET_VIEW_RIGHT), R0
+        lm      R6, (GSU_VIEW_MATRIX_CY)
+        from    R2
+        lmult
+        BSP_VIEW_DOT_SAVE
+        lm      R6, (GSU_VIEW_MATRIX_SY)
+        from    R1
+        lmult
+        from    R12
+        to      R4
+        sub     R4
+        from    R7
+        sbc     R0
+  .repeat 2
+        asr
+        with    R4
+        ror
+  .endrepeat
+        from    R4
+        to      R10
+        adc     #0
+.ifndef PACKET_DEPTH_INLINE_UP
         GSU_ABSOLUTE_GOTO PacketProjectDepthUp
 .assert * - PacketProjectDepthRight <= $2C, error, "Selector right dot exceeds retired transform padding"
+.endif

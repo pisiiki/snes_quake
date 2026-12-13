@@ -10,9 +10,7 @@ SkyFloatNormalize48:
         move    R7, #0
         move    R8, #0
         move    R0, R4
-        with    R0
         or      R5
-        with    R0
         or      R6
         bne     @RightCheck
         nop
@@ -61,9 +59,7 @@ SkyFloatNormalize48:
         beq     @Publish
         nop
         move    R0, R4
-        with    R0
         and     #1
-        with    R0
         or      R8
         beq     @Publish
         nop

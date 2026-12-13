@@ -2,7 +2,6 @@
 ; Split at bit15 so every LMULT operand stays nonnegative signed16.
 .macro SF_ADD_SHIFT15
         move    R1, #0
-        with    R0
         lsr
         with    R4
         ror
@@ -25,7 +24,6 @@ SkyFloatMultiply24:
         lm      R7, (SF_A0)
         lm      R8, (SF_A1)
         move    R0, R7
-        with    R0
         or      R8
         bne     @ANonzero
         nop
@@ -34,7 +32,6 @@ SkyFloatMultiply24:
         lm      R9, (SF_B0)
         lm      R10, (SF_B1)
         move    R0, R9
-        with    R0
         or      R10
         bne     @Nonzero
         nop
@@ -72,13 +69,11 @@ SkyFloatMultiply24:
         lmult
         ; p3 <<30: low2 bits go into bits14..15 of W1.
         move    R1, #0
-        with    R0
         lsr
         with    R4
         ror
         with    R1
         ror
-        with    R0
         lsr
         with    R4
         ror
@@ -94,7 +89,6 @@ SkyFloatMultiply24:
         sm      (SF_W2), R2
         lm      R0, (SF_AEXP)
         lm      R1, (SF_BEXP)
-        with    R0
         add     R1
         sm      (SF_EXP), R0
         GSU_ABSOLUTE_GOTO SkyFloatRoundProduct48

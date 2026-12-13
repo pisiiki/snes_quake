@@ -1,6 +1,13 @@
 .if .defined(PLAYABLE_MAP_ID) && .defined(BSP_QUAKEC_GAMEPLAY) && .defined(PLAYABLE_E1M1_MAP_ID)
-  .if BSP_QUAKEC_GAMEPLAY && (BSP_RENDER_SCALE = 3) && (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID)
+  .if BSP_QUAKEC_GAMEPLAY && ((PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID))
+FLAT_BRUSH_CONSTANT_EDGE = 1
+  .endif
+  .if BSP_QUAKEC_GAMEPLAY && (BSP_RENDER_SCALE = 3) && ((PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID))
+    .ifdef PLAYABLE_FLAT_BRUSH_PROJECTIVE_EDGE
+FLAT_BRUSH_X3_CACHED_EDGE = 1
+    .else
 BAKED_BRUSH_X3_EDGE = 1
+    .endif
   .endif
 .endif
 
@@ -21,6 +28,11 @@ BAKED_BRUSH_X3_EDGE = 1
 .endmacro
 
 .macro DEFINE_FLAT_BRUSH_PROJECTIVE_EDGE baked_x3
+  .if .defined(FLAT_BRUSH_CONSTANT_EDGE) && ((BSP_RENDER_SCALE = 2) || .defined(FLAT_BRUSH_X3_CACHED_EDGE))
+        .local ConstantEdge
+  .elseif .defined(FLAT_BRUSH_CONSTANT_EDGE)
+        .local ZeroUV
+  .endif
   .ifnblank baked_x3
         .local Baked
         .export BakedBrushProjectiveEdge
@@ -39,13 +51,61 @@ Baked:
   .else
         .export FlatBrushForwardProjectiveEdge, FlatBrushReverseProjectiveEdge
 FlatBrushReverseProjectiveEdge:
-        iwt     R13, #GSU_TEXTURE_EDGE_DIVIDE_CACHE_OFFSET+GSU_TEXTURE_EDGE_DIVIDE_CACHE_ENTRY_BYTES
-        bra     FlatBrushProjectiveEdge
-        nop
 FlatBrushForwardProjectiveEdge:
-        iwt     R13, #GSU_TEXTURE_EDGE_DIVIDE_CACHE_OFFSET
 FlatBrushProjectiveEdge:
   .endif
+  .if .defined(FLAT_BRUSH_CONSTANT_EDGE) && ((BSP_RENDER_SCALE = 2) || .defined(FLAT_BRUSH_X3_CACHED_EDGE))
+        ; Load both endpoints before any RAM store so constant edges skip
+        ; TEXTURE_EDGE_RETURN save/restore and sloped edges avoid RAM stalls.
+        movew   R4, (R10)
+        inc     R10
+        inc     R10
+        movew   R5, (R10)
+        with    R10
+        add     #6                      ; Skip S and T from Y to raw depth.
+        movew   R1, (R10)
+        movew   R6, (R9)
+        with    R9
+        add     #8
+        movew   R0, (R9)
+        to      R7
+        sub     R1
+        to      R3
+        from    R6
+        sub     R4
+        from    R7
+        or      R3
+        beq     ConstantEdge
+        nop
+        ; The walker leaves R2 = sample Y - lower Y. Load sampleY before stores
+        ; and keep base depth live in R5 across TextureEdgePerspectiveLookupPrepared.
+        FlatBrushEdgeLoad R0, (CONVEX_SAMPLE_Y)
+        FlatBrushEdgeStore (TEXTURE_DELTA_DEPTH), R7
+        to      R8
+        sub     R5
+        from    R8
+        to      R2
+        sub     R2
+        FlatBrushEdgeStore (CONVEX_BASE_RIGHT), R4
+        move    R5, R1
+    .ifdef FLAT_BRUSH_X3_CACHED_EDGE
+        with    R8
+        lsr
+        with    R8
+        lsr
+        FlatBrushEdgeStore (CONVEX_DELTA_RIGHT), R3
+        with    R2
+        lsr
+        with    R2
+        lsr
+        move    R9, R2
+    .else
+        move    R9, R2
+        FlatBrushEdgeStore (CONVEX_DELTA_RIGHT), R3
+    .endif
+        FlatBrushEdgeStore (TEXTURE_EDGE_RETURN), R11
+        jal     TextureEdgePerspectiveLookupPrepared
+  .else
         FlatBrushEdgeStore (TEXTURE_EDGE_RETURN), R11
         movew   R4, (R10)
         inc     R10
@@ -55,16 +115,24 @@ FlatBrushProjectiveEdge:
         add     #6                      ; Skip S and T from Y to raw depth.
         movew   R0, (R10)
         FlatBrushEdgeStore (TEXTURE_BASE_DEPTH), R0
-
         movew   R6, (R9)
         with    R9
         add     #8
         movew   R0, (R9)
         FlatBrushEdgeLoad R1, (TEXTURE_BASE_DEPTH)
-        with    R0
         sub     R1
         FlatBrushEdgeStore (TEXTURE_DELTA_DEPTH), R0
 
+    .ifdef FLAT_BRUSH_CONSTANT_EDGE
+        to      R3
+        from    R6
+        sub     R4
+        FlatBrushEdgeStore (CONVEX_BASE_RIGHT), R4
+        FlatBrushEdgeStore (CONVEX_DELTA_RIGHT), R3
+        or      R3
+        beq     ZeroUV                 ; Constant X and depth need no quotient.
+        nop
+    .endif
         ; The walker leaves R2 = sample Y - lower Y. The selected edge
         ; has upper Y <= sample Y < lower Y and a denominator <= 24576.
         FlatBrushEdgeLoad R0, (CONVEX_SAMPLE_Y)
@@ -73,12 +141,14 @@ FlatBrushProjectiveEdge:
         from    R1
         to      R2
         sub     R2
+    .ifndef FLAT_BRUSH_CONSTANT_EDGE
         FlatBrushEdgeStore (CONVEX_BASE_RIGHT), R4
         from    R6
         sub     R4
         FlatBrushEdgeStore (CONVEX_DELTA_RIGHT), R0
+    .endif
+    .ifnblank baked_x3
         move    R0, R1
-  .ifnblank baked_x3
         ; At X3, Q7 vertex/sampling Ys share two zero low bits. Reducing
         ; both operands gives the same quotient and fits the E1M1 RAM mirror.
         lsr
@@ -88,19 +158,54 @@ FlatBrushProjectiveEdge:
         with    R2
         lsr
         jal     TextureDivideQ12
-  .else
-        jal     TextureDivideQ12EdgeCachedWindow
-  .endif
+      .ifndef FLAT_BRUSH_CONSTANT_EDGE
         nop
-        iwt     R1, #$FFFC              ; Keep the original Q10 quotient scaled to Q12.
+      .endif
+    .else
+        ; Brush fragments interleave across rows, so probe the resident bank-0
+        ; mirror directly instead of thrashing the 1-entry edge divide cache.
+        move    R8, R1
+        move    R9, R2
+        jal     TextureEdgePerspectiveLookupPrepared
+    .endif
+  .endif
+        ibt     R1, #$FC                ; Keep the original Q10 quotient scaled to Q12.
         with    R3
         and     R1
         FlatBrushEdgeStore (CONVEX_FACTOR), R3
+  .if .blank(baked_x3) && .defined(PLAYABLE_FLAT_BRUSH_PROJECTIVE_EDGE) && .defined(FLAT_BRUSH_CONSTANT_EDGE) && ((BSP_RENDER_SCALE = 2) || .defined(FLAT_BRUSH_X3_CACHED_EDGE))
+        ; Flat installs FlatBrushPerspectivePatch into TextureStageLightmapRow and
+        ; FlatBrushDepthPatch into TextureShadeIntersectScaledAttributes so the whole
+        ; edge stays 100% inside TextureCacheActiveEdgeShaded.
+        GSU_ABSOLUTE_GOTO TextureStageLightmapRow
+ConstantEdge:
+    .if BSP_RENDER_SCALE = 2
+        GSU_ABSOLUTE_GOTO TextureShadeIntersectScaledAttributes + 4
+    .else
+        GSU_ABSOLUTE_GOTO TextureShadeIntersectScaledAttributes + (FlatBrushConstantEdgeCached - FlatBrushDepthPatch)
+    .endif
+        .export FlatBrushProjectiveEdgeEnd
+FlatBrushProjectiveEdgeEnd:
+        .assert FlatBrushProjectiveEdgeEnd - FlatBrushProjectiveEdge <= $5B, error, "Cached Flat brush edge exceeds TextureIntersectActiveEdgeShaded slot"
+  .else
+    .if .blank(baked_x3) && .defined(PLAYABLE_FLAT_BRUSH_PROJECTIVE_EDGE) && (BSP_RENDER_SCALE = 2)
+        ; Keep the perspective reciprocal lookup and quotient inside the
+        ; active TextureCacheActiveEdgeShaded window instead of calling cold RAM.
+        FlatBrushEdgeLoad R5, (TEXTURE_BASE_DEPTH)
+        iwt     R13, #TextureEdgePerspectiveLookupPrepared
+        jal     TexturePerspectiveFactorQ12Products
+    .else
         jal     TexturePerspectiveFactorQ12
+      .if .defined(FLAT_BRUSH_CONSTANT_EDGE) && (BSP_RENDER_SCALE <> 2)
+ZeroUV:
+      .else
         nop
+      .endif
+    .endif
         ; The staged brush edge record still publishes both coordinates.
         move    R0, #0
         FlatBrushEdgeStore (TEXTURE_EDGE_S), R0
         FlatBrushEdgeStore (TEXTURE_EDGE_T), R0
         GSU_ABSOLUTE_GOTO TextureIntersectActiveEdgeProjectiveDepth
+  .endif
 .endmacro

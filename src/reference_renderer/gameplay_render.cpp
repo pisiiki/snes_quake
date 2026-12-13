@@ -1,6 +1,8 @@
 #include "gameplay_render.hpp"
 #include "gameplay_intermission.hpp"
+#include "gameplay_start_visibility.hpp"
 #include "aliases.hpp"
+#include "brushes.hpp"
 #include "packed_brushes.hpp"
 #include "sky.hpp"
 #include "textured_live.hpp"
@@ -54,10 +56,10 @@ std::vector<std::uint8_t> pickup_text(const std::array<std::string_view, 4>& lin
 std::uint16_t pickup_color(std::uint16_t word, std::uint8_t index, const GameplayRenderSnapshot& snapshot)
 {
     const int bonus = 50 * snapshot.pickup_bonus_ticks / 30;
-    const bool immersed = snapshot.eye_contents == -3 || snapshot.eye_contents == -4;
+    const bool immersed = snapshot.eye_contents == -3 || snapshot.eye_contents == -4 || snapshot.eye_contents == -5;
     const int power = !immersed && (snapshot.damage_tint || snapshot.muzzle_tint) ? 0 :
                       snapshot.quad_tint ? 30 : snapshot.suit_tint ? 20 : 0;
-    constexpr std::array<int, 3> water{130, 80, 50}, slime{0, 25, 5};
+    constexpr std::array<int, 3> water{130, 80, 50}, slime{0, 25, 5}, lava{255, 80, 0};
     constexpr std::array<int, 3> gold{215, 186, 69};
     std::uint16_t out = 0;
     for (int i = 0; i < 3; ++i)
@@ -65,9 +67,9 @@ std::uint16_t pickup_color(std::uint16_t word, std::uint8_t index, const Gamepla
         int source = ((word >> (5 * i)) & 31) * 8;
         if (immersed)
         {
-            const bool in_slime = snapshot.eye_contents == -4;
-            const int destination = in_slime ? slime[i] : water[i];
-            source += ((destination - source) * (in_slime ? 150 : 128)) >> 8;
+            const bool in_water = snapshot.eye_contents == -3;
+            const int destination = (in_water ? water : snapshot.eye_contents == -4 ? slime : lava)[i];
+            source += ((destination - source) * (in_water ? 128 : 150)) >> 8;
         }
         if ((immersed || index) && snapshot.damage_tint && i == 0)
             source = std::min(248, source + 80);
@@ -144,13 +146,45 @@ std::size_t gameplay_sprite_base(const AliasAssets& assets, std::string_view mod
     fail("gameplay billboard frame is unavailable: " + std::string(model) + " frame " + std::to_string(frame));
 }
 
-// Same independent all-world front/guard policy as AllFrontWorld in
-// fly_search/reference_world.py: no native packets, PVS or capacity limits.
+int packed_gameplay_node_distance(
+    std::span<const std::uint8_t> nodes, std::span<const std::uint8_t> planes,
+    std::size_t offset, const Camera& camera)
+{
+    const auto plane = static_cast<std::size_t>(read_u16(nodes, offset)) * 5;
+    if (plane + 5 > planes.size())
+        fail("gameplay packed node names an invalid plane");
+    const std::array normal{decode_i8(planes[plane]), decode_i8(planes[plane + 1]), decode_i8(planes[plane + 2])};
+    const auto coarse = std::bit_cast<std::int16_t>(static_cast<std::uint16_t>(
+        camera.x * normal[0] + camera.y * normal[1] + camera.z * normal[2] - read_i16(planes, plane + 3)
+    ));
+    return 4 * coarse + camera.residual_q2[0] * normal[0] +
+        camera.residual_q2[1] * normal[1] + camera.residual_q2[2] * normal[2];
+}
+
+std::size_t packed_gameplay_view_leaf(
+    std::span<const std::uint8_t> nodes, std::span<const std::uint8_t> planes,
+    std::int16_t node, const Camera& camera)
+{
+    std::size_t count = 0;
+    while (node >= 0)
+    {
+        const auto offset = static_cast<std::size_t>(node) * 10;
+        if (offset + 10 > nodes.size() || ++count > nodes.size() / 10)
+            fail("invalid START packed visibility tree");
+        // Quake's point-in-leaf convention sends a plane tie to the back.
+        const bool back = packed_gameplay_node_distance(nodes, planes, offset, camera) <= 0;
+        node = read_i16(nodes, offset + (back ? 4 : 2));
+    }
+    return static_cast<std::size_t>(~node);
+}
+
+// Select source faces independently from runtime packets and capacity limits.
 PacketSelection gameplay_world_packet(
     const SourceWorld& world,
     const Camera& camera,
     std::span<const std::uint8_t> nodes,
-    std::span<const std::uint8_t> planes
+    std::span<const std::uint8_t> planes,
+    std::span<const std::uint8_t> visibility
 )
 {
     if (nodes.empty() || nodes.size() % 10 || planes.empty() || planes.size() % 5)
@@ -166,7 +200,8 @@ PacketSelection gameplay_world_packet(
             static_cast<std::uint16_t>(position[0] * p.x + position[1] * p.y + position[2] * p.z - p.distance)
         );
         packet.selected_faces[face] = static_cast<std::uint8_t>(
-            world.drawable_face_mask.at(face) && (world.plane_cull_guard_mask.at(face) || distance <= 0)
+            world.drawable_face_mask.at(face) && (world.plane_cull_guard_mask.at(face) || distance <= 0) &&
+            (visibility.empty() || (visibility[face / 8] & (1U << (face % 8))))
         );
     }
     struct Visit
@@ -208,15 +243,7 @@ PacketSelection gameplay_world_packet(
         if (visited[node])
             fail("gameplay packed painter contains a repeated node");
         visited[node] = 1;
-        const auto plane = static_cast<std::size_t>(read_u16(nodes, offset)) * 5;
-        if (plane + 5 > planes.size())
-            fail("gameplay packed node names an invalid plane");
-        const std::array normal{decode_i8(planes[plane]), decode_i8(planes[plane + 1]), decode_i8(planes[plane + 2])};
-        const auto coarse = std::bit_cast<std::int16_t>(static_cast<std::uint16_t>(
-            camera.x * normal[0] + camera.y * normal[1] + camera.z * normal[2] - read_i16(planes, plane + 3)
-        ));
-        const int distance = 4 * coarse + camera.residual_q2[0] * normal[0] +
-            camera.residual_q2[1] * normal[1] + camera.residual_q2[2] * normal[2];
+        const auto distance = packed_gameplay_node_distance(nodes, planes, offset, camera);
         const auto front = read_i16(nodes, offset + 2);
         const auto back = read_i16(nodes, offset + 4);
         stack.push_back({distance < 0 ? back : front, false});
@@ -227,6 +254,22 @@ PacketSelection gameplay_world_packet(
         if (packet.selected_faces[face] && packet.painter_ranks[face] < 0)
             fail("gameplay packed painter did not emit a selected face");
     return packet;
+}
+
+// Match the native display's nearest-neighbor sampling in canonical pixel
+// order. The physical screen reverses the x axis in each renderer scale.
+void roll_death_view(std::vector<std::uint8_t>& plane, int width, int height)
+{
+    constexpr int cosine = 30, sine = 171;
+    const auto source = plane;
+    for (int y = 0; y < height; ++y)
+        for (int x = 0; x < width; ++x)
+        {
+            const int dx = 2 * x - (width - 1), dy = 2 * y - (height - 1);
+            const int sample_x = ((width - 1) * 256 + cosine * dx + sine * dy + 256) / 512;
+            const int sample_y = ((height - 1) * 256 - sine * dx + cosine * dy + 256) / 512;
+            plane[logical_pixel_index(x, y)] = source[logical_pixel_index(sample_x, sample_y)];
+        }
 }
 
 template <typename T> void mirror_x(std::vector<T>& plane)
@@ -274,6 +317,11 @@ class GameplayRenderer::Impl
         SourceWorld world;
         PackedBrushAssets brushes;
         std::vector<std::uint8_t> nodes, planes;
+        std::optional<GameplayStartVisibility> visibility;
+        std::vector<BrushTextureAnimation> slipgate_animations;
+        int slipgate_base{};
+        std::map<int, std::uint8_t> slipgate_frames;
+        std::vector<std::size_t> slipgate_faces;
         std::vector<std::uint8_t> face_colors;
         std::vector<std::uint8_t> switched_colors;
         std::vector<std::uint8_t> intermission_qpics;
@@ -314,11 +362,14 @@ class GameplayRenderer::Impl
         health_boxes(assets.manifest.at("metadata").at("gameplay").value("stockHealth", Json::object())
             .value("boxes", Json::array()))
         {
+            if (assets.map == "start" && assets.payloads.contains("QuakeBSPWorldPVSDirectory.bin"))
+                visibility.emplace(assets, static_cast<std::size_t>(world.face_count));
             const auto& gameplay = assets.manifest.at("metadata").at("gameplay");
             if (gameplay.contains("stockExplobox"))
                 explosive_boxes.push_back(gameplay.at("stockExplobox"));
             const auto& binding = assets.manifest.at("billboards");
-            if (const auto first = assets.constants.find("BSP_WEAPON_NAIL_IDLE"); first != assets.constants.end())
+            if (const auto first = assets.constants.find("BSP_WEAPON_NAIL_IDLE");
+                first != assets.constants.end() && !binding.value("allWeaponsObj", false))
                 first_software_pose = static_cast<int>(first->second);
             if (const auto pictures = assets.payloads.find("QuakeIntermission.qim"); pictures != assets.payloads.end())
                 intermission_qpics = pictures->second;
@@ -409,6 +460,29 @@ class GameplayRenderer::Impl
             const auto metadata = Json::parse(metadata_bytes.begin(), metadata_bytes.end());
             if (metadata.at("world").at("root_node").get<int>() != 0)
                 fail("gameplay packed renderer requires the native root-node contract");
+            if (assets.map == "start")
+            {
+                const auto& exact = metadata.at("world").at("packing").at("exact_textures");
+                if (exact.contains("slipgate_frame_ids"))
+                {
+                    for (const auto& texture : exact.at("textures"))
+                    {
+                        const auto source = texture.at("source_miptex_id").get<int>();
+                        const auto& name = bsp.textures.at(source).name;
+                        if (name.size() == 6 && name.starts_with('+') && name.substr(2) == "slip")
+                            slipgate_frames.emplace(source, texture.at("packed_id").get<std::uint8_t>());
+                    }
+                    const auto base = std::ranges::find(bsp.textures, "+0slip", &MipTexture::name);
+                    if (base == bsp.textures.end() || slipgate_frames.size() != 7)
+                        fail("START exact texture catalog lacks its stock slipgate");
+                    slipgate_base = static_cast<int>(base - bsp.textures.begin());
+                    const auto base_id = slipgate_frames.at(slipgate_base);
+                    for (std::size_t face = 0; face < world.face_texture_ids.size(); ++face)
+                        if (world.face_texture_ids[face] == base_id)
+                            slipgate_faces.push_back(face);
+                    slipgate_animations = build_brush_texture_animations(bsp.textures);
+                }
+            }
             for (const auto* boxes : {&shell_boxes, &health_boxes, &nail_boxes, &explosive_boxes})
             {
                 for (const auto& box : *boxes)
@@ -440,19 +514,26 @@ class GameplayRenderer::Impl
             {
                 if (!actor.visible)
                     continue;
+                const bool fireball = actor.model == "progs/lavaball.mdl";
+                if (fireball && std::ranges::find(aliases.model_names, actor.model) == aliases.model_names.end())
+                    continue; // An independently built hazard module can omit the shared START atlas.
                 const auto dog = dog_pose_map_offset && actor.model == "progs/dog.mdl";
+                const bool ambient = fireball || actor.ambient_views != 0;
                 const auto offset = dog ? dog_pose_map_offset : std::size_t{0};
                 const auto end = dog || !dog_pose_map_offset ? native_pose_map.size() : dog_pose_map_offset;
                 std::optional<std::size_t> explicit_row = actor.sprite_row;
                 if (!explicit_row && knight_key_row && !actor.slot)
                     explicit_row = *knight_key_row;
-                if (!explicit_row && (offset > end || actor.mdl_frame >= end - offset))
+                if (!ambient && !explicit_row && (offset > end || actor.mdl_frame >= end - offset))
                     fail("gameplay actor " + std::to_string(actor.entity) + " (" + actor.model + ") frame "
                          + std::to_string(actor.mdl_frame) + " exceeds its native pose map of " + std::to_string(end-offset));
-                const auto sprite_row = explicit_row ? *explicit_row : native_pose_map[offset + actor.mdl_frame];
-                const auto frame = native_sprite_frames.at(sprite_row);
+                const auto sprite_row = ambient ? actor.mdl_frame :
+                    (explicit_row ? *explicit_row : native_pose_map[offset + actor.mdl_frame]);
+                const auto frame = ambient ? actor.mdl_frame : native_sprite_frames.at(sprite_row);
                 const auto key = std::pair{actor.model, unsigned(sprite_row)};
-                const bool direct = actor.model == "effects/combat-impact.spr" || actor.model == "effects/te_teleport.spr";
+                const bool direct = fireball || actor.ambient_views == 1 || actor.model == "progs/s_explod.spr" ||
+                    actor.model == "effects/explobox-particles.spr" || actor.model == "effects/combat-impact.spr" ||
+                    actor.model == "effects/te_teleport.spr";
                 auto found = live_sprite_bases.find(key);
                 if (found == live_sprite_bases.end())
                 {
@@ -505,6 +586,17 @@ class GameplayRenderer::Impl
         if (!pointer)
             pointer = std::make_unique<Map>(pak_, assets_.at(snapshot.map));
         auto& map = *pointer;
+        int slipgate_texture = -1;
+        if (!map.slipgate_frames.empty())
+        {
+            // Five animation frames per second on the same paused/resumed
+            // 60 Hz gameplay clock as the authored MDL groups. Sample inside
+            // the interval to avoid floating-point ties at tenths boundaries.
+            slipgate_texture = resolve_brush_texture(map.slipgate_animations,
+                map.slipgate_base, 0, (static_cast<double>(snapshot.start_texture_clock) + .5) / 60.);
+            for (const auto face : map.slipgate_faces)
+                map.world.face_texture_ids[face] = map.slipgate_frames.at(slipgate_texture);
+        }
         if (snapshot.render_scale != 2 && snapshot.render_scale != 3)
             fail("gameplay render scale must be 2 or 3");
         const bool x2 = snapshot.render_scale == 2;
@@ -538,7 +630,11 @@ class GameplayRenderer::Impl
         mode.liquid_lighting = Lighting::None;
         mode.liquid_turbulence = LiquidTurbulence::SnesQ4;
         const auto view = packed_view_transform(map.world, snapshot.native_camera);
-        const auto packet = gameplay_world_packet(map.world, snapshot.native_camera, map.nodes, map.planes);
+        const auto visibility = map.visibility
+            ? map.visibility->row(packed_gameplay_view_leaf(
+                map.nodes, map.planes, map.visibility->root(), snapshot.native_camera))
+            : std::vector<std::uint8_t>{};
+        const auto packet = gameplay_world_packet(map.world, snapshot.native_camera, map.nodes, map.planes, visibility);
         PackedTextureRaster frame;
         if (snapshot.brushes_enabled)
         {
@@ -651,10 +747,15 @@ class GameplayRenderer::Impl
                 );
             }
         }
+        if (snapshot.death_view)
+            roll_death_view(result.world, render_width(), render_height());
         result.composite = result.world;
         const auto weapon_frame = mode.textures ? snapshot.weapon_frame : std::uint16_t{0};
+        const bool hide_obj = !x2 && snapshot.present_hide_weapon_obj && (weapon_frame & 255) < map.first_software_pose;
+        const auto visible_weapon_frame = hide_obj ? std::uint16_t{0} : weapon_frame;
         if (x2 && mode.textures)
-            map.weapon.composite(result.composite, weapon_frame, 0, render_height());
+            map.weapon.composite(result.composite, weapon_frame & 255,
+                                 static_cast<std::int8_t>(weapon_frame >> 8), render_height());
         // X2 captures store reversed display rows with the weapon. X3
         // captures keep canonical source order for planar comparison.
         if (x2)
@@ -669,6 +770,7 @@ class GameplayRenderer::Impl
             auto word =
                 mode.textures ? read_u16(palette, 2U * index) : snes_color_word(map.world.untextured_palette.at(index));
             if (snapshot.pickup_bonus_ticks || snapshot.eye_contents == -3 || snapshot.eye_contents == -4 ||
+                snapshot.eye_contents == -5 ||
                 (!x2 && (snapshot.damage_tint || snapshot.muzzle_tint)))
                 word = pickup_color(word, index, snapshot);
             else if (snapshot.quad_tint)
@@ -690,7 +792,7 @@ class GameplayRenderer::Impl
             std::array<std::uint16_t, 256> colors{};
             for (std::size_t i = 0; i < colors.size(); ++i)
                 colors[i] = color_word(static_cast<std::uint8_t>(i));
-            result.visible_x3_bgr555 = gameplay_x3_visible(result.composite, map.weapon, weapon_frame,
+            result.visible_x3_bgr555 = gameplay_x3_visible(result.composite, map.weapon, visible_weapon_frame,
                 map.first_software_pose, render_height(), colors);
         }
         result.pixels.reserve(result.composite.size());
@@ -713,8 +815,8 @@ class GameplayRenderer::Impl
             {"videoTick", snapshot.video_tick},
             {"entranceRows", snapshot.entrance_rows},
             {"weaponFrame", weapon_frame},
-            {"visibleWeaponLayer", !weapon_frame ? "none" :
-                (weapon_frame & 255) >= map.first_software_pose ? "staged" : "native-obj"},
+            {"visibleWeaponLayer", !visible_weapon_frame ? "none" :
+                (visible_weapon_frame & 255) >= map.first_software_pose ? "staged" : "native-obj"},
             {"renderScale", snapshot.render_scale},
             {"viewport", {{"width", render_width()}, {"height", render_height()}, {"rowStride", kLogicalWidth},
                           {"center", {render_center_x(), render_center_y()}}}},
@@ -744,6 +846,19 @@ class GameplayRenderer::Impl
               {"coverage", packed_alias_inspection(snapshot.native_camera, map.aliases, map.gameplay_row, alias_coverage)}}},
             {"surface", std::move(sky_inspection)}
         };
+        if (slipgate_texture >= 0)
+        {
+            std::uint32_t pixel_hash = 2166136261U;
+            unsigned pixels = 0;
+            for (std::size_t pixel = 0; pixel < frame.faces.size(); ++pixel)
+                if (std::ranges::binary_search(map.slipgate_faces, frame.faces[pixel]))
+                {
+                    pixel_hash = (pixel_hash ^ result.world[pixel]) * 16777619U;
+                    ++pixels;
+                }
+            result.inspection["slipgate"] = {{"texture", map.bsp.textures[slipgate_texture].name},
+                {"clock", snapshot.start_texture_clock}, {"ownedPixels", pixels}, {"pixelFnv1a32", pixel_hash}};
+        }
         if (!map.source_style_masks.empty())
         {
             std::vector<unsigned> pixels_by_style_mask(map.switched_mask_count);

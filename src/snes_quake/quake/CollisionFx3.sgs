@@ -13,11 +13,30 @@ CollisionFx3PlaneDistanceGSU:
         lmult
         with    R4
         add     R10
-        with    R0
         adc     R11
         with    R4
         sub     R8
-        with    R0
         sbc     R9
         stop
         nop
+
+; Exact floor((n << 12) / d) for 0 < n < d <= $8000. R1/R2 hold n/d.
+; R0 starts with bit 4 set. Its carry ends the loop after 12 quotient bits.
+.export CollisionFx3FractionGSU
+CollisionFx3FractionGSU:
+@Digit:
+        with    R1
+        add     R1
+        from    R1
+        to      R3
+        sub     R2
+        bcc     @Keep
+        rol                             ; Shift the subtraction carry into R0.
+        move    R1, R3
+@Keep:
+        bcc     @Digit                  ; The rotate carry is the loop marker.
+        nop
+        stop
+        nop
+.assert * - CollisionFx3FractionGSU <= 16, error, "Fraction job exceeds the plane bank slack"
+.assert .bankbyte(CollisionFx3FractionGSU) = .bankbyte(CollisionFx3PlaneDistanceGSU), lderror, "FX3 collision jobs require a shared program bank"

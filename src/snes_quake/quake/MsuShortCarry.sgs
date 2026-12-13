@@ -12,34 +12,35 @@
 .endif
 
 TextureLightmapShortCarrySetup:
-        lm      R12, (TEXTURE_SPAN_DEN)
-        from    R12
-        add     R12
-        iwt     R4, #TextureCoordinateFractionScale-2
+        ; Caller leaves TEXTURE_SPAN_DEN (3..7) in R0.
+        move    R12, R0
+        add     R0
+        add     R0
+        iwt     R4, #TextureShortAxisLeafTable-12
         with    R4
         add     R0
-        move    R0, #0
+        sub     R0
         ramb
         movew   R6, (R4)
-        from    R12
-        add     R12
-        iwt     R4, #TextureShortAxisLeafTable-6
-        with    R4
-        add     R0
+        inc     R4
+        inc     R4
         movew   R13, (R4)
-        move    R0, #1
+        inc     R0
         ramb
         lm      R1, (TEXTURE_SPAN_S)
         from    R5
         sub     R1
-        jal     TextureShortCarryAxis
+        link    #3
+        bra     TextureShortCarryAxis
+        nop
         move    R7, R2
         move    R9, R3
         move    R10, R4
         lm      R0, (TEXTURE_BLOCK_END_T)
         lm      R1, (TEXTURE_SPAN_T)
+        link    #3
+        bra     TextureShortCarryAxis
         sub     R1
-        jal     TextureShortCarryAxis
         move    R8, R2
         move    R2, R4
         move    R1, R10
@@ -53,17 +54,38 @@ TextureLightmapShortCarrySetup:
         GSU_ABSOLUTE_GOTO TextureComposedCarryFinish
 .endif
 TextureShortCarryOrdinary:
-  .ifdef BSP_WORLD_LIGHTMAP_CLOSED_GRID_PROVEN
-    .if BSP_WORLD_LIGHTMAP_CLOSED_GRID_PROVEN
+.if .defined(PLAYABLE_PAIRED_WORLD_CODE) && .defined(PLAYABLE_SHORT_LIGHTMAP_CARRY) && ((BSP_RENDER_SCALE = 2) || ((BSP_RENDER_SCALE = 3) && .defined(PLAYABLE_E1M1_SHADED_PROJECTOR))) && .defined(PLAYABLE_MAP_ID) && !.defined(PAIR_CACHED_T4_LOOP)
+        lm      R0, (TEXTURE_SIGN_S)
+        moves   R0, R0
+        bmi     TextureShortCarryOrdinaryRoute
+        nop
+        GSU_ABSOLUTE_GOTO PairedShortCarryFinish
+TextureShortCarryOrdinaryRoute:
+.endif
+  .if .defined(QUAKE_CACHED_LIGHTMAP_BLOCK8) && (BSP_RENDER_SCALE = 2)
+    .ifdef BSP_WORLD_LIGHTMAP_CLOSED_GRID_PROVEN
+      .if BSP_WORLD_LIGHTMAP_CLOSED_GRID_PROVEN
+        iwt     R11, #LightmapPrepareWorldClosedGrid
+      .else
+        iwt     R11, #LightmapPrepareBlock
+      .endif
+    .else
+        iwt     R11, #LightmapPrepareBlock
+    .endif
+        GSU_ABSOLUTE_GOTO TextureBuildCoordinateOrdinaryFinishR11
+  .else
+    .ifdef BSP_WORLD_LIGHTMAP_CLOSED_GRID_PROVEN
+      .if BSP_WORLD_LIGHTMAP_CLOSED_GRID_PROVEN
         iwt     R0, #LightmapPrepareWorldClosedGrid
+      .else
+        iwt     R0, #LightmapPrepareBlock
+      .endif
     .else
         iwt     R0, #LightmapPrepareBlock
     .endif
-  .else
-        iwt     R0, #LightmapPrepareBlock
-  .endif
         sm      (TEXTURE_COORD_RETURN), R0
         GSU_ABSOLUTE_GOTO TextureBuildCoordinateOrdinaryFinish
+  .endif
 
 ; Input R0=signed delta, R6=ceil(32768/d), R13=width leaf.
 ; Output R2=signed step, R3=fraction, R4=bias. Preserve R6..R13 except R11.
@@ -71,24 +93,18 @@ TextureShortCarryAxis:
         moves   R1, R0
         bpl     TextureShortCarryMagnitude
         nop
-        with    R0
         not
         inc     R0
+        bmi     TextureShortCarryMinInt
+        nop
 TextureShortCarryMagnitude:
         move    R5, R0
-        from    R0
         lmult
-        moves   R5, R5
-        bpl     TextureShortCarryUnsignedReady
-        nop
-        ; Only abs(-32768) needs the unsigned high-word repair.
-        with    R0
-        add     R6
 TextureShortCarryUnsignedReady:
         with    R4
         add     R4
+        to      R2
         adc     R0
-        move    R2, R0
         move    R0, R4
         jmp     R13
         nop
@@ -103,10 +119,12 @@ TextureShortCarry3:
         with    R5
         sub     R4
         move    R4, #2
-        GSU_ABSOLUTE_GOTO TextureShortCarryCorrect
+        bra     TextureShortCarryCorrect
+        nop
 TextureShortCarry4:
         move    R3, R0
-        GSU_ABSOLUTE_GOTO TextureShortCarrySign
+        bra     TextureShortCarrySign
+        nop
 TextureShortCarry5:
         to      R3
         from    R2
@@ -119,7 +137,8 @@ TextureShortCarry5:
         with    R5
         sub     R4
         move    R4, #4
-        GSU_ABSOLUTE_GOTO TextureShortCarryCorrect
+        bra     TextureShortCarryCorrect
+        nop
 TextureShortCarry6:
         to      R4
         from    R2
@@ -134,7 +153,8 @@ TextureShortCarry6:
         with    R5
         sub     R4
         move    R4, #8
-        GSU_ABSOLUTE_GOTO TextureShortCarryCorrect
+        bra     TextureShortCarryCorrect
+        nop
 TextureShortCarry7:
         to      R3
         from    R2
@@ -153,16 +173,16 @@ TextureShortCarry7:
         sub     R4
         move    R4, #12
 TextureShortCarryCorrect:
-        moves   R5, R5
+        ; Each width leaf ended with WITH R5; SUB R4 followed by IBT R4, #imm,
+        ; which preserves the sign flag of R5.
         bpl     TextureShortCarryFraction
         nop
         dec     R2
         with    R3
         sub     R4
 TextureShortCarryFraction:
-        with    R0
+        to      R3
         sub     R3
-        move    R3, R0
 TextureShortCarrySign:
         move    R4, #0
         moves   R1, R1
@@ -170,22 +190,56 @@ TextureShortCarrySign:
         nop
         with    R2
         not
-        inc     R2
         moves   R3, R3
-        beq     TextureShortCarryReturn
+        bne     TextureShortCarryNegFrac
         nop
-        dec     R2
+        jmp     R11
+        inc     R2
+TextureShortCarryNegFrac:
         with    R3
         not
         inc     R3
-        iwt     R4, #$FFFF
+        jmp     R11
+        dec     R4
 TextureShortCarryReturn:
         ret
+TextureShortCarryMinInt:
+        ; Only abs(-32768) needs the unsigned high-word repair after LMULT.
+        move    R5, R0
+        lmult
+        add     R6
+        bra     TextureShortCarryUnsignedReady
         nop
+.ifdef PLAYABLE_SHORT_LIGHTMAP_CARRY
+TextureDrawSpanLightmappedPrimeDenominator:
+        ; A preceding paired row left CBR on WorldPairedCache. Restore the
+        ; lightmap sampler/coordinate window before ordinary span setup.
+        jal     TexturePrimeLightmapCache
+        GSU_ABSOLUTE_GOTO TextureDrawSpanLightmappedDenominator
+  .if .defined(PLAYABLE_FLAT_MONOTONE_RASTER) && (BSP_RENDER_SCALE = 2) && ((PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID))
+FlatEdgeDivideQ12SlowCold:
+        move    R9, R2
+        sm      (TEXTURE_EDGE_RETURN), R11
+        jal     TextureDivideQ12CorrectionCold
+        lm      R11, (TEXTURE_EDGE_RETURN)
+        GSU_ABSOLUTE_GOTO BakedSlopedEdgeFinish
+FlatEdgeDivideQ12MissStoreCold:
+        move    R9, R2
+  .ifdef PLAYABLE_WORLD_SCREEN_CACHE
+        sm      (CONVEX_DELTA_RIGHT), R1
+        sm      (CONVEX_BASE_RIGHT), R12
+  .endif
+        iwt     R10, #FlatEdgeDivideQ12MissFill
+        GSU_ABSOLUTE_GOTO TextureDivideQ12HotMirrorMissCold
+  .endif
+.endif
         .align 2, $01
 TextureShortAxisLeafTable:
 .assert (.loword(TextureShortAxisLeafTable) & 1) = 0, lderror, "GSU leaf table must be word-aligned"
-        .word .loword(TextureShortCarry3), .loword(TextureShortCarry4), .loword(TextureShortCarry5)
-        .word .loword(TextureShortCarry6), .loword(TextureShortCarry7)
+        .word $2AAB, .loword(TextureShortCarry3)
+        .word $2000, .loword(TextureShortCarry4)
+        .word $199A, .loword(TextureShortCarry5)
+        .word $1556, .loword(TextureShortCarry6)
+        .word $124A, .loword(TextureShortCarry7)
 .assert * - TextureDivideUnsigned <= 263, error, "Fused short carries exceed retired divider"
         .res 263 - (* - TextureDivideUnsigned), $01

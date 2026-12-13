@@ -18,7 +18,13 @@
         lda     a:w_secret_tail_state
         bmi     @MoverTailFallback
         bit     #2
+    .if .defined(::PLAYABLE_SHOT_MOVER_PREFIX_BOXES)
+        bne     :+
+        jmp     @TryNonverticalMoverTail
+:
+    .else
         beq     @MoverTailFallback
+    .endif
         lda     z:w_sp
         cmp     #(WALK_HULL_STACK_ENTRIES-::PLAYABLE_SHOT_TAIL_STACK_ENTRIES)*8+1
         bcs     @MoverTailFallback
@@ -105,7 +111,11 @@
         lda     a:w_secret_tail_state
   .ifdef WALK_TRACE_MOVER_TAIL_GUARD
         bmi     @MoverTailFault
+    .if .defined(::PLAYABLE_SHOT_MOVER_PREFIX_BOXES)
+        bit     #$25                  ; Any certified skip can exhaust the conservative budget.
+    .else
         bit     #5
+    .endif
         beq     @MoverTailFault
   .else
         cmp     #1
@@ -120,8 +130,38 @@
         jml     @TraceInit
 @MoverTailFault:
         jml     WalkTraceFault
+    .if .defined(::PLAYABLE_SHOT_MOVER_PREFIX_BOXES)
+        .include "quake/WalkTraceNonverticalTail.i"
+    .endif
 .popseg
   .else
         jmp     @TraceInit
   .endif
+.endif
+
+.if .defined(PLAYABLE_FX3_MOVER_TAIL) .and !.defined(POINT_SHOT)
+.pushseg
+.segment "BSP_CPU_FX3_MOVER_TAIL"
+@TryFx3MoverTail:
+        cpx     #PLAYABLE_WALK_HULL_MOVER_TAIL_ROOT
+        bne     @MoverTailCpu
+        jsl     WalkTryFx3MoverTail
+        bcc     @MoverTailCpu
+        bpl     @Fx3ResumePop
+        jml     @Leaf                  ; A/X hold the native EMPTY or SOLID head.
+@Fx3ResumePop:
+        lda     z:w_sp                 ; Pop owns the pending row and next visit debit.
+        jml     @Pop
+@MoverTailCpu:
+        lda     f:WalkHullData+6,x
+        sty     z:w_limit
+        stx     z:w_node
+        sta     z:w_plane
+        jml     @Moving
+.assert * - @TryFx3MoverTail = 37, error, "WalkFx3MoverCpuSegmentStart offset changed"
+.if .defined(PLAYABLE_E1M1_WIDE_Q3)
+::WalkWideSplitReturn = @WalkWideSplit
+.endif
+WalkFx3MoverCpuSegmentStart = * - 37
+.popseg
 .endif

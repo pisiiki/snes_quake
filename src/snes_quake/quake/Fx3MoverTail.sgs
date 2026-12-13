@@ -1,0 +1,19 @@
+; One banked kernel shared by both live view scales.
+FX3_MOVER_COMPACT_ROM = 1
+FX3_MOVER_DATA_BANK_ONE = 1
+FX3_MOVER_USE_CACHE = 1
+.include "Data/PlayableWalkHull.i"
+FX3_MOVER_EMPTY_DEBT = PLAYABLE_E1M1_WALK_TAIL_DEBT
+FX3_MOVER_SECRET_DEPTH = WALK_HULL_STACK_ENTRIES-PLAYABLE_WALK_HULL_SECRET_STACK_ENTRIES
+FX3_MOVER_SECRET_FIRST = PLAYABLE_WALK_HULL_SECRET_FIRST_DEBT
+FX3_MOVER_SECRET_REPEAT = PLAYABLE_WALK_HULL_SECRET_MORE_DEBT
+.include "quake/Fx3MoverTailMemory.i"
+
+.segment "GSU_FX3_MOVER_TAIL"
+Fx3MoverTailData:
+        .incbin "Data/PlayableFx3MoverTail.bin"
+        .res PLAYABLE_FX3_MOVER_KERNEL - FX3_MOVER_ASSET - (* - Fx3MoverTailData), $FF
+        .assert Fx3MoverTailData = (FX3_MOVER_BANK << 16) + FX3_MOVER_ASSET, lderror, "Mover data ROM address changed"
+        .assert Fx3RegionSweep = (FX3_MOVER_BANK << 16) + PLAYABLE_FX3_MOVER_KERNEL, lderror, "Mover kernel ROM address changed"
+.include "quake/Fx3MoverTailSweep.sgs"
+        .res PLAYABLE_FX3_MOVER_GSU_BYTES - (* - Fx3MoverTailData), $FF

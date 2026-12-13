@@ -5,126 +5,162 @@
 .macro DEFINE_T4_ENDPOINT_DEPTH entry, product, next
 entry:
         lm      R0, (TEXTURE_SPAN_X)
+        lm      R1, (GSU_TEXTURE_ENDPOINT_WRITE_PTR_OFFSET)
         iwt     R11, #T4TextureEndpointDepthProduct
         GSU_ABSOLUTE_GOTO TextureEndpointProjectiveFactor
 product:
         BSP_SIGNED_MUL_UNIT_FACTOR_TRUNC12 R7, R3
         to      R5
         add     R5
-        lm      R10, (GSU_TEXTURE_ENDPOINT_WRITE_PTR_OFFSET)
-        movew   (R10), R5
-        inc     R10
-        inc     R10
-        sm      (GSU_TEXTURE_ENDPOINT_WRITE_PTR_OFFSET), R10
         lm      R0, (TEXTURE_SPAN_X)
-        lm      R1, (TEXTURE_SPAN_END_X)
-        cmp     R1
+        lm      R2, (TEXTURE_SPAN_END_X)
+        movew   (R1), R5
+        inc     R1
+        inc     R1
+        cmp     R2
         bne     next
         inc     R0
+        sm      (GSU_TEXTURE_ENDPOINT_WRITE_PTR_OFFSET), R1
         GSU_ABSOLUTE_GOTO BrushArbiterPreparedDepthReady
 next:
         sm      (TEXTURE_SPAN_X), R0
-        ; R0 is the next X; R11 still selects the depth product.
+        ; R0 is the next X; R1 holds the live write pointer; R11 selects depth product.
         GSU_ABSOLUTE_GOTO TextureEndpointProjectiveFactor
 .endmacro
 
 .macro DEFINE_T4_ENDPOINT_LOADER entry
 entry:
+        ; Batch all eight movew reads before all nine sm stores (exact 74B)
+        ; to eliminate every sm->movew RAM write-buffer stall.
         lm      R10, (GSU_TEXTURE_ENDPOINT_ROW_PTR_OFFSET)
         movew   R1, (R10)
-        sm      (CONVEX_MIN_X), R1
         inc     R10
         inc     R10
         movew   R3, (R10)
+        inc     R10
+        inc     R10
+        movew   R0, (R10)
+        inc     R10
+        inc     R10
+        movew   R4, (R10)
+        inc     R10
+        inc     R10
+        movew   R5, (R10)
+        inc     R10
+        inc     R10
+        movew   R6, (R10)
+        inc     R10
+        inc     R10
+        movew   R7, (R10)
+        inc     R10
+        inc     R10
+        movew   R8, (R10)
+        inc     R10
+        inc     R10
+        sm      (CONVEX_MIN_X), R1
+        to      R2
+        from    R3
+        sub     R1
         sm      (CONVEX_MAX_X), R3
-        inc     R10
-        inc     R10
-
-        movew   R0, (R10)
+        with    R4
+        sub     R0
         sm      (TEXTURE_BASE_S), R0
-        inc     R10
-        inc     R10
-        movew   R4, (R10)
-        with    R4
-        sub     R0
         sm      (TEXTURE_DELTA_S), R4
-        inc     R10
-        inc     R10
-
-        movew   R0, (R10)
-        sm      (TEXTURE_BASE_T), R0
-        inc     R10
-        inc     R10
-        movew   R4, (R10)
-        with    R4
-        sub     R0
-        sm      (TEXTURE_DELTA_T), R4
-        inc     R10
-        inc     R10
-
-        movew   R0, (R10)
-        sm      (TEXTURE_BASE_DEPTH), R0
-        inc     R10
-        inc     R10
-        movew   R4, (R10)
-        with    R4
-        sub     R0
-        sm      (TEXTURE_DELTA_DEPTH), R4
-        inc     R10
-        inc     R10
+        with    R6
+        sub     R5
+        sm      (TEXTURE_BASE_T), R5
+        sm      (TEXTURE_DELTA_T), R6
+        with    R8
+        sub     R7
+        sm      (TEXTURE_BASE_DEPTH), R7
+        sm      (TEXTURE_DELTA_DEPTH), R8
         sm      (GSU_TEXTURE_ENDPOINT_ROW_PTR_OFFSET), R10
-        iwt     R11, #TextureEndpointBatchLastReady
         GSU_ABSOLUTE_GOTO T4StoreReplayBounds
 .endmacro
 
 .segment "GSU_T4_REPLAY_BOUNDS_LOAD_PATCH"
 T4ReplayBoundsLoadPatch:
 T4StoreReplayBounds:
-        iwt     R0, #59
-        with    R1
+        ibt     R0, #59
+        add     R1
+        bpl     T4ReplayBoundsFirstPos
         add     R0
-        BSP_ARITH_SHIFT7_R0 R1
-        bpl     T4ReplayBoundsFirstReady
-        nop
-        move    R1, #0
-T4ReplayBoundsFirstReady:
-        iwt     R0, #60
+        sub     R0
+T4ReplayBoundsFirstPos:
+        to      R1
+        hib
+        ibt     R0, #60
         with    R3
         sub     R0
         BSP_ARITH_SHIFT7_R0 R3
         move    R0, #BSP_VIEW_WIDTH-1
-        to      R4
-        sub     R3
+        cmp     R3
         bpl     T4ReplayBoundsLastReady
         nop
         move    R3, R0
-        .res 8, $01                    ; Clamp-only padding keeps the original return anchor.
 T4ReplayBoundsLastReady:
         lm      R10, (TEXTURE_REPLAY_BOUNDS_CURSOR)
         movew   (R10), R1
         inc     R10
         inc     R10
+        from    R3
+        swap
+        to      R12
+        or      R1
         movew   (R10), R3
         inc     R10
         inc     R10
         sm      (TEXTURE_REPLAY_BOUNDS_CURSOR), R10
-        ret
+        from    R3
+        sub     R1
+        bmi     T4EndpointNextRow
         nop
+        moves   R2, R2
+        beq     T4RowSampleStart
+        nop
+        iwt     R10, #TextureEndpointPrepareDivideReady
+        jal     TextureEndpointDivideLookup
+T4RowSampleStart:
+.if (.defined(QUAKE_MSU_WORLD_KEEP) || .defined(PLAYABLE_MAP_ID)) && ((BSP_RENDER_SCALE = 2) || (BSP_RENDER_SCALE = 3))
+        lm      R1, (GSU_TEXTURE_ENDPOINT_WRITE_PTR_OFFSET)
+        iwt     R2, #GSU_TEXTURE_ENDPOINT_STAGE_END - (((BSP_VIEW_WIDTH + 7) / 8) * 4)
+        from    R1
+        sub     R2
+        bcc     @StageRoomOk
+        nop
+        GSU_ABSOLUTE_GOTO TextureEndpointBatchSampleCheckTrampoline
+@StageRoomOk:
+.else
+        lm      R10, (GSU_TEXTURE_ENDPOINT_WRITE_PTR_OFFSET)
+        from    R12
+        lob
+.endif
 T4StoreReplayBoundsEnd:
-.assert T4StoreReplayBoundsEnd - T4StoreReplayBounds = 67, error, "Cached bounds producer footprint changed"
-        nop                             ; Restore the original 68-byte loader extent.
+.assert T4StoreReplayBoundsEnd - T4StoreReplayBounds <= 82, error, "Cached bounds producer footprint exceeds 82 bytes"
+        .res 82 - (* - T4StoreReplayBounds), $01
 T4ReplayBoundsLoadPatchEnd:
 .assert T4StoreReplayBounds = TextureEndpointLoadRow, lderror, "Producer left retired loader slot"
 .assert T4ReplayBoundsLoadPatchEnd = TextureEndpointLoadRowEnd, lderror, "Producer changed original loader extent"
-.assert .loword(T4StoreReplayBounds) = $B3CD, lderror, "Cached producer anchor moved"
+.assert .loword(T4StoreReplayBounds) = $B3B7, lderror, "Cached producer anchor moved"
 .assert .loword(T4ReplayBoundsLoadPatchEnd) <= (.loword(TextureEndpointBatchMath) & $FFF0) + GSU_CACHE_BYTES, lderror, "Producer left endpoint cache"
 
 .segment "GSU_T4_REPLAY_BOUNDS_MATH_CODE"
+T4EndpointNextRow:
+        lm      R0, (GSU_TEXTURE_ENDPOINT_ROWS_LEFT_OFFSET)
+        dec     R0
+        bpl     T4EndpointContinue
+        nop
+        GSU_ABSOLUTE_GOTO TextureEndpointBatchComplete
+T4EndpointContinue:
+        sm      (GSU_TEXTURE_ENDPOINT_ROWS_LEFT_OFFSET), R0
+.assert * - T4EndpointNextRow = 14, error, "Cached next-row extent changed"
         DEFINE_T4_ENDPOINT_DEPTH T4TextureEndpointDepthBatch, T4TextureEndpointDepthProduct, T4TextureEndpointDepthNext
 T4ReplayBoundsMathEnd:
+.assert T4EndpointNextRow = TextureEndpointBatchSampleRowDone, lderror, "Cached next-row left sample tail"
 .assert T4TextureEndpointDepthBatch = TextureEndpointDepthBatch, lderror, "Cached depth entry moved"
 .assert T4TextureEndpointDepthProduct = TextureEndpointDepthProduct, lderror, "Cached depth product moved"
 .assert T4ReplayBoundsMathEnd - T4TextureEndpointDepthBatch = 74, error, "Cached depth extent changed"
+.assert T4ReplayBoundsMathEnd - T4EndpointNextRow = 88, error, "Cached math patch extent changed"
 .assert .loword(T4ReplayBoundsMathEnd) <= (.loword(TextureEndpointBatchMath) & $FFF0) + GSU_CACHE_BYTES, lderror, "Depth left endpoint cache"
 
 ; World endpoint rows and brush depth batches are disjoint phases. Both enter
@@ -194,17 +230,16 @@ WeaponCullCoveredFace:
         beq     WeaponDrawUncoveredFace
         nop
 .endif
-        ; TextureProjectPolygonShaded leaves first Y in R1 and last-first
-        ; in R2. Keep ordinary faces out of the vertex walk and extra RAM reads.
+        ; The shared projection tail returns the first raster row in R2.
+        ; R1 holds the viewport limit even for a face at the top of the view.
 .if WEP_Y_FIRST > 0
         ibt     R0, #(WEP_Y_FIRST - 1)
-        cmp     R1
+        cmp     R2
         bcs     WeaponDrawUncoveredFace
         nop
 .endif
 .if WEP_Y_END < BSP_VIEW_HEIGHT
-        from    R1
-        add     R2
+        lm      R0, (CONVEX_TOP_PTR)    ; Inclusive last raster row.
         ibt     R1, #WEP_Y_END
         cmp     R1
         bcs     WeaponDrawUncoveredFace
@@ -236,14 +271,18 @@ WeaponDrawUncoveredFace:
 .else
 WeaponCullCoveredFace = WorldLightmapRasterTarget
 .endif
+.elseif .defined(PLAYABLE_E1M1_X3_WORLD_CLIP) && (BSP_RENDER_SCALE = 3)
+        DefineX3ShadedViewCopy T4TextureCopyX3ShadedContour
+.assert * - T4PrepareReplayBounds <= GSU_T4_REPLAY_BOUNDS_CODE_CAPACITY, error, "X3 shaded contour copy exceeds replay overlay"
 .endif
 
-; The ordinary AUX image is already readable by GSU ROMB. Its depth code
-; is byte-identical at both scales. Quoted linker names intentionally retain
-; the ordinary image when the F3 generator rewrites the surrounding symbols.
+; Standalone shaders can restore the role from the ordinary AUX load image.
+; Packaged shaders keep a separate GSU-readable template beside the loader.
+.ifndef PLAYABLE_AUX_FROM_ARCHIVE
 .import .ident("__GSU_AUX_CODE_LOAD__"), .ident("__GSU_AUX_CODE_RUN__")
 T4EndpointDepthTemplate = .ident("__GSU_AUX_CODE_LOAD__") + .loword(TextureEndpointDepthBatch) - .loword(.ident("__GSU_AUX_CODE_RUN__"))
 .assert ^T4EndpointDepthTemplate = ($80+BSP_GSU_ROM2_BANK), lderror, "Depth template left readable ROM2"
+.endif
 .assert TextureEndpointProjectiveFactor = .ident("TextureEndpointProjectiveFactor"), lderror, "Shared depth factor target differs at F3"
 .assert BrushArbiterPreparedDepthReady = .ident("BrushArbiterPreparedDepthReady"), lderror, "Shared depth return target differs at F3"
 
@@ -296,8 +335,22 @@ T4EndpointRoleResident:
 GSU_CACHE_KERNEL_END T4CopyEndpointRoleROM
 T4EndpointLoaderTemplate:
         DEFINE_T4_ENDPOINT_LOADER T4EndpointLoaderTemplateEntry
-        nop
-        nop
 T4EndpointLoaderTemplateEnd:
 .assert T4EndpointLoaderTemplateEnd - T4EndpointLoaderTemplate = 74, error, "Endpoint loader payload changed"
+.ifdef PLAYABLE_AUX_FROM_ARCHIVE
+T4EndpointDepthTemplate:
+        DEFINE_T4_ENDPOINT_DEPTH T4DepthTemplateEntry, T4DepthTemplateProduct, T4DepthTemplateNext
+.assert * - T4EndpointDepthTemplate = 74, error, "Endpoint depth template length changed"
+.endif
+.if FLY_MASK_BATCH_WORLD_CLAIMS && .defined(PLAYABLE_EMPTY_COMPOSED)
+  .if BSP_RENDER_SCALE = 2
+FlyMaskPopcountTable:
+        .repeat 256, idx
+        .byte   ((idx & 1) + ((idx >> 1) & 1) + ((idx >> 2) & 1) + ((idx >> 3) & 1) + ((idx >> 4) & 1) + ((idx >> 5) & 1) + ((idx >> 6) & 1) + ((idx >> 7) & 1))
+        .endrepeat
+.assert ^FlyMaskPopcountTable = ($80+BSP_GSU_ROM2_BANK), lderror, "FlyMaskPopcountTable left GSU-readable ROM2"
+  .else
+.assert ^.ident("FlyMaskPopcountTable") = ($80+BSP_GSU_ROM2_BANK), lderror, "X3 FlyMaskPopcountTable bank mismatch"
+  .endif
+.endif
 .assert ^(*-1) = ($80+BSP_GSU_ROM2_BANK), lderror, "Endpoint roles left GSU-readable ROM2"

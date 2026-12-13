@@ -1,0 +1,529 @@
+.if PACKET_BATCH_SELECTOR
+; Stage 2B (PacketBatchFanBegin) already inlines fan culling and near-straddler
+; in its own 512-byte cache window. Retain only the shared renderer helpers and
+; preserve the $0920 PacketWorldIndexLoader anchor so downstream addresses stay fixed.
+  .if PACKET_SELECTOR_FAN_CACHE_X2
+        .include "FlatComponentProjection.sgs"
+    .if .defined(PLAYABLE_FLAT_MONOTONE_RASTER) && .defined(PLAYABLE_MAP_ID)
+      .if PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID
+FlatEdgeDivideQ12MissCacheCold:
+        iwt     R4, #GSU_TEXTURE_EDGE_DIVIDE_CACHE_OFFSET
+        movew   R0, (R4)
+        cmp     R9
+        beq     @Hit
+        nop
+        with    R4
+        add     #6
+        movew   R0, (R4)
+        cmp     R9
+        beq     @Hit
+        nop
+        GSU_ABSOLUTE_GOTO FlatEdgeDivideQ12MissStoreCold
+@Hit:
+        inc     R4
+        inc     R4
+        movew   R6, (R4)
+        inc     R4
+        inc     R4
+        movew   R13, (R4)
+        GSU_ABSOLUTE_GOTO FlatEdgeDivideQ12Loaded
+      .endif
+    .endif
+    .if .defined(PLAYABLE_FLAT_COMPONENT_PROJECTOR) && !.defined(PLAYABLE_E1M1_SHADED_PROJECTOR)
+        .include "FlatProjectionEdgeCode.sgs"
+    .endif
+    .ifdef PLAYABLE_E1M1_CULL_STREAMED_ALIAS
+        .include "quake/FlyBrushMaskProject.sgs"
+    .endif
+    .if .defined(PLAYABLE_FLAT_MONOTONE_RASTER) && .defined(PLAYABLE_MAP_ID)
+      .if (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID)
+FlatEdgeDivideQ12MissFill:
+        iwt     R4, #GSU_TEXTURE_EDGE_DIVIDE_CACHE_OFFSET
+        iwt     R6, #GSU_TEXTURE_EDGE_DIVIDE_CACHE_OFFSET+6
+        ldw     (R4)
+        stw     (R6)
+        movew   (R4), R9
+        inc     R4
+        inc     R4
+        inc     R6
+        inc     R6
+        ldw     (R4)
+        stw     (R6)
+        movew   (R4), R12
+        inc     R4
+        inc     R4
+        inc     R6
+        inc     R6
+        ldw     (R4)
+        stw     (R6)
+        movew   (R4), R13
+        move    R6, R12
+      .ifdef PLAYABLE_WORLD_SCREEN_CACHE
+        lm      R1, (CONVEX_DELTA_RIGHT)
+        lm      R12, (CONVEX_BASE_RIGHT)
+      .endif
+        GSU_ABSOLUTE_GOTO FlatEdgeDivideQ12Loaded
+      .endif
+    .endif
+  .elseif PACKET_SELECTOR_FAN_CACHE_X3
+        .include "quake/PacketX3ProjectionReciprocalROM.sgs"
+    .ifdef PLAYABLE_SWITCHED_LIGHTS
+        .include "quake/SwitchedGridCache.sgs"
+    .endif
+  .endif
+  .if .defined(PLAYABLE_MAP_ID) && BSP_QUAKEC_GAMEPLAY
+; Depth-only origin transform for AliasDepthProjectOrigin: skips unused
+; CLIP_RIGHT/CLIP_UP dot products while preserving caller CBR.
+ClipTransformQ2DepthCoordinates:
+        lm      R0, (GSU_PLAYABLE_CAMERA_Q2_X)
+        with    R1
+        sub     R0
+        lm      R0, (GSU_PLAYABLE_CAMERA_Q2_Y)
+        with    R2
+        sub     R0
+        lm      R0, (GSU_PLAYABLE_CAMERA_Q2_Z)
+        with    R3
+        sub     R0
+ClipTransformQ2DepthOnly:
+        BSP_VIEW_DOT_AXIS3 GSU_VIEW_MATRIX_DX, GSU_VIEW_MATRIX_DY, GSU_VIEW_MATRIX_DZ, CLIP_DEPTH
+        move    R12, R0
+        jmp     R11
+        nop
+  .endif
+  .if .defined(PLAYABLE_FLAT_BRUSH_MATERIAL) && .defined(PLAYABLE_MAP_ID) && ((PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID))
+        .export FlatBrushDisjointRowLoop
+; Draw an entire proven-disjoint Flat brush row in one 512-byte cache window:
+; reads only meta_ptr + packed_x per candidate, resolves baked/switched color
+; inline, and plots 8-pixel aligned tile blocks directly to TEXTURE_PLOT_Y.
+        .align  GSU_CACHE_LINE_BYTES, $01
+FlatBrushDisjointRowLoop:
+        cache
+        lm      R11, (BRUSH_ARB_STAGE_COUNT)
+        moves   R11, R11
+        beq     @RowDone
+        nop
+        iwt     R9, #GSU_BRUSH_ROW_STAGE_OFFSET
+        iwt     R8, #GSU_TEXTURE_COORD_MAP_OFFSET
+        lm      R2, (TEXTURE_PLOT_Y)
+@Candidate:
+        movew   R10, (R9)
+        inc     R9
+        inc     R9
+        movew   R0, (R9)
+        moves   R0, R0
+        bpl     @NextCandidate
+        nop
+        to      R1
+        lob
+        hib
+        ibt     R3, #$7F
+        to      R3
+        and     R3
+        with    R10
+        add     #BRUSH_ARB_META_ENTITY_MODEL
+        movew   R0, (R10)
+        iwt     R4, #$03FF
+        and     R4
+        add     R0
+        add     R0
+        add     R0
+        add     R0
+        iwt     R4, #BSP_BRUSH_FRAGMENT_FACES_ADDRESS+15
+        with    R4
+        add     R0
+        move    R0, #BSP_BRUSH_FRAGMENT_FACES_BANK
+        romb
+        GSU_SET_ROM_BUFFER_ADDRESS R4
+        getb
+    .ifdef PLAYABLE_SWITCHED_LIGHTS
+        iwt     R4, #GSU_LIGHTMAP_CACHE_OFFSET+256
+        with    R4
+        add     R0
+        moveb   R0, (R4)
+    .endif
+        color
+    .ifdef BAKED_TILE_SPANS
+        inc     R3
+        ibt     R4, #$F8
+        from    R1
+        add     #7
+        to      R6
+        and     R4
+        to      R7
+        from    R3
+        and     R4
+        from    R7
+        sub     R6
+        dec     R0
+        bmi     @OnlyPartial
+        inc     R0
+        lsr
+        lsr
+        to      R5
+        lsr
+        to      R12
+        from    R6
+        sub     R1
+        beq     @FullBlocks
+        nop
+        to      R10
+        from    R8
+        add     R1
+        iwt     R13, #@PlotLeading
+@PlotLeading:
+        moveb   R1, (R10)
+        plot
+        loop
+        inc     R10
+@FullBlocks:
+        move    R1, R6
+        move    R12, R5
+        iwt     R13, #@PlotBlock
+@PlotBlock:
+      .repeat 7
+        plot
+      .endrepeat
+        loop
+        plot
+@OnlyPartial:
+        move    R7, R1
+@PlotTrailing:
+        to      R12
+        from    R3
+        sub     R7
+        beq     @NextCandidate
+        nop
+        to      R10
+        from    R8
+        add     R7
+        iwt     R13, #@PlotPartial
+@PlotPartial:
+        moveb   R1, (R10)
+        plot
+        loop
+        inc     R10
+    .else
+        to      R12
+        from    R3
+        sub     R1
+        inc     R12
+        to      R10
+        from    R8
+        add     R1
+        iwt     R13, #@PlotSimple
+@PlotSimple:
+        moveb   R1, (R10)
+        plot
+        loop
+        inc     R10
+    .endif
+@NextCandidate:
+        ibt     R4, #18
+        with    R9
+        add     R4
+        dec     R11
+        bne     @Candidate
+        nop
+@RowDone:
+        GSU_ABSOLUTE_GOTO BrushArbiterRowDone
+        .assert * - FlatBrushDisjointRowLoop <= GSU_CACHE_BYTES, error, "FlatBrushDisjointRowLoop exceeds one GSU cache window"
+  .endif
+        .res $0920 - (* - GSU_SelectVisibility), $01
+        .include "quake/PacketWorldIndexLoader.sgs"
+.else
+GSU_CACHE_KERNEL_BEGIN PacketProjectFaceBegin
+PacketProjectFaceBeginKeepCache:
+.assert PacketProjectFaceBeginKeepCache - PacketProjectFaceBegin = 1, error, "PacketProjectFaceBegin post-CACHE entry moved"
+        lm      R0, (PACKET_FACE_FIRST)
+        sm      (PACKET_INDEX_CURSOR), R0
+        move    R0, #0
+        sm      (PACKET_FAN_ORDINAL), R0
+        sm      (PACKET_FAN_VALID), R0
+        sm      (PACKET_DEPTH_FLAGS), R0
+.if PACKET_SELECTOR_FAN_CACHE
+        GSU_ABSOLUTE_GOTO PacketProjectFaceLoopCached
+.else
+        GSU_ABSOLUTE_GOTO PacketProjectFaceLoop + (BSP_RENDER_SCALE = 2)
+.endif
+GSU_CACHE_KERNEL_END PacketProjectFaceBegin
+
+.macro PACKET_FAN_NEXT_LEGACY
+        GSU_ABSOLUTE_GOTO PacketProjectFaceLoop + (BSP_RENDER_SCALE = 2)
+.endmacro
+
+; Stream one polygon fan and accept as soon as any fully-near triangle has a
+; conservative screen-overlapping bounding box. If none does, the cold
+; PacketNearStraddler path still admits a face with both projectable and
+; behind-near vertices; RenderFaces already clips those crossing triangles.
+GSU_CACHE_KERNEL_BEGIN PacketProjectFaceLoop
+.if PACKET_SELECTOR_FAN_CACHE_X2
+        ; The cached walker frees this former fan dispatch slot.
+        .include "FlatComponentProjection.sgs"
+  .if .defined(PLAYABLE_FLAT_MONOTONE_RASTER) && .defined(PLAYABLE_MAP_ID)
+    .if PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID
+FlatEdgeDivideQ12MissCacheCold:
+        iwt     R4, #GSU_TEXTURE_EDGE_DIVIDE_CACHE_OFFSET
+        movew   R0, (R4)
+        cmp     R9
+        beq     @Hit
+        nop
+        with    R4
+        add     #6
+        movew   R0, (R4)
+        cmp     R9
+        beq     @Hit
+        nop
+        GSU_ABSOLUTE_GOTO FlatEdgeDivideQ12MissStoreCold
+@Hit:
+        inc     R4
+        inc     R4
+        movew   R6, (R4)
+        inc     R4
+        inc     R4
+        movew   R13, (R4)
+        GSU_ABSOLUTE_GOTO FlatEdgeDivideQ12Loaded
+    .endif
+  .endif
+        .res $07B9 - (* - GSU_SelectVisibility), $01
+.elseif PACKET_SELECTOR_FAN_CACHE_X3
+        ; Place the cold reciprocal in the former X3 fan dispatch.
+        .include "quake/PacketX3ProjectionReciprocalROM.sgs"
+        .res $07B9 - (* - GSU_SelectVisibility), $01
+.else
+        ; X2 preserves lookup CBR; X3 caches this walker. Cold transforms keep CBR.
+        jal     PacketLoadProjectedWorldVertex + (BSP_RENDER_SCALE <> 2)
+        nop
+        lm      R0, (PACKET_FAN_ORDINAL)
+        moves   R0, R0
+        bne     PacketFanNotFirst
+        nop
+        GSU_ABSOLUTE_GOTO PacketFanFirst
+PacketFanNotFirst:
+        dec     R0
+        bne     PacketFanLater
+        nop
+        GSU_ABSOLUTE_GOTO PacketFanSecond
+PacketFanLater:
+
+        ; Later fan vertex: first, previous, and current must all be near-valid.
+        lm      R0, (PACKET_PROJ_VALID)
+        moves   R0, R0
+        bne     PacketFanCurrentValid
+        nop
+        GSU_ABSOLUTE_GOTO PacketFanAdvancePrevious
+PacketFanCurrentValid:
+        lm      R0, (PACKET_FAN_VALID)
+        and     #3
+        move    R1, #3
+        cmp     R1
+        beq     PacketFanThreeValid
+        nop
+        GSU_ABSOLUTE_GOTO PacketFanAdvancePrevious
+.endif
+PacketFanThreeValid:
+        ; Apply the viewport's coarse-projection guard only to admission.
+        lm      R0, (PACKET_FAN_X0)
+        add     #BSP_VIEW_SCREEN_ADMISSION_GUARD
+.if (BSP_VIEW_WIDTH + 2*BSP_VIEW_SCREEN_ADMISSION_GUARD) <= 127
+        ibt     R2, #BSP_VIEW_WIDTH + 2*BSP_VIEW_SCREEN_ADMISSION_GUARD
+.else
+        iwt     R2, #BSP_VIEW_WIDTH + 2*BSP_VIEW_SCREEN_ADMISSION_GUARD
+.endif
+        cmp     R2
+        bcc     PacketFanXIntersects
+        nop
+        moves   R0, R0
+        bmi     PacketFanX0Left
+        nop
+        ; X0 >= WIDTH+GUARD already proves max(x) >= -GUARD; check min(x) < WIDTH+GUARD.
+        with    R2
+        sub     #BSP_VIEW_SCREEN_ADMISSION_GUARD
+        lm      R5, (PACKET_FAN_X1)
+        from    R5
+        sub     R2
+        bmi     PacketFanXIntersects
+        nop
+.if PACKET_SELECTOR_FAN_CACHE && .defined(PLAYABLE_MAP_ID)
+        from    R6
+        sub     R2
+        bmi     PacketFanXIntersects
+        nop
+        bra     PacketFanAdvanceThreeValid
+        nop
+.else
+        lm      R6, (PACKET_PROJ_X)
+        from    R6
+        sub     R2
+        bmi     PacketFanXIntersects
+        nop
+        GSU_ABSOLUTE_GOTO PacketFanAdvancePrevious
+.endif
+PacketFanX0Left:
+        ; X0 < -GUARD already proves min(x) < WIDTH+GUARD; check max(x) >= -GUARD.
+        lm      R5, (PACKET_FAN_X1)
+        from    R5
+        add     #BSP_VIEW_SCREEN_ADMISSION_GUARD
+        bpl     PacketFanXIntersects
+        nop
+.if PACKET_SELECTOR_FAN_CACHE && .defined(PLAYABLE_MAP_ID)
+        from    R6
+        add     #BSP_VIEW_SCREEN_ADMISSION_GUARD
+        bpl     PacketFanXIntersects
+        nop
+        bra     PacketFanAdvanceThreeValid
+        nop
+.else
+        lm      R6, (PACKET_PROJ_X)
+        from    R6
+        add     #BSP_VIEW_SCREEN_ADMISSION_GUARD
+        bpl     PacketFanXIntersects
+        nop
+        GSU_ABSOLUTE_GOTO PacketFanAdvancePrevious
+.endif
+.macro PACKET_SIGNED_BRANCH opcode, target
+        .byte opcode
+        .assert target - (* + 1) >= -128 && target - (* + 1) <= 127, error, "Packet signed branch exceeds its displacement"
+        .byte <(target - (* + 1))
+.endmacro
+
+PacketFanXIntersects:
+        .assert (BSP_VIEW_SCREEN_ADMISSION_GUARD >= 1) && (BSP_VIEW_SCREEN_ADMISSION_GUARD <= 15), error, "Direct signed Y admission requires guard in 1..15"
+        .assert (BSP_VIEW_HEIGHT + 2*BSP_VIEW_SCREEN_ADMISSION_GUARD) <= 127, error, "Direct unsigned Y admission requires height+2*guard <= 127"
+        ; Direct Y admission: -guard <= Y0 < height+guard passes in one unsigned check.
+        lm      R0, (PACKET_FAN_Y0)
+        add     #BSP_VIEW_SCREEN_ADMISSION_GUARD
+        ibt     R2, #BSP_VIEW_HEIGHT + 2*BSP_VIEW_SCREEN_ADMISSION_GUARD
+        cmp     R2
+        bcc     PacketFanYIntersects
+        nop
+        moves   R0, R0
+        bpl     PacketFanHasNonnegativeY
+        nop
+        ; Y0 < -guard < height+guard already proves min(y) < height+guard; any
+        ; remaining vertex >= -guard immediately satisfies both Y bounds.
+        ibt     R1, #($100 - BSP_VIEW_SCREEN_ADMISSION_GUARD)
+        lm      R5, (PACKET_FAN_Y1)
+        from    R5
+        cmp     R1
+        PACKET_SIGNED_BRANCH $06, PacketFanYIntersects
+        nop
+.if PACKET_SELECTOR_FAN_CACHE && .defined(PLAYABLE_MAP_ID)
+        from    R7
+        cmp     R1
+        PACKET_SIGNED_BRANCH $06, PacketFanYIntersects
+        nop
+        bra     PacketFanAdvanceThreeValid
+        nop
+.else
+        lm      R6, (PACKET_PROJ_Y)
+        from    R6
+        cmp     R1
+        PACKET_SIGNED_BRANCH $06, PacketFanYIntersects
+        nop
+        GSU_ABSOLUTE_GOTO PacketFanAdvancePrevious
+.endif
+PacketFanHasNonnegativeY:
+        ; Y0 >= height+guard already proves max(y) >= -guard; check min(y) < height+guard.
+        with    R2
+        sub     #BSP_VIEW_SCREEN_ADMISSION_GUARD
+        lm      R5, (PACKET_FAN_Y1)
+        from    R5
+        cmp     R2
+        PACKET_SIGNED_BRANCH $07, PacketFanYIntersects
+        nop
+.if PACKET_SELECTOR_FAN_CACHE && .defined(PLAYABLE_MAP_ID)
+        from    R7
+        cmp     R2
+        PACKET_SIGNED_BRANCH $07, PacketFanYIntersects
+        nop
+        bra     PacketFanAdvanceThreeValid
+        nop
+.else
+        lm      R6, (PACKET_PROJ_Y)
+        from    R6
+        cmp     R2
+        PACKET_SIGNED_BRANCH $07, PacketFanYIntersects
+        nop
+        GSU_ABSOLUTE_GOTO PacketFanAdvancePrevious
+.endif
+PacketFanYIntersects:
+.delmacro PACKET_SIGNED_BRANCH
+PacketFaceScreenCandidate:
+.if PACKET_SELECTOR_FAN_CACHE && .defined(PLAYABLE_MAP_ID)
+        ; Pre-project remaining vertices of this accepted face while
+        ; PacketLoadProjectedWorldVertex ($70C330..$70C52F) is still hot in
+        ; cache, avoiding uncached PacketProjectWorldVertex calls in admission.
+        dec     R12
+        beq     PacketFaceScreenCandidateAdmit
+        inc     R12
+        iwt     R8, #$0100
+        move    R13, #0
+        GSU_ABSOLUTE_GOTO PacketFanNext
+PacketFaceScreenCandidateAdmit:
+.endif
+.if PACKET_BATCH_SELECTOR
+        GSU_ABSOLUTE_GOTO PacketBatchProjectAccept
+.else
+        GSU_ABSOLUTE_GOTO PacketAdmissionBeginBody
+.endif
+.if PACKET_SELECTOR_FAN_CACHE && .defined(PLAYABLE_MAP_ID)
+PacketFanAdvanceThreeValid:
+        ; Three-valid rejection already has PACKET_FAN_VALID == 3 and R5 == 1.
+        sm      (PACKET_FAN_X1), R6
+        sm      (PACKET_FAN_Y1), R7
+        GSU_ABSOLUTE_GOTO PacketFanNext
+.endif
+
+.if PACKET_SELECTOR_FAN_CACHE_X2
+  .if .defined(PLAYABLE_FLAT_COMPONENT_PROJECTOR) && !.defined(PLAYABLE_E1M1_SHADED_PROJECTOR)
+        ; Use the former fan update tail for the Flat edge code and patches.
+        .include "FlatProjectionEdgeCode.sgs"
+  .endif
+  .ifdef PLAYABLE_E1M1_CULL_STREAMED_ALIAS
+        .include "quake/FlyBrushMaskProject.sgs"
+  .endif
+  .if .defined(PLAYABLE_FLAT_MONOTONE_RASTER) && .defined(PLAYABLE_MAP_ID)
+    .if (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID)
+FlatEdgeDivideQ12MissFill:
+        iwt     R4, #GSU_TEXTURE_EDGE_DIVIDE_CACHE_OFFSET
+        iwt     R6, #GSU_TEXTURE_EDGE_DIVIDE_CACHE_OFFSET+6
+        ldw     (R4)
+        stw     (R6)
+        movew   (R4), R9
+        inc     R4
+        inc     R4
+        inc     R6
+        inc     R6
+        ldw     (R4)
+        stw     (R6)
+        movew   (R4), R12
+        inc     R4
+        inc     R4
+        inc     R6
+        inc     R6
+        ldw     (R4)
+        stw     (R6)
+        movew   (R4), R13
+        move    R6, R12
+      .ifdef PLAYABLE_WORLD_SCREEN_CACHE
+        lm      R1, (CONVEX_DELTA_RIGHT)
+        lm      R12, (CONVEX_BASE_RIGHT)
+      .endif
+        GSU_ABSOLUTE_GOTO FlatEdgeDivideQ12Loaded
+    .endif
+  .endif
+        ; Retain the original index loader and all following packet anchors.
+        .res $0920 - (* - GSU_SelectVisibility), $01
+.elseif PACKET_SELECTOR_FAN_CACHE_X3
+        ; The old fan tail can hold switched-grid helpers outside the lookup window.
+        .res $08A2 - (* - GSU_SelectVisibility), $01
+  .ifdef PLAYABLE_SWITCHED_LIGHTS
+        .include "quake/SwitchedGridCache.sgs"
+  .endif
+        .res $0920 - (* - GSU_SelectVisibility), $01
+.else
+        .include "quake/PacketFanTail.sgs"
+.endif
+        .include "quake/PacketWorldIndexLoader.sgs"
+GSU_CACHE_KERNEL_END PacketProjectFaceLoop
+.endif

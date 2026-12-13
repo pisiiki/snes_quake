@@ -47,7 +47,8 @@ std::int64_t GameplaySession::Impl::plane_distance(GameWord ref, const GamePoint
     }
     if (basic() && (ref & 4))
     {
-        if (constant("QC_E1M3_GOLD_KEY"))
+        const bool terminal = constant("QC_TERMINAL_EPISODE_EXIT");
+        if (constant("QC_E1M3_GOLD_KEY") || terminal)
         {
             auto mover = std::int64_t(game_u16(data, pos)) - 1;
             std::int64_t coefficient = 1;
@@ -65,7 +66,10 @@ std::int64_t GameplaySession::Impl::plane_distance(GameWord ref, const GamePoint
                     }
                 }
             }
-            const auto delta = exit_offsets_q4.at(std::size_t(mover));
+            const auto index = std::size_t(mover);
+            const auto& row = metadata().at("stockExitMachinery").at("movers").at(index);
+            const auto delta = terminal && !row.contains("centerTouch") ?
+                row.at("positionsQ4").at(exit_poses.at(index)).get<int>() : exit_offsets_q4.at(index);
             distance += coefficient * (shot ? game_asr(delta, 1) : delta);
         }
         else
@@ -702,7 +706,8 @@ void GameplaySession::Impl::walk_tick()
         if (water_level && liquid_contents(walk.from, -18) < -2)
             water_level = liquid_contents(walk.from, 0) < -2 ? 3 : 2;
     }
-    const bool swimming = liquid_nodes.empty() ? hub_can_swim(walk.from) : water_level >= 2;
+    const int lava_level = start_lava_at(walk.from);
+    const bool swimming = liquid_nodes.empty() ? lava_level >= 2 || hub_can_swim(walk.from) : water_level >= 2;
     const bool block_reverse = hub_teleport_cooldown && hub_skills.empty() && !hub_teleporters.empty();
     const int forward = (fb == 0x40) - (fb == 0x8000 && !block_reverse);
     const int side = (lr == 0x4000) - (lr == 0x80);
@@ -752,7 +757,8 @@ void GameplaySession::Impl::walk_tick()
     const int vblanks = queued_input ? input_vblanks : 1;
     auto eye_probe = walk.from;
     eye_probe[2] = gs(eye_probe[2] + 18 * 16);
-    const bool submerged = liquid_nodes.empty() ? swimming && hub_can_swim(eye_probe) : water_level == 3;
+    const bool submerged = liquid_nodes.empty() ?
+        (lava_level >= 2 ? lava_level == 3 : swimming && hub_can_swim(eye_probe)) : water_level == 3;
     if (!hub_swim_zones.empty() || !liquid_nodes.empty())
         walk_breath_tick(submerged, vblanks);
     const bool ledge_jump = !liquid_nodes.empty() && water_jump(latched_yaw, latched_pitch, vblanks);
@@ -786,7 +792,7 @@ void GameplaySession::Impl::walk_tick()
                 swim_sound_cooldown = gw(60 / vblanks + 1);
                 ++sounds;
             }
-            const int speed = liquid_type == -4 ? 80 : 100;
+            const int speed = lava_level >= 2 ? 50 : liquid_type == -4 ? 80 : 100;
             walk.velocity_z = gs((speed * 256 + 30) / 60);
             walk_vertical(speed * 16 * vblanks / 60, previous_velocity);
         }

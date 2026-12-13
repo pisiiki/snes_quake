@@ -96,6 +96,12 @@ PowerupHealthSound:
         jml     GameplayPlayMapCueAcknowledged
 :
 .endif
+.if .defined(PLAYABLE_MAP_ID) && .defined(QC_E1M1_TELEPORT)
+        cmp     #1
+        bne     :+
+        jsl     IndustrialPrepareHealthSmall
+:
+.endif
         clc
         adc     #20
         jml     GameplayPlaySoundLong

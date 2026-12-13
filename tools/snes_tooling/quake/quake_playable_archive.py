@@ -144,8 +144,13 @@ def compose(layout, module_roms, module_symbols, segment_files, binding: bytes, 
     switched_repairs = {}
     switched_grids = {}
     for module, (lights, _, _) in getattr(layout, "switchable_lights", {}).items():
-        changed, switched_repairs[module], switched_grids[module] = lights.linked_grids(module, segment_files)
+        changed, repairs, grids, local = lights.linked_grids(module, segment_files, layout.switched_grid_records)
         switched_files.update(changed)
+        switched_repairs[module], switched_grids[module] = repairs, grids
+        for offset, name, payload in local:
+            place(rom, offset, payload, (module, name))
+            rows.append(dict(module=module, segment=name, sha256=sha256(payload).hexdigest(),
+                             **Placement(offset, len(payload), "gsu").summary()))
     affine_plans = getattr(layout, "world_affine_uv", {})
     for key, placement in sorted(layout.placements.items()):
         module, name = key
@@ -239,17 +244,32 @@ def compose(layout, module_roms, module_symbols, segment_files, binding: bytes, 
         if module not in range(count) or offset < ROM_BYTES:
             raise ValueError("world visibility stream escapes the playable sidecar")
         place(side_image, offset, plan.payload, (module, "visibility"))
-        visibility.append(dict(module=module, offset=offset, rows=plan.row_count,
+        visibility.append(dict(module=module, offset=offset, rows=len(plan.payload) // plan.stride,
+            sparse=plan.sparse,
             rowBytes=plan.row_bytes, stride=plan.stride, bytes=len(plan.payload),
             sha256=sha256(plan.payload).hexdigest()))
     for module, (payload, offset) in getattr(layout, "intermission", {}).items():
-        place(side_image, offset, payload, (module, "intermission"))
+        place(side_image, offset, payload, (module, "intermission"), shared=True)
         rows.append(dict(module=module, segment="intermission", sha256=sha256(payload).hexdigest(),
                          **Placement(offset, len(payload), "msu").summary()))
-    if hasattr(layout, "x3_software_weapon"):
-        payload, offset, _, _ = layout.x3_software_weapon
-        place(side_image, offset, payload, (0, "X3 software weapon"))
-        rows.append(dict(module=0, segment="BSP_X3_SOFTWARE_WEAPON", sha256=sha256(payload).hexdigest(),
+    weapon_chr = None
+    if hasattr(layout, "weapon_obj_chr"):
+        payload, offset = layout.weapon_obj_chr
+        place(side_image, offset, bytes(len(payload)//2), "unpaired weapon OBJ CHR")
+        weapon_chr = dict(offset=HEADER_BYTES+2*offset, bytes=len(payload), sha256=sha256(payload).hexdigest())
+    if hasattr(layout, "lightmap_colormap_stream"):
+        payload, offset = layout.lightmap_colormap_stream
+        place(side_image, offset, payload, (0, "BSP_LIGHTMAP_COLORMAP"))
+        rows.append(dict(module=0, segment="BSP_LIGHTMAP_COLORMAP", sha256=sha256(payload).hexdigest(),
+                         **Placement(offset, len(payload), "msu").summary()))
+    for module, (payload, offset) in sorted(getattr(layout, "map_sound_streams", {}).items()):
+        place(side_image, offset, payload, (module, "BSP_CPU_MAP_SOUND"), shared=True)
+        rows.append(dict(module=module, segment="BSP_CPU_MAP_SOUND", sha256=sha256(payload).hexdigest(),
+                         **Placement(offset, len(payload), "msu").summary()))
+    for module, offset in getattr(layout, "fine_support_offsets", {}).items():
+        payload, _ = layout.fine_support
+        place(side_image, offset, payload, (module, "Flat footing table"))
+        rows.append(dict(module=module, segment="BSP_FLAT_FOOTING_TABLE", sha256=sha256(payload).hexdigest(),
                          **Placement(offset, len(payload), "msu").summary()))
     for module, (lights, colors, offset) in getattr(layout, "switchable_lights", {}).items():
         payload = colors + lights.payload
@@ -258,6 +278,20 @@ def compose(layout, module_roms, module_symbols, segment_files, binding: bytes, 
             place(side_image, position, blob, (module, name))
             rows.append(dict(module=module, segment=name, sha256=sha256(blob).hexdigest(),
                              **Placement(position, len(blob), "msu").summary()))
+    if hasattr(layout, "e1m4_initial_stream"):
+        offset, payload = layout.e1m4_initial_stream
+        if len(side_image) != offset:
+            raise ValueError("E1M4 initializer stream does not follow the linked switched lights")
+        key = id_for("e1m4"), "BSP_E1M4_SPARSE_INITIAL"
+        place(side_image, offset, payload, key)
+        rows.append(dict(module=key[0], segment=key[1], sha256=sha256(payload).hexdigest(),
+                         **Placement(offset, len(payload), "msu").summary()))
+    if hasattr(layout, "start_leaf_audio"):
+        offset, payload = layout.start_leaf_audio
+        key = id_for("start"), "BSP_START_LEAF_AUDIO"
+        place(side_image, offset, payload, key)
+        rows.append(dict(module=key[0], segment=key[1], sha256=sha256(payload).hexdigest(),
+                         **Placement(offset, len(payload), "msu").summary()))
     # Keep exact source recovery possible through the sidecar. The renderer
     # only needs the in-record palette byte and never reads these old values.
     for row, legacy in face_color_rows:
@@ -310,6 +344,10 @@ def compose(layout, module_roms, module_symbols, segment_files, binding: bytes, 
         ambient_offset = len(side_image)
         side_image.extend(industrial_audio.payload)
     archive = archive_bytes(bytes(side_image), binding, map_count=count)
+    if weapon_chr is not None:
+        start = weapon_chr["offset"]
+        end = start + weapon_chr["bytes"]
+        archive = archive[:start] + layout.weapon_obj_chr[0] + archive[end:]
     if industrial_audio is not None:
         # Bytes 32..35 publish the first checked data/complement pair. Original
         # graphics offsets are stable as the four sound loops follow the image.
@@ -324,4 +362,4 @@ def compose(layout, module_roms, module_symbols, segment_files, binding: bytes, 
         visibilityStreams=visibility, spriteTails=sprite_tails,
         **({"affineWorldCoordinates": affine_uv} if affine_uv else {}),
         **({"statusHud": status_hud} if status_hud else {}),
-        **({"weaponObj": weapon_obj} if weapon_obj else {}))
+        **({"weaponObj": weapon_obj, "weaponObjChr": weapon_chr} if weapon_obj else {}))

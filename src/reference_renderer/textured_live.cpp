@@ -631,7 +631,8 @@ void raster_packed_texture_polygon(
     int direction_changes = 0;
     // The ordinary world pipeline opts in; brush collectors retain their
     // separate row metadata and arbitration contract.
-    if (world_polygon && active_render_scale == RenderScale::X2)
+    if (world_polygon && (active_render_scale == RenderScale::X2 ||
+        (world.start_baked_world_general_raster && !result.face_colors.empty())))
     {
         int first_direction = 0;
         int last_direction = 0;

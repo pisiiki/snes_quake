@@ -9,16 +9,36 @@
 .import ShotgunDirectory, ShellPickupBrr, LandBrr, JumpBrr, SecretBrr, LiftButtonBrr
 .import GruntBrr0, GruntBrr1, GruntBrr2, GruntBrr3, GruntBrr4, GruntBrr5
 .import AxeSwingBrr, AxeWallBrr, TalkBrr, Swim1Brr, Swim2Brr, LandHardBrr, LandWaterBrr
+INDUSTRIAL_SLOT_COUNT = 4
+INDUSTRIAL_LIFT_BYTES = 2556 + 3348 + 3249
+INDUSTRIAL_GASP1_BYTES = 1773
+INDUSTRIAL_GASP2_BYTES = 2682
+INDUSTRIAL_HEALTH_SMALL_BYTES = 1377
+INDUSTRIAL_HEALTH_LARGE_BYTES = 1620
+IndustrialGasp1Brr = LiftButtonBrr + INDUSTRIAL_LIFT_BYTES
+IndustrialGasp2Brr = IndustrialGasp1Brr + INDUSTRIAL_GASP1_BYTES
+IndustrialHealthSmallBrr = IndustrialGasp2Brr + INDUSTRIAL_GASP2_BYTES
+IndustrialHealthLargeBrr = IndustrialHealthSmallBrr + INDUSTRIAL_HEALTH_SMALL_BYTES
+IndustrialSlot3Brr = IndustrialGasp1Brr + INDUSTRIAL_FOREGROUND_CAPACITY
+.assert LandBrr - LiftButtonBrr = INDUSTRIAL_LIFT_BYTES + INDUSTRIAL_GASP1_BYTES + INDUSTRIAL_GASP2_BYTES + INDUSTRIAL_HEALTH_SMALL_BYTES + INDUSTRIAL_HEALTH_LARGE_BYTES, lderror, "Cold lift/gasp/health BRR span changed"
 .assert IndustrialCompBrr+INDUSTRIAL_BYTES_0 <= IndustrialSparkBrr, lderror, "Computer loop overlaps sparks"
 .assert IndustrialSparkBrr+INDUSTRIAL_BYTES_3 <= SecretBrr, lderror, "Sparks escape the V0 region"
 .assert IndustrialLightBrr+INDUSTRIAL_BYTES_2 <= LiftButtonBrr, lderror, "Lamp loop escapes the V2 region"
 .assert IndustrialDroneBrr+INDUSTRIAL_BYTES_1 <= ShotgunBrr, lderror, "Drone overlaps weapon audio"
+.assert IndustrialSlot3Brr+INDUSTRIAL_FOREGROUND_CAPACITY <= IndustrialHealthLargeBrr, lderror, "Fourth foreground slot overlaps resident large health audio"
+.assert INDUSTRIAL_GASP1_BYTES <= INDUSTRIAL_FOREGROUND_CAPACITY, error, "Low-air gasp exceeds foreground slot"
+.assert INDUSTRIAL_GASP2_BYTES <= INDUSTRIAL_FOREGROUND_CAPACITY, error, "Empty-air gasp exceeds foreground slot"
+.assert INDUSTRIAL_HEALTH_SMALL_BYTES <= INDUSTRIAL_FOREGROUND_CAPACITY, error, "Small health fallback exceeds foreground slot"
 .pushseg
 .segment "LORAM"
 industrial_slot0: .res 1
 industrial_slot1: .res 1
+industrial_slot2: .res 1
+industrial_slot3: .res 1
 industrial_voice0_slot: .res 1
 industrial_voice2_slot: .res 1
+industrial_victim: .res 2
+industrial_aux_active: .res 2
 industrial_request: .res 1
 industrial_dest: .res 2
 industrial_bytes: .res 2
@@ -57,6 +77,49 @@ IndustrialSend:
         sta     f:SMPIO2
         PUBLISH_INDUSTRIAL_TOKEN
         rts
+
+.pushseg
+.segment "CODE"
+; A is the Q3 distance, Y the Q3 cutoff, and the sample is on the stack.
+E1M1SendGruntSound:
+        RW_assume a16i16
+        sta     f:WRDIVL
+        ldx     #100                    ; 8000/80 Q3 units per DSP gain step.
+        cpy     #500*8
+        bne     :+
+        ldx     #50
+:       txa
+        RW      a8
+        sta     f:WRDIVB
+        RW      a16
+        pla
+        tax                             ; The divider settles during the stack restore.
+        RW      a8
+        lda     #$50
+        sec
+        sbc     f:RDDIVL
+        pha
+        txa
+        pha
+        jsl     IndustrialPrepareSound  ; Only audible cues can occupy the BRR cache.
+        lda     #GAMEPLAY_INDUSTRIAL_GAIN
+        jsl     IndustrialCommandFar
+        lda     #0                     ; V0 DSP register base.
+        jsl     IndustrialSendFar
+        pla
+        jsl     IndustrialSendFar
+        lda     #0                     ; 4 kHz sample pitch ($0200).
+        jsl     IndustrialSendFar
+        lda     #2
+        jsl     IndustrialSendFar
+        pla
+        jsl     IndustrialSendCenteredGainFar
+        lda     #GAMEPLAY_V0_GAIN_ONESHOT
+        jsl     IndustrialSendFar
+        RW      a16
+        rtl
+.popseg
+
 IndustrialHeader:
         RW_assume a8i16
         sta     f:industrial_mask
@@ -81,7 +144,9 @@ IndustrialInit:
         RW      a16
         lda     #0
         sta     f:industrial_slot0
+        sta     f:industrial_slot2
         sta     f:industrial_voice0_slot
+        sta     f:industrial_aux_active
         lda     #32                    ; Checked QPL1 header's ambient-bank pointer.
         sta     f:$002000
         lda     #0
@@ -152,11 +217,59 @@ IndustrialAddresses:
 IndustrialSizes:
         .word INDUSTRIAL_BYTES_0, INDUSTRIAL_BYTES_1, INDUSTRIAL_BYTES_2, INDUSTRIAL_BYTES_3
 
+; Fill the first empty slot. Otherwise keep the packets that cost more
+; to reload, evicting the last slot in a tie as before. Return the slot in X.
+IndustrialPickVictim:
+        RW_assume a8i16
+        ldx     #0
+        ldy     #$ffff
+@Pick:  txa
+        inc
+        cmp     f:industrial_voice2_slot
+        beq     @NextVictim
+        lda     f:industrial_slot0,x
+        beq     @Done
+        phx
+        RW      a16
+        jsr     IndustrialCachedPacketCount
+        plx
+        phy
+        cmp     1,s
+        bcc     @Victim
+        beq     @Victim
+        ply
+        bra     @CompareDone
+@Victim:
+        ply
+        tay
+        txa
+        sta     f:industrial_victim
+@CompareDone:
+        RW      a8
+@NextVictim:
+        inx
+        cpx     #INDUSTRIAL_SLOT_COUNT
+        bcc     @Pick
+        RW      a16
+        lda     f:industrial_victim
+        tax
+        RW      a8
+@Done:  rtl
+
+IndustrialCachedPacketCount:
+        RW_assume a16i16
+        and     #$00ff
+        dec
+        asl
+        asl
+        tax
+        lda     f:IndustrialForeground+2,x
+        rts
+
 .pushseg
 .segment "BSP_CPU_WALK_RESUME"
-; V0 can use both buffers until V2 needs one. Then give V2 the slot V0
-; is not playing, and keep it there so asynchronous body triggers cannot
-; leave V0 overwriting a still-active V2 source.
+; V2 may claim either low slot, excluding the one V0 is playing. Once
+; assigned, only V2 may change that slot until the next map initialization.
 IndustrialPrepareSound:
         RW_assume a8i16
         cmp     #1
@@ -166,35 +279,18 @@ IndustrialPrepareSound:
         phx
         phy
         sta     f:industrial_request
-        ldx     #0
-        lda     f:industrial_voice2_slot
-        cmp     #1
-        beq     @SlotOne
-        cmp     #2
-        beq     @Selected
+        ldx     #INDUSTRIAL_SLOT_COUNT-1
+@Find:  txa
+        inc
+        cmp     f:industrial_voice2_slot
+        beq     @NextHit
         lda     f:industrial_request
-        cmp     f:industrial_slot0
+        cmp     f:industrial_slot0,x
         beq     @Selected
-        cmp     f:industrial_slot1
-        beq     @SlotOne
-        ; On a miss, keep the packet that would take longer to reload.
-        ; The transfer releases V0 before writing either slot.
-        lda     f:industrial_slot0
-        beq     @Selected
-        lda     f:industrial_slot1
-        beq     @SlotOne
-        RW      a16
-        jsr     IndustrialCachedPacketLength
-        pha
-        lda     f:industrial_slot0
-        jsr     IndustrialCachedPacketLength
-        cmp     1,s
-        pla
-        ldx     #0
-        RW      a8
-        bcc     @Selected
-@SlotOne:
-        inx
+@NextHit:
+        dex
+        bpl     @Find
+        jsl     IndustrialPickVictim
 @Selected:
         txa
         inc
@@ -202,16 +298,6 @@ IndustrialPrepareSound:
         lda     #1                     ; Release the old V0 before replacing its packet.
         bra     IndustrialPrepareSelectedSlot
 @Done:  rtl
-
-IndustrialCachedPacketLength:
-        RW_assume a16i16
-        and     #$00ff
-        dec
-        asl
-        asl
-        tax
-        lda     f:IndustrialForeground+2,x
-        rts
 
 IndustrialPrepareBody:
         RW_assume a8i16
@@ -255,7 +341,15 @@ IndustrialPrepareSelectedSlot:
         cmp     f:industrial_slot0,x
         beq     @Done
         sta     f:industrial_slot0,x
-        RW      a16
+        cpx     #2
+        bcc     :+
+        lda     f:industrial_aux_active-2,x
+        beq     :+
+        ora     1,s
+        sta     1,s
+        lda     #0
+        sta     f:industrial_aux_active-2,x
+:       RW      a16
         txa
         asl
         tax
@@ -292,8 +386,20 @@ IndustrialPrepareSelectedSlot:
         plx
         rtl
 
+.macro INDUSTRIAL_FOREGROUND_SLOT Address
+        ; The warm map bank may extend well past the common cold image.
+  .ifdef QUAKE_MONSTER_AUDIO_BYTES
+        .assert (Address+INDUSTRIAL_FOREGROUND_CAPACITY <= QuakeMapAudio) .or (Address >= QuakeMapAudio+QUAKE_MONSTER_AUDIO_BYTES), lderror, "Foreground cache overlaps resident map audio"
+  .endif
+        .assert Address+INDUSTRIAL_FOREGROUND_CAPACITY <= $ffc0, lderror, "Foreground cache overlaps the SPC IPL ROM"
+        .word Address
+.endmacro
+
 IndustrialSlotAddresses:
-        .word ShellPickupBrr, LandBrr
+        INDUSTRIAL_FOREGROUND_SLOT ShellPickupBrr
+        INDUSTRIAL_FOREGROUND_SLOT LandBrr
+        INDUSTRIAL_FOREGROUND_SLOT IndustrialGasp1Brr
+        INDUSTRIAL_FOREGROUND_SLOT IndustrialSlot3Brr
 IndustrialDirectoryOffsets:
         .byte 4, 8, 12, 16, 20, 24, 28, 32, 36, 40
         .byte 13*4, 14*4, 15*4, 23*4, 24*4, 25*4
@@ -323,6 +429,15 @@ IndustrialDirectoryRange:
 IndustrialColdImage = BSP_CPU_CODE_ADDRESS(__SMPCODE_LOAD__)
 IndustrialHeaderFar:
         jsr     IndustrialHeader
+        rtl
+IndustrialCommandFar:
+        jsr     IndustrialCommand
+        rtl
+IndustrialSendCenteredGainFar:
+        pha
+        jsr     IndustrialSend
+        pla
+        jsr     IndustrialSend
         rtl
 IndustrialSendFar:
         jsr     IndustrialSend
@@ -357,8 +472,11 @@ IndustrialLoadForeground:
         sta     f:industrial_mask
         RW      a16
         lda     f:IndustrialForeground+2,x
-        sta     f:industrial_bytes
         tay
+        asl
+        clc
+        adc     f:IndustrialForeground+2,x
+        sta     f:industrial_bytes
         lda     f:IndustrialForeground,x
         tax
         jsr     IndustrialBulkYield
@@ -392,13 +510,11 @@ IndustrialLoadForeground:
         .repeat 3
           inx
         .endrepeat
-        .repeat 3
-          dey
-        .endrepeat
+        dey
         beq     @FinishPacket
         xba                             ; Keep the token in B while classifying Y.
         tya
-        and     #$3f
+        and     #$3f                    ; 64 packets still align to 64 bytes.
         beq     @RefillPacket
         xba
 :       cmp     f:SMPIO3
@@ -429,12 +545,94 @@ IndustrialBulkYield:
         QC_YIELD_COORDINATE_STREAM
         rts
 .popseg
+
+.pushseg
+.segment "BSP_QUAKEC"
+; Rare non-MSU fallback cues (prolonged submersion gasp on V5 or small health
+; pickup while MSU PCM is occupied on V6) restore their cold BRR into slot 2/3.
+IndustrialPrepareHealthSmall:
+        php
+        RW_forced a16i16
+        pha
+        phx
+        phy
+        ldy     #16
+        ldx     #1
+        RW      a8
+        lda     #$40
+        bra     IndustrialPrepareAuxCue
+IndustrialPrepareGasp:
+        php
+        RW_forced a16i16
+        pha
+        phx
+        phy
+        ldy     #0
+        cmp     #GAMEPLAY_AUX_GASP_LOW
+        beq     :+
+        ldy     #8
+:       ldx     #0
+        RW      a8
+        lda     #$20
+IndustrialPrepareAuxCue:
+        sta     f:industrial_aux_active,x
+        pha
+        lda     #0
+        sta     f:industrial_slot2,x
+        txa
+        clc
+        adc     #3
+        cmp     f:industrial_voice0_slot
+        bne     :+
+        lda     #0
+        sta     f:industrial_voice0_slot
+        lda     1,s
+        ora     #$01
+        sta     1,s
+:       RW      a16
+        phy
+        tyx
+        lda     f:IndustrialAuxCues+2,x
+        pha
+        lda     f:IndustrialAuxCues,x
+        plx
+        ldy     #4
+        jsl     IndustrialDirectoryRange
+        lda     f:industrial_source
+        sta     f:industrial_dest
+        plx
+        lda     f:IndustrialAuxCues+6,x
+        sta     f:industrial_bytes
+        tay
+        lda     f:IndustrialAuxCues+4,x
+        tax
+        QC_YIELD_COORDINATE_STREAM
+        RW      a8
+        pla
+        jsl     IndustrialHeaderFar
+@AuxByte:
+        lda     f:IndustrialColdImage,x
+        jsl     IndustrialSendFar
+        inx
+        dey
+        bne     @AuxByte
+        RW      a16
+        ply
+        plx
+        pla
+        plp
+        rtl
+.popseg
+IndustrialAuxCues:
+        .word IndustrialGasp1Brr, ShotgunDirectory+19*4, IndustrialGasp1Brr-__SMPCODE_RUN__, INDUSTRIAL_GASP1_BYTES
+        .word IndustrialGasp1Brr, ShotgunDirectory+20*4, IndustrialGasp2Brr-__SMPCODE_RUN__, INDUSTRIAL_GASP2_BYTES
+        .word IndustrialSlot3Brr, ShotgunDirectory+21*4, IndustrialHealthSmallBrr-__SMPCODE_RUN__, INDUSTRIAL_HEALTH_SMALL_BYTES
 .delmacro PUBLISH_INDUSTRIAL_TOKEN
 .macro INDUSTRIAL_PACKET Start, Finish
         .assert Finish > Start, lderror, "Foreground sample must be nonempty"
         .assert (Finish-Start) .mod 9 = 0, lderror, "Foreground sample must contain complete BRR blocks"
         .assert Finish-Start <= INDUSTRIAL_FOREGROUND_CAPACITY, lderror, "Foreground packet exceeds its cache slot"
-        .word Start-__SMPCODE_RUN__, Finish-Start
+        .word Start-__SMPCODE_RUN__, (Finish-Start)/3
 .endmacro
 IndustrialForeground:
         INDUSTRIAL_PACKET ShellPickupBrr, GruntBrr0

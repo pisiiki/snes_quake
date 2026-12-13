@@ -11,7 +11,7 @@ BuildRuntimeMenuOAM:
 @InitStrip:
         sta     a:RuntimeMenuOAM,x
         pha
-        lda     #RUNTIME_MENU_OBJ_ATTR
+        lda     #RUNTIME_MENU_HIGHLIGHT_OBJ_ATTR
         sta     a:RuntimeMenuOAM+3,x
         pla
   .repeat 4

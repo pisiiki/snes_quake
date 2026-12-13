@@ -423,6 +423,10 @@ def generate(
             and textures[int(texinfo[face.texinfo][8])].pixels
         }
     )
+    slipgate = ()
+    if target.get("gameplay") == "start-hub":
+        from snes_tooling.quake.quake_start_slipgate import append_slipgate_frames
+        referenced_texture_ids, slipgate = append_slipgate_frames(textures, referenced_texture_ids)
     packed_texture_ids = {
         source_id: packed_id
         for packed_id, source_id in enumerate(referenced_texture_ids)
@@ -975,12 +979,39 @@ def generate(
 
     playable_camera_step = 4 if target.get("gameplay") in ("e1m1-button-door", "basic", "start-hub") else None
     standalone_fly = target.get("standaloneFly", False)
+    liquid_boundary_union = {}
+    playable_e1m1 = target.get("gameplay") == "e1m1-button-door" and not standalone_fly
+    if target.get("gameplay") == "start-hub" or playable_e1m1:
+        from snes_tooling.quake.quake_pvs_leaf_union import liquid_boundary_neighbors, liquid_camera_planes, union_rows
+
+        liquid_boundaries = []
+        for face_id, contour in enumerate(world_source_contours):
+            face = faces[world_first_face + face_id]
+            material = texture_for_face(face)
+            if material and material.startswith("*") and len(contour) >= 3:
+                points = tuple(vertices[vertex] for vertex in contour)
+                liquid_boundaries.append((face_id, face.plane, face.side, material, points))
+        world_leaves = leaves[:len(source_pvs_rows)]
+        world_marks = [marksurfaces[leaf.first_mark_surface:leaf.first_mark_surface + leaf.mark_surface_count]
+                       for leaf in world_leaves]
+        neighbors = liquid_boundary_neighbors(liquid_boundaries, [leaf.contents for leaf in world_leaves], world_marks)
+        if playable_e1m1:
+            # Keep ordinary E1M1 rows compact. The playable MSU stream adds
+            # opposite-side visibility only on exact camera-plane contacts.
+            liquid_boundary_union = dict(cameraPlanes=liquid_camera_planes(
+                [planes[i] for i in sorted({b[1] for b in liquid_boundaries})],
+                world_origin, playable_camera_step))
+        else:
+            # START also needs visibility in neighboring quantized cells.
+            source_pvs_rows, liquid_changes = union_rows(source_pvs_rows, neighbors)
+            liquid_boundary_union = dict(changedRows=len(liquid_changes), changes=liquid_changes)
     # Retain authored portal VIS and union exact source/packed leaf contacts.
     from snes_tooling.quake.quake_pvs_leaf_union import conservative_rows
     conservative_pvs, pvs_leaf_union = conservative_rows(source_pvs_rows,
         planes=planes, packed_planes=world_plane_records, nodes=world_nodes,
         leaves=leaves, root=root, origin=world_origin, scale=WORLD_SCALE,
-        camera_step=None if standalone_fly else playable_camera_step, closed_contacts=standalone_fly)
+        camera_step=None if standalone_fly else playable_camera_step, closed_contacts=standalone_fly,
+        liquid_neighbors=neighbors if playable_e1m1 else None)
     guard_bits = sum(1 << face for face in world_pvs_quantization_guard_faces)
     pvs_rows = [(zero_run_encode(row), (int.from_bytes(row, 'little') | guard_bits).bit_count())
                 for row in conservative_pvs]
@@ -1031,6 +1062,8 @@ def generate(
         "shading_table_bytes": len(shading_lookup),
         "shading_bytes": len(world_shading_bytes),
         "texture_count": len(referenced_texture_ids),
+        "slipgate_texture_ids": [packed_texture_ids[index] for index in slipgate],
+        "reciprocal_first_bank": layout.reciprocal_first,
         "texture_coordinate_bytes": len(world_texture_coordinates),
         "face_stream_padding_records": world_face_stream_padding_records,
         "texture_coordinate_0_bytes": len(world_texture_coordinate_chunks[0]),
@@ -1195,7 +1228,7 @@ def generate(
                 from snes_tooling.quake.quake_start_hub import hub_static_models
                 selected = hub_static_models(parse_entities(lump_data(bsp, lumps, LUMP_ENTITIES)))
             name = Path(target["map"]).stem
-            movers = dict(e1m2=name == "e1m2", e1m3=name == "e1m3")
+            movers = dict(e1m2=name == "e1m2", e1m3=name == "e1m3", e1m4=name == "e1m4")
             walk_assets, walk_include = static_level_hull_outputs(
                 bsp, world_origin, point=False, static_models=selected, **movers)
             shot_assets, shot_include = static_level_hull_outputs(
@@ -1396,11 +1429,13 @@ def generate(
                     },
                     "directory_record_bytes": TEXTURE_DIRECTORY_RECORD_BYTES,
                     "directory_bytes": len(texture_directory),
+                    **({"slipgate_frame_ids": world_info["slipgate_texture_ids"]} if slipgate else {}),
                     "packing_strategy": (
                         "bank-aligned multi-bank textures, then deterministic "
                         "first-fit decreasing single-bank textures"
                     ),
-                    "pixel_file_pattern": "QuakeBSPWorldTexturePixels{0..5}.bin",
+                    "pixel_file_pattern": ("QuakeBSPWorldTexturePixels{0..12}.bin" if slipgate
+                                           else "QuakeBSPWorldTexturePixels{0..5}.bin"),
                     "pixel_bytes": len(texture_pixels),
                     "stored_pixel_bytes": sum(
                         len(chunk) for chunk in texture_pixel_chunks
@@ -1570,6 +1605,7 @@ def generate(
                     "encoding": "zero bytes encoded as 0,count; nonzero bytes literal",
                     "face_count_semantics": "unique BSP world-model face identities",
                     "camera_leaf_union": pvs_leaf_union,
+                    **({"liquid_boundary_union": liquid_boundary_union} if liquid_boundary_union else {}),
                     "encoded_contour_visibility": {"status": "not-run", "policy": "original-bsp-pvs"},
                     "unique_encoded_rows": packed_pvs['uniqueRows'],
                     "shared_row_bytes_saved": packed_pvs['savedBytes'],

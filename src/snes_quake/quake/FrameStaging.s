@@ -14,36 +14,46 @@ PACKET_CAMERA_POSITION_MASK = $FFFF - (16 * BSP_PLAYABLE_CAMERA_POSITION_UNITS -
 PACKET_CAMERA_POSITION_MASK = $FF00
 .endif
 .macro REQUIRE_ACTIVE_PACKET_CAMERA_MATCH stale
+        jsr     CheckActivePacketCamera
+        bne     stale
+.endmacro
+
+; RTS preserves Z from the first mismatch or the final masked comparison.
+CheckActivePacketCamera:
+        RW_assume a16i16
         lda     active_packet_guard_status
         cmp     #GSU_PACKET_GUARD_VALUE
-        bne     stale
+        bne     @Done
         lda     active_packet_error
-        bne     stale
+        bne     @Done
         lda     active_packet_camera+0
         cmp     render_camera+0
-        bne     stale
+        bne     @Done
         lda     active_packet_camera+2
         cmp     render_camera+2
-        bne     stale
+        bne     @Done
         lda     active_packet_camera_q8+0
         eor     render_camera_q8+0
         and     #PACKET_CAMERA_POSITION_MASK
-        bne     stale
+        bne     @Done
         lda     active_packet_camera_q8+2
         eor     render_camera_q8+2
         and     #PACKET_CAMERA_POSITION_MASK
-        bne     stale
+        bne     @Done
         lda     active_packet_camera_q8+4
         eor     render_camera_q8+4
         and     #PACKET_CAMERA_POSITION_MASK
-        bne     stale
-.endmacro
+@Done:
+        rts
 
 ;-------------------------------------------------------------------------------
 ; Freeze every field consumed after StageCommand is allowed to publish the next
 ; command. The render_* identity remains owned by the next selector/renderer.
 SnapshotRenderedFrameForStage:
         RW_forced a16i16
+.ifdef PLAYABLE_MAP_ID
+        stz     staging_death_view
+.endif
         lda     render_camera+0
         sta     staging_camera+0
         lda     render_camera+2
@@ -109,9 +119,6 @@ SnapshotRenderedFrameForStage:
         lda     render_weapon_frame
         sta     staging_weapon_frame
 .endif
-.if (BSP_RENDER_SCALE = 3) && .defined(PLAYABLE_X3_SOFTWARE_WEAPON)
-        jsl     X3WeaponPrepare
-.endif
         lda     render_demo_due_tick
         sta     staging_demo_due_tick
         lda     render_demo_epoch
@@ -131,6 +138,10 @@ SnapshotRenderedFrameForStage:
 ; The texture DMA must begin early enough to finish before VBlank. The selector
 ; starts first while NMI remains enabled; this final gate certifies the actual
 ; DMA boundary without suppressing an input/presentation tick.
+.ifdef PLAYABLE_MAP_ID
+.pushseg
+.segment "BSP_CPU_WALK_RUN"
+.endif
 WaitForSafeStagingFrame:
         RW_forced a8i16
         lda     STAT78                  ; Reset OPVCT's low/high read toggle.
@@ -145,8 +156,17 @@ WaitForSafeStagingFrame:
         lda     staging_scanline
         ; A DMA byte takes eight master clocks. Keep one of the scanlines
         ; saved by the shorter transfer as margin before the next NMI.
+.if .defined(BSP_X3_SPARSE_ROW_BYTES) && (BSP_RENDER_SCALE = 3)
+        ldx     staging_death_view
+        bne     @DenseStageLimit
+        cmp     #BSP_STAGING_TEXTURE_LIMIT+((GSU_TEXTURE_VISIBLE_BYTES-(9*BSP_X3_SPARSE_ROW_BYTES))*8/1364)-2
+        bcc     @Safe
+        bra     @CheckVBlankSafe
+@DenseStageLimit:
+.endif
         cmp     #BSP_STAGING_TEXTURE_LIMIT+((GSU_TEXTURE_VISIBLE_BYTES-BSP_VIEW_STAGE_BYTES)*8/1364)-1
         bcc     @Safe
+@CheckVBlankSafe:
         cmp     #228
         bcs     @Safe
         bra     WaitForSafeStagingFrame
@@ -187,7 +207,12 @@ WaitForSafeStagingFrame:
         bmi     @WaitForActive
 @Safe:
         RW_forced a8i16
+.ifdef PLAYABLE_MAP_ID
+        rtl
+.popseg
+.else
         rts
+.endif
 
 ;-------------------------------------------------------------------------------
 ; Publish frame N+1's command and start only its selector. Packet reuse skips
@@ -213,9 +238,24 @@ TryStartOverlappedSelector:
         jsr     SelectRenderWeapon
 .endif
         REQUIRE_ACTIVE_PACKET_CAMERA_MATCH @StartSelector
+.ifdef PLAYABLE_E1M1_TERMINAL_SELECTOR_CPU
+        ; StageCommand already froze this frame, and the guarded packet
+        ; matches it. Reuse the same epoch/menu checks as a newly completed
+        ; selector. The X2 early return above has no frozen command.
+        inc     prefetched_selector_valid
+.endif
         rts
 @StartSelector:
 SelectorStageOverlapBegin:
+.ifdef VISIBILITY_STREAM_HAS_CONTACTS
+        jsr     VisibilityStreamSelectBank
+.endif
+.ifdef PLAYABLE_E1M1_TERMINAL_SELECTOR_CPU
+        ; A previous painter or selector may have left the completion magic.
+        ; Only a selector running this staged command can grant new overlap.
+        lda     #0
+        sta     f:GSU_DATA_BASE+GSU_TELEMETRY_MAGIC
+.endif
 .if .defined(PLAYABLE_RESIDENT_WORLD) && (BSP_RENDER_SCALE = 2)
         lda     #0
         sta     f:GSU_DATA_BASE+GSU_RESIDENT_WORLD_STATUS
@@ -226,7 +266,13 @@ SelectorStageOverlapBegin:
         RW      a16
         lda     #$0001
         sta     overlap_selector_active
+.if .defined(PLAYABLE_E1M1_TERMINAL_SELECTOR_CPU) && .defined(PLAYABLE_VISIBILITY_STREAM)
+        ; Resume a changed leaf before the staging DMA.
+        ; The final scanline check and normal join still follow this call.
+        jmp     VisibilityStreamTryEarlyFill
+.else
         rts
+.endif
 
 ;-------------------------------------------------------------------------------
 ; Finish the selector only after the staging DMA and metadata publication. The
@@ -241,6 +287,13 @@ JoinSilentOverlappedSelector:
         jsr     VisibilityStreamJoinSelector
 .else
         FX3_JOB_JOIN
+.endif
+.ifdef X3_SELECTOR_YIELD_ARMED
+        RW_forced a16i16
+        lda     overlap_selector_active
+        cmp     #X3_PAINTER_PRELAUNCHED
+        beq     JoinOverlappedSelectorReturn
+        RW_forced a8i16
 .endif
 JoinOverlappedSelectorComplete:
         stz     FX3_SCMR
@@ -258,6 +311,89 @@ JoinOverlappedSelectorDiscard:
         stz     prefetched_selector_valid
         stz     stage_frame_required
         bra     JoinOverlappedSelectorReturn
+
+.ifdef X3_SELECTOR_YIELD_ARMED
+; The accepted same-leaf job has already published its last-refill marker.
+; The cooperative poll saw R15 stop, and the previous frame is publishable.
+TryPrelaunchOverlappedPainter:
+        RW_forced a16i16
+        lda     overlap_selector_active
+        cmp     #X3_SELECTOR_YIELD_ARMED
+        bne     @Decline
+        jsr     PrelaunchedRenderCurrent
+        bcc     @Decline
+.if BSP_RENDER_SCALE = 2
+        jsr     X2SelectorCanOverlap
+        bcc     @Decline
+.endif
+        lda     a:playable_archive_busy
+        and     #$00FF
+  .ifdef QC_HEALTH_COUNT
+        ora     pickup_pixels_dirty
+  .endif
+        bne     @Decline
+        lda     f:GSU_DATA_BASE+GSU_TELEMETRY_ERROR
+        bne     @Decline
+        lda     f:GSU_DATA_BASE+GSU_TELEMETRY_GUARD_STATUS
+        cmp     #GSU_PACKET_GUARD_VALUE
+        bne     @Decline
+        lda     f:GSU_DATA_BASE+GSU_TELEMETRY_PACKET_CAMERA_REVISION
+        cmp     render_camera+12
+        bne     @Decline
+        RW      a8
+        stz     FX3_SCMR
+        jsr     CaptureSelectorTelemetry
+        RW_forced a16i16
+        lda     #X3_PAINTER_PRELAUNCHED
+        sta     overlap_selector_active
+        ; Start from the immutable command and alias archive. Leave live
+        ; pickup dirtiness for normal setup.
+        jsr     RenderStartRenderer
+        sec
+        rts
+@Decline:
+        clc
+        rts
+TryPrelaunchOverlappedPainterEnd:
+.endif
+
+.if .defined(BSP_X3_SPARSE_ROW_BYTES) && (BSP_RENDER_SCALE = 3)
+.assert BSP_X3_SPARSE_ROW_BYTES = ((BSP_VIEW_WIDTH + 7) / 8) * 64, error, "X3 DMA must cover the mosaic tile columns"
+StageX3VisibleRows:
+        RW_assume a8i16
+        txy                             ; Y keeps the WRAM destination.
+        stz     WMADDH
+        ldx     #.loword(GSU_OUTPUT)
+        lda     #^GSU_OUTPUT
+        sta     A1B6
+        stz     DMAP6
+        lda     #$80
+        sta     BBAD6
+        RW      a16
+@Row:
+        stx     A1T6L
+        sty     WMADDL
+        lda     #BSP_X3_SPARSE_ROW_BYTES
+        sta     DAS6L
+        RW      a8
+        lda     #%01000000
+        sta     MDMAEN
+        RW      a16
+        txa
+        clc
+        adc     #BSP_X3_DMA_ROW_STRIDE
+        tax
+        cpx     #.loword(GSU_OUTPUT) + BSP_VIEW_STAGE_BYTES
+        beq     @Done
+        tya
+        clc
+        adc     #BSP_X3_DMA_ROW_STRIDE
+        tay
+        bra     @Row
+@Done:
+        RW      a8
+        rts
+.endif
 
 ;-------------------------------------------------------------------------------
 ; Copy completed output into one of two WRAM producer slots, then associate the
@@ -278,9 +414,25 @@ TemporalMetadataOnlyStaging:
 @SlotZero:
         ldx     #.loword(StagedFrame0)
 @DestinationReady:
+.if .defined(BSP_X3_SPARSE_ROW_BYTES) && (BSP_RENDER_SCALE = 3)
+SelectorStageDmaBegin:
+        lda     staging_death_view
+        bne     @Dense
+        lda     video_active
+        beq     @Dense
+        jsr     StageX3VisibleRows
+        bra     @Transferred
+@Dense:                                 ; VideoInit uploads complete cold pages.
+.endif
         stx     WMADDL
         stz     WMADDH
         ldx     #.loword(GSU_OUTPUT)
+.ifdef PLAYABLE_MAP_ID
+        lda     staging_death_view
+        beq     :+
+        ldx     #.loword(DeathViewPlanarOutput)
+:
+.endif
         stx     A1T6L
         lda     #^GSU_OUTPUT
         sta     A1B6
@@ -298,26 +450,25 @@ TemporalMetadataOnlyStaging:
         stz     DMAP6
         lda     #$80
         sta     BBAD6
+.if !(.defined(BSP_X3_SPARSE_ROW_BYTES) && (BSP_RENDER_SCALE = 3))
 SelectorStageDmaBegin:
+.endif
         lda     #%01000000
         sta     MDMAEN
-
+.if .defined(BSP_X3_SPARSE_ROW_BYTES) && (BSP_RENDER_SCALE = 3)
+@Transferred:
+.endif
         RW      a16
 SelectorStageDmaDone:
         RW_forced a16i16
         inc     staging_dma_counter
-.if .defined(QC_INTERMISSION_COUNT) && .defined(PLAYABLE_LARGE_DISTANCE_CACHE)
+.if .defined(QC_INTERMISSION_COUNT) && (.defined(PLAYABLE_LARGE_DISTANCE_CACHE) || .defined(QC_TERMINAL_EPISODE_EXIT))
         lda     f:intermission_phase
         cmp     #2
         bne     :+
         lda     #BSP_RENDER_SCALE
         jsl     IntermissionStage
 :
-.endif
-.if BSP_RENDER_SCALE = 2 && .defined(PLAYABLE_WEAPON_OBJ) && (.defined(QC_NAIL_COUNT) || .defined(QC_CAMPAIGN_ITEMS))
-        jsl     StageNailgunView
-.elseif (BSP_RENDER_SCALE = 3) && .defined(PLAYABLE_X3_SOFTWARE_WEAPON)
-        jsl     StageX3SoftwareWeapon
 .endif
 SelectorStageMetadataOnly:
         ldx     #0

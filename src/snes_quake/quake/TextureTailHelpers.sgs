@@ -12,20 +12,15 @@
 ; unchanged while making the largest generated sprite span fit unsigned-16.
 AliasInitializeAxis:
         move    R0, #32
-        with    R0
         sub     R1
         move    R5, #$3F
-        with    R0
         and     R5
-        with    R0
         umult   R2
         move    R4, #0
 AliasInitializeAxisReduce:
-        with    R0
         cmp     R3
         bcc     AliasInitializeAxisClamp
         nop
-        with    R0
         sub     R3
         inc     R4
         bra     AliasInitializeAxisReduce
@@ -41,16 +36,12 @@ AliasInitializeAxisClamp:
 AliasEndpointCoordinate:
         move    R0, R3
         move    R4, #$3F
-        with    R0
         and     R4
         move    R4, R0
-        with    R0
         add     R0
 .if BSP_RENDER_SCALE = 2
-        with    R0
         add     R4
 .endif
-        with    R0
         add     R2
   .repeat 6
         asr
@@ -61,13 +52,10 @@ AliasEndpointCoordinate:
         asr
   .endrepeat
         move    R3, R0
-        with    R0
         add     R0
 .if BSP_RENDER_SCALE = 2
-        with    R0
         add     R3
 .endif
-        with    R0
         add     R4
 .if BSP_RENDER_SCALE = 2
   .ifdef PLAYABLE_MAP_ID
@@ -96,7 +84,6 @@ AliasEndpointCoordinate:
 @CenterReady:
 .endif
 .if (BSP_RENDER_SCALE <> 2) || !.defined(PLAYABLE_MAP_ID)
-        with    R0
         add     R1
         ret
         nop
@@ -119,19 +106,24 @@ TextureEndpointDivideSelectBank:
         QuakeNextQ12Bank TextureEndpointDivideSelectBank, TextureDivideQ12PackedTail
 TextureEndpointDivideBankReady:
         romb
-        move    R2, R1
-        with    R2
-        add     R2
-        with    R2
-        add     R2
+        from    R1
+        add     R1
+        add     R0
         iwt     R4, #GSU_DIVIDE_Q12_RECIPROCAL_ROM_ADDRESS
-        with    R4
-        add     R2
-        GSU_SET_ROM_BUFFER_ADDRESS R4
-        BSP_ROM_LOAD_WORD R12
-        BSP_ROM_LOAD_WORD R13
+        to      R14                      ; gsu-lint: allow-r14-rom-buffer
+        add     R4
+        getb
+        inc     R14                      ; gsu-lint: allow-r14-rom-buffer
+        to      R6
+        getbh
+        inc     R14                      ; gsu-lint: allow-r14-rom-buffer
+        getb
+        inc     R14                      ; gsu-lint: allow-r14-rom-buffer
+        to      R13
+        getbh
         jmp     R10
         nop
+        .res 8, $01 ; Unreachable; preserve following tail helper addresses.
 
 ; Cold exits reclaimed from the shared shaded-edge cache. Ordinary fly and
 ; specialized playback both enter the same cache-local quotient multiply;
@@ -159,6 +151,23 @@ TexturePerspectiveFactorUnityProductsCold:
         GSU_ABSOLUTE_GOTO TexturePerspectiveFactorProductsReady
 
 TextureShadeIntersectUnityAttributesCold:
+.if .defined(PLAYABLE_E1M1_X3_WORLD_CLIP) && (BSP_RENDER_SCALE = 3)
+        from    R5
+        to      R12
+        add     R7
+        lm      R8, (TEXTURE_BASE_S)
+        lm      R0, (TEXTURE_DELTA_S)
+        with    R8
+        add     R0
+        lm      R9, (TEXTURE_BASE_T)
+        lm      R0, (TEXTURE_DELTA_T)
+        with    R9
+        add     R0
+        bra     TextureShadeUnityScreenX
+        nop
+        .res $1F - (* - TextureShadeIntersectUnityAttributesCold), $01
+        .assert * - TextureShadeIntersectUnityAttributesCold = $1F, error, "X3 unity register output moved the T4 entry"
+.else
         with    R5
         add     R7
         sm      (TEXTURE_EDGE_SHADE), R5
@@ -173,6 +182,7 @@ TextureShadeIntersectUnityAttributesCold:
         add     R0
         sm      (TEXTURE_EDGE_T), R5
         GSU_ABSOLUTE_GOTO TextureShadeIntersectScreenX
+.endif
 
 T4TextureShadeIntersectUnityOutputsCold:
         with    R5
@@ -186,35 +196,61 @@ T4TextureShadeIntersectUnityOutputsCold:
         lm      R0, (TEXTURE_DELTA_T)
         with    R9
         add     R0
+TextureShadeUnityScreenX:
         GSU_ABSOLUTE_GOTO TextureShadeIntersectScreenX
 
 TextureStageLightmapRowCold:
-        ; The resident row entry leaves R10 at base+6 and right S in R0.
-        movew   (R10), R0
+.if .defined(PLAYABLE_E1M1_X3_WORLD_CLIP) && (BSP_RENDER_SCALE = 3)
+        ; R10 is the right depth word and R0 still holds raw right X.
+        with    R10
+        sub     #14
+        movew   R1, (R10)
+        sub     R1
+        bpl     X3TextureStageOrdered
         inc     R10
-        inc     R10
-        lm      R0, (TEXTURE_LEFT_T)
-        movew   (R10), R0
-        inc     R10
-        inc     R10
-        lm      R0, (TEXTURE_RIGHT_T)
-        movew   (R10), R0
-        inc     R10
-        inc     R10
-        lm      R0, (TEXTURE_LEFT_SHADE)
-        movew   (R10), R0
-        inc     R10
-        inc     R10
-        lm      R0, (TEXTURE_RIGHT_SHADE)
-        movew   (R10), R0
-        inc     R10
-        inc     R10
+        dec     R10
+        TEXTURE_STAGE_SWAP_PAIRS X3TextureStageSwapLoop
+        bra     X3TextureStageCommit
+        nop
+X3TextureStageOrdered:
+        with    R10
+        add     #15
+X3TextureStageCommit:
         sm      (TEXTURE_COORD_PTR), R10
         lm      R0, (TEXTURE_LIGHTMAP_FAST_ROUTINE)
         inc     R0
         sm      (TEXTURE_LIGHTMAP_FAST_ROUTINE), R0
+        GSU_ABSOLUTE_GOTO X3TextureRasterNextRow
+.else
+        ; The resident row entry leaves R10 at base+6 and right S in R2.
+        ; Batch all five remaining loads before the seven stores to avoid
+        ; movew->lm RAM write-to-read stalls.
+        lm      R4, (TEXTURE_LEFT_T)
+        lm      R5, (TEXTURE_RIGHT_T)
+        lm      R6, (TEXTURE_LEFT_SHADE)
+        lm      R7, (TEXTURE_RIGHT_SHADE)
+        lm      R0, (TEXTURE_LIGHTMAP_FAST_ROUTINE)
+        movew   (R10), R2
+        inc     R10
+        inc     R10
+        movew   (R10), R4
+        inc     R10
+        inc     R10
+        movew   (R10), R5
+        inc     R10
+        inc     R10
+        movew   (R10), R6
+        inc     R10
+        inc     R10
+        movew   (R10), R7
+        inc     R10
+        inc     R10
+        inc     R0
+        sm      (TEXTURE_COORD_PTR), R10
+        sm      (TEXTURE_LIGHTMAP_FAST_ROUTINE), R0
         ret
         nop
+.endif
         ; Keep every later tail helper at its established address.
         .res 66 - (* - TextureStageLightmapRowCold), $01
 
@@ -224,7 +260,7 @@ T4TextureStageLightmapRight:
         with    R10
         sub     #14
         movew   R1, (R10)
-.if .defined(PLAYABLE_E1M1_T4_RIGHT_STAGE_CODE) && .defined(PLAYABLE_MAP_ID) && (BSP_RENDER_SCALE = 2)
+.if .defined(PLAYABLE_E1M1_T4_RIGHT_STAGE_CODE) && .defined(PLAYABLE_MAP_ID)
         ; The word load resets the prefix, so SUB consumes the live right X.
         sub     R1
         bpl     T4TextureStageLightmapOrdered
@@ -246,7 +282,7 @@ T4TextureStageLightmapRight:
 T4TextureStageLightmapOrdered:
 .assert * - T4TextureStageLightmapRight = $11, error, "Ordered stage entry moved"
         with    R10
-.if .defined(PLAYABLE_E1M1_T4_RIGHT_STAGE_CODE) && .defined(PLAYABLE_MAP_ID) && (BSP_RENDER_SCALE = 2)
+.if .defined(PLAYABLE_E1M1_T4_RIGHT_STAGE_CODE) && .defined(PLAYABLE_MAP_ID)
         add     #15
 .else
         add     #14
@@ -259,7 +295,7 @@ T4TextureStageLightmapAdvance:
 
 TextureDivideQ12EdgePerspectiveLoaded:
 .assert * - T4TextureStageLightmapRight = $1B, error, "Right-stage tail changed size"
-        move    R6, R12
+        move    R12, R6
         move    R15, R3
         nop
 TextureEdgePerspectiveMirrorMissSaveContinuation:

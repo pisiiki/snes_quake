@@ -178,7 +178,11 @@ WalkPublishPosition:
         lda     f:intermission_phase
         cmp     #2
         bne     :+
+.ifdef QC_TERMINAL_EPISODE_EXIT
+        lda     f:intermission_pitch
+.else
         lda     #.loword(QC_INTERMISSION_0_PITCH)
+.endif
         bra     :++
 :
 .endif
@@ -301,7 +305,12 @@ WalkTryJump:
 .endif
 @SwimJump:
         lda     #WALK_SWIM_SPEED
-.ifdef QC_LIQUID_ROOT
+.ifdef QC_START_LAVA_ROOT
+        ldx     a:start_lava_walk_level
+        beq     :+
+        lda     #(50*256+30)/60
+:
+.elseif .defined(QC_LIQUID_ROOT)
         ldx     a:walk_liquid_type
         cpx     #.loword(-4)
         bne     :+
@@ -328,7 +337,12 @@ WalkTryJump:
 :       jsr     GameplayPlayBodySound
 @SwimStep:
         lda     #WALK_SWIM_STEP
-.ifdef QC_LIQUID_ROOT
+.ifdef QC_START_LAVA_ROOT
+        ldx     a:start_lava_walk_level
+        beq     :+
+        lda     #50*16*WALK_WATER_VBLANKS/60
+:
+.elseif .defined(QC_LIQUID_ROOT)
         ldx     a:walk_liquid_type
         cpx     #.loword(-4)
         bne     :+
@@ -428,6 +442,14 @@ WalkWaterDrift:
 .endif
 
 WalkCheckEyeWater:
+.ifdef QC_START_LAVA_ROOT
+        lda     a:start_lava_walk_level
+        beq     @WaterProbe
+        cmp     #3
+        beq     @Submerged
+        bra     @Air
+@WaterProbe:
+.endif
         ; The eye is 18 units above the waist probe in the same column.
         lda     a:w_swim_coords+4
         clc
@@ -437,6 +459,9 @@ WalkCheckEyeWater:
         bcc     @Air
 .ifdef QC_LIQUID_ROOT
         inc     a:walk_water_level
+.endif
+.ifdef QC_START_LAVA_ROOT
+@Submerged:
 .endif
         lda     #WALK_WATER_DEEP_DRAG
         sta     a:w_water_drag
@@ -504,6 +529,9 @@ WalkBreathe:
 @Empty:
         lda     #GAMEPLAY_AUX_GASP_EMPTY
 @Gasp:
+.if .defined(PLAYABLE_MAP_ID) && .defined(QC_E1M1_TELEPORT)
+        jsl     IndustrialPrepareGasp
+.endif
         inc     a:.loword(quakec_sounds)
         jsl     GameplayPlayAuxSound
 @Done:
@@ -630,6 +658,14 @@ WalkScaleSwimAxis:
 .endif
 .else
 WalkCanSwim:
+.ifdef QC_START_LAVA_ROOT
+        jsl     StartLavaAtWalkEye
+        sta     a:start_lava_walk_level
+        cmp     #2
+        bcc     :+
+        rts
+:
+.endif
         ; Reject distant X/Y before evaluating the signed oblique axes.
         lda     a:w_from
         sec

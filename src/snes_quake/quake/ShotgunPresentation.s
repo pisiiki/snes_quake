@@ -7,6 +7,10 @@
 .if .defined(QC_DOG_FIRST) || .defined(QC_KNIGHT_ROSTER)
 .assert !QC_HUB_ENABLED, error, "Monster cues share ARAM with START teleport audio"
 .pushseg
+.ifdef PLAYABLE_MAP_SOUND_SEEK
+QUAKE_MONSTER_AUDIO_BYTES = PLAYABLE_MAP_SOUND_BYTES
+.assert QUAKE_MONSTER_AUDIO_BYTES <= 2 * BSP_FRAME_STAGE_BYTES, error, "Monster sample exceeds boot staging buffer"
+.else
 .segment "BSP_CPU_MAP_SOUND"
 QuakeMonsterAudio:
 .ifdef QC_DOG_FIRST
@@ -20,6 +24,7 @@ QUAKE_MONSTER_AUDIO_BYTES = QC_KNIGHT_AUDIO_BYTES
 QUAKE_MONSTER_AUDIO_BYTES = QC_KNIGHT_AUDIO_BYTES
 .endif
 .assert *-QuakeMonsterAudio = QUAKE_MONSTER_AUDIO_BYTES, error, "Monster sample size changed"
+.endif
 .assert QuakeMapAudio+QUAKE_MONSTER_AUDIO_BYTES <= $FFC0, lderror, "Warm map audio overlaps the SPC IPL ROM"
 .ifdef QC_SSG_SOUND
 .segment "BSP_CPU_WEAPON_SOUND"
@@ -34,6 +39,50 @@ SuperShotgunSample:
 .assert *-SuperShotgunSample = QC_WEAPON_SLOT_BYTES, error, "Weapon voice transfer length changed"
 .endif
 .popseg
+.endif
+
+.ifdef BSP_START_ZOMBIE_COUNT
+.pushseg
+.ifdef PLAYABLE_MAP_SOUND_SEEK
+QUAKE_MONSTER_AUDIO_BYTES = PLAYABLE_MAP_SOUND_BYTES
+.assert QUAKE_MONSTER_AUDIO_BYTES <= 2 * BSP_FRAME_STAGE_BYTES, error, "START voice upload exceeds boot staging buffer"
+.else
+.segment "BSP_CPU_MAP_SOUND"
+QuakeMonsterAudio:
+        .incbin "Data/QuakeBSPTeleportArrival.brr"
+StartResidentZombieVoice:
+        .incbin "Data/QuakeBSPZombieIdle.brr"
+.assert *-StartResidentZombieVoice = START_ZOMBIE_BRR_BYTES, error, "Zombie sample size changed"
+.ifdef BSP_START_TORCH_SMALL_END
+StartResidentFire:
+        .incbin "Data/QuakeBSPStartFire.brr"
+.assert *-StartResidentFire = START_TORCH_BRR_BYTES, error, "START fire sample size changed"
+.endif
+QUAKE_MONSTER_AUDIO_BYTES = *-QuakeMonsterAudio
+.endif
+.assert QUAKE_MONSTER_AUDIO_BYTES <= QC_MAP_AUDIO_BYTES, error, "START voice upload escapes the common map slot"
+.popseg
+.endif
+
+.if .defined(PLAYABLE_MAP_ID) && .defined(BSP_START_TORCH_SMALL_END)
+.include "Data/QuakeBSPStartLeafAudio.i"
+.import GruntBrr0, AxeSwingBrr, LiftButtonBrr, Gasp1Brr
+.assert GruntBrr0+START_WATER_BRR_BYTES <= AxeSwingBrr, lderror, "START water overlaps common axe cues"
+.assert LiftButtonBrr+START_WIND_BRR_BYTES <= Gasp1Brr, lderror, "START wind overlaps common gasp cues"
+; Both samples fit the idle boot framebuffer. It is rendered only after init.
+.assert START_WATER_BRR_BYTES <= BSP_FRAME_STAGE_BYTES, error, "Water BRR exceeds boot scratch"
+.assert START_WIND_BRR_BYTES <= BSP_FRAME_STAGE_BYTES, error, "Wind BRR exceeds boot scratch"
+.macro StartSoundUpload Dest, Seek, Count
+        RW_push set:a16i16
+        ldy     #((Seek) >> 24)
+        jsl     PlayableCopyInlineExtended
+        .faraddr (Seek) & $FFFFFF
+        .faraddr StagedFrame0
+        .word   Count
+        RW_pull
+        jsr     StartSoundEnterIpl
+        SMP_exec Dest, StagedFrame0, Count, ShotgunSoundDriver
+.endmacro
 .endif
 
 .pushseg
@@ -92,8 +141,14 @@ ShotgunSoundInit:
         lda     SMPIO3
         inc
         sta     SMPIO3
+.ifdef PLAYABLE_MAP_SOUND_SEEK
+        jsr     StageMapAudioFromArchive
+        SMP_ready
+        SMP_exec QuakeMapAudio, StagedFrame0, QUAKE_MONSTER_AUDIO_BYTES, ShotgunSoundDriver
+.else
         SMP_ready
         SMP_exec QuakeMapAudio, BSP_CPU_CODE_ADDRESS(QuakeMonsterAudio), QUAKE_MONSTER_AUDIO_BYTES, ShotgunSoundDriver
+.endif
   .else
         SMP_exec ShotgunBrr, BSP_CPU_CODE_ADDRESS(__SMPCODE_LOAD__)+(ShotgunBrr-__SMPCODE_RUN__), QC_WEAPON_AUDIO_BYTES+QC_ARRIVAL_AUDIO_BYTES, ShotgunSoundDriver
   .endif
@@ -101,6 +156,12 @@ ShotgunSoundInit:
         lda     SMPIO0
         cmp     #$a5
         bne     @MapAudioReady
+.endif
+.ifdef PLAYABLE_START_LEAF_AUDIO_SEEK
+        jsl     StartSoundUploadSamples
+:       lda     SMPIO0
+        cmp     #$a5
+        bne     :-
 .endif
 @Resume:
         lda     SMPIO3
@@ -114,12 +175,67 @@ ShotgunSoundInit:
         RW_pull
         rtl
 
+.ifdef PLAYABLE_MAP_SOUND_SEEK
+StageMapAudioFromArchive:
+        RW_assume a8i16
+        RW      a16
+        lda     #.loword(PLAYABLE_MAP_SOUND_SEEK)
+        sta     playable_archive_seek
+        lda     #.hiword(PLAYABLE_MAP_SOUND_SEEK)
+        sta     playable_archive_seek+2
+        lda     #.loword(StagedFrame0)
+        sta     PlayableCopyDestination
+        lda     #QUAKE_MONSTER_AUDIO_BYTES
+        sta     PlayableCopyLength
+        jsl     PlayableSeekExclusiveLong
+        ldx     #0
+        RW      a8
+        lda     #^StagedFrame0
+        sta     PlayableCopyDestination+2
+        jsl     PlayableCopyKernel
+        bcs     :+
+        lda     #3
+        jml     PlayableArchiveFatal
+:
+        stz     playable_archive_busy
+        rts
+.endif
+
+.ifdef PLAYABLE_START_LEAF_AUDIO_SEEK
+.pushseg
+.segment "CODE"
+StartSoundUploadSamples:
+        RW_assume a8i16
+        ; START has no live grunt or lift cues. The switch path restores the
+        ; shared cold image before loading another module.
+        StartSoundUpload GruntBrr0, PLAYABLE_START_LEAF_AUDIO_SEEK, START_WATER_BRR_BYTES
+        StartSoundUpload LiftButtonBrr, PLAYABLE_START_LEAF_AUDIO_SEEK+2*START_WATER_BRR_BYTES, START_WIND_BRR_BYTES
+        rtl
+
+StartSoundEnterIpl:
+        RW_assume a8i16
+:       lda     SMPIO0
+        cmp     #$a5
+        bne     :-
+        lda     #GAMEPLAY_SAMPLE_IPL
+        sta     SMPIO2
+        lda     SMPIO3
+        inc
+        sta     SMPIO3
+        SMP_ready
+        rts
+.popseg
+.endif
+
 .segment "CODE"
 
 ; Port 1 echoes the full command. Its low five bits distinguish repeated
 ; events with the same selector. QuakeC counts the event before routing it.
+; Gameplay events and restart callers can enter with different A widths.
 GameplayPlayAuxSound:
-        RW_push set:a8
+        php
+        sep     #$20
+        RW_assume a8i16
         pha
         lda     f:SMPIO1
         inc
@@ -127,11 +243,13 @@ GameplayPlayAuxSound:
         ora     1,s
         sta     f:SMPIO1
         pla
-        RW_pull
+        plp
         rtl
 
 GameplayPlaySoundLong:
-        RW_push set:a8
+        php
+        sep     #$20
+        RW_assume a8i16
 .if .defined(PLAYABLE_MAP_ID) && .defined(QC_E1M1_TELEPORT)
         pha
         jsl     IndustrialPrepareSound
@@ -142,7 +260,7 @@ GameplayPlaySoundLong:
         inc
         sta     f:shotgun_sound_token
         sta     f:SMPIO3
-        RW_pull
+        plp
         rtl
 
 ; VBlank applies a short warm flash independently of a fresh FX3 frame.

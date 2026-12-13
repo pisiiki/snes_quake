@@ -41,6 +41,9 @@ FlyBrushMaskDepth:
 ; Zero/sentinel endpoints and unsigned-negative thresholds fall back; the
 ; caller already bypasses this helper for a zero denominator.
 FlyBrushMaskPrepareRowDepth:
+.if FLY_MASK_BATCH_WORLD_CLAIMS && .defined(PLAYABLE_EMPTY_COMPOSED)
+        GSU_ABSOLUTE_GOTO FlyBrushMaskPrepareRowDepthExt
+.else
         bmi     @Prepare
         nop
         lm      R0, (TEXTURE_BASE_DEPTH)
@@ -64,6 +67,7 @@ FlyBrushMaskPrepareRowDepth:
         GSU_ABSOLUTE_GOTO FlyBrushMaskNextRow
 @Prepare:
         GSU_ABSOLUTE_GOTO TexturePrepareDivideQ12
+.endif
 FlyBrushMaskPrepareRowDepthEnd:
 .assert * - FlyBrushMaskPrepareRowDepth <= $2C, error, "Mask row guard exceeds retired depth padding"
 .assert * - FlyBrushMaskDepth <= $58, error, "Mask depth entry exceeds its pinned slot"

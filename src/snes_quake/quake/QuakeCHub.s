@@ -2,6 +2,9 @@
 ; the ordinary NMI position publisher commits XYZ, yaw and pitch together.
 QuakeCHubTick:
         RW_assume a16i16
+.if .defined(PLAYABLE_HUB_SPANS) .and QC_HUB_ENABLED
+        QC_YIELD_COORDINATE_STREAM
+.endif
 .if QC_HUB_ENABLED .or .defined(QC_EPISODE_EXIT_ENABLED)
   .if QC_HUB_SKILL_COUNT = 0
   .ifdef QC_E1M1_HINTS
@@ -86,6 +89,33 @@ QuakeCHubTick:
         lda     f:video_tick
         cmp     a:hub_sample_tick
         bne     @Gates
+  .ifdef PLAYABLE_HUB_SPANS
+        ; Use the same frozen point as the exact checks below. Timers and
+        ; the VBlank retry have already run, even when the slab rules out touch.
+    .if QC_HUB_ENABLED
+        ; Fold the signed Q4 X coordinate into sixteen 128-unit bins.
+        lda     a:.loword(hub_point)+1
+        and     #$0078
+        lsr
+        tax
+        lda     a:.loword(hub_point)+2
+    .else
+        lda     a:.loword(hub_point)+2
+        xba
+        and     #$00f0
+        lsr
+        lsr
+        tax
+        lda     a:.loword(hub_point)
+    .endif
+        sec
+        sbc     f:QCHubTouchSlabs,x
+        cmp     f:QCHubTouchSlabs+2,x
+        bcc     @TouchPossible
+        beq     @TouchPossible
+        rts
+@TouchPossible:
+  .endif
   .if QC_HUB_SKILL_COUNT > 0
         ldx     #QC_HUB_SKILL_OFFSET
 @Skill:
@@ -195,7 +225,7 @@ QuakeCHubTick:
         bcc     @NextExit
 @ExitCall:
   .ifdef PLAYABLE_MAP_ID
-    .if (QC_HUB_SKILL_COUNT > 0) .or (PLAYABLE_MAP_COUNT > QC_EPISODE_EXIT_MAP_ID)
+    .if .defined(QC_TERMINAL_EPISODE_EXIT) .or (QC_HUB_SKILL_COUNT > 0) .or (PLAYABLE_MAP_COUNT > QC_EPISODE_EXIT_MAP_ID)
         lda     f:QuakeCHubData+12,x
       .ifdef QC_INTERMISSION_COUNT
         jsl     IntermissionTouch
@@ -301,39 +331,55 @@ TeleportStage:
         eor     #$ffff
         clc
         adc     #QC_HUB_TELEPORT_COOLDOWN+1
-        asl
         phx
         tax
         lda     f:TeleportFogRows,x
+        and     #$00ff
+        ora     #$fe00
         plx
-        tay
-        .repeat 6, E
+        sta     a:gr_trial
+        lda     #3
+        sta     a:gr_sum_lo
+@Depart:
         cpx     #(GSU_ALIAS_LIVE_COUNT*GSU_GRUNT_POSE_BYTES)
-        bcc     :+
-        rts
-:       tya
-        .if (E .mod 3) > 0
-        clc
-        adc     #((E .mod 3) << 8)
-        .endif
+        bcs     @Done
+        lda     a:gr_trial
         sta     f:GSU_LIVE_POSE_ADDRESS,x
         .repeat 3, I
-        .if E < 3
         lda     f:teleport_departure_q2+2*I
-        .else
-        lda     #.loword(.ident(.sprintf("QC_TELEPORT_FOG_%c", 88+I)))
-        .endif
         sta     f:GSU_LIVE_POSE_ADDRESS+2+2*I,x
         .endrepeat
+        jsr     @Advance
+        bne     @Depart
+        lda     a:gr_trial
+        sec
+        sbc     #3
+        sta     a:gr_trial
+        lda     #3
+        sta     a:gr_sum_lo
+@Arrive:
+        cpx     #(GSU_ALIAS_LIVE_COUNT*GSU_GRUNT_POSE_BYTES)
+        bcs     @Done
+        lda     a:gr_trial
+        sta     f:GSU_LIVE_POSE_ADDRESS,x
+        .repeat 3, I
+        lda     #.loword(.ident(.sprintf("QC_TELEPORT_FOG_%c", 88+I)))
+        sta     f:GSU_LIVE_POSE_ADDRESS+2+2*I,x
+        .endrepeat
+        jsr     @Advance
+        bne     @Arrive
+@Done:  rts
+@Advance:
         txa
         clc
         adc     #GSU_GRUNT_POSE_BYTES
         tax
-        .endrepeat
-@Done:  rts
+        inc     a:gr_trial
+        dec     a:gr_sum_lo
+        rts
 TeleportFogRows:
         .repeat 22, I
-        .word (QC_TELEPORT_FOG_ROW+3*((I*20+16)/64)) << 8
+        .byte (QC_TELEPORT_FOG_ROW - QC_EXPLOSION_ROW) + 3*((I*20+16)/64)
         .endrepeat
 
 QuakeCEpisodeTeleportClock:
@@ -369,14 +415,24 @@ QuakeCEpisodeTeleportClock:
 ; native signed coordinates without overflowing on a zero-crossing box.
 .macro HUB_INSIDE_AXIS axis
         .local Inside
+.ifndef PLAYABLE_HUB_SPANS
         lda     f:QuakeCHubData+axis*4+2,x
         sec
         sbc     f:QuakeCHubData+axis*4,x
         sta     a:hub_extent
+.endif
+.ifdef PLAYABLE_HUB_SPANS
+        lda     a:.loword(hub_point)+axis*2
+.else
         lda     f:hub_point+axis*2
+.endif
         sec
         sbc     f:QuakeCHubData+axis*4,x
+.ifdef PLAYABLE_HUB_SPANS
+        cmp     f:QuakeCHubData+axis*4+2,x
+.else
         cmp     a:hub_extent
+.endif
         bcc     Inside
         beq     Inside
         clc
@@ -541,23 +597,33 @@ QuakeCHubShootClue:
         rts
 .endif
 
-.if .defined(PLAYABLE_REGISTER_WALK_TRACE) .and QC_HUB_ENABLED
         .pushseg
+.ifdef PLAYABLE_HUB_SPANS
+        .segment "RODATA"
+QCHubTouchSlabs:
+        .incbin "Data/PlayableHubSlabs.bin"
+        .assert *-QCHubTouchSlabs = 16*4, error, "Hub broad phase needs 16 slab bounds"
+.endif
+.if .defined(PLAYABLE_REGISTER_WALK_TRACE) .and QC_HUB_ENABLED
         .segment "BSP_QUAKEC_BYTECODE"
 .endif
 QuakeCHubData:
+.ifdef PLAYABLE_HUB_SPANS
+        .define HUB_GAMEPLAY_PAYLOAD "Data/PlayableHubGameplay.bin"
+.else
+        .define HUB_GAMEPLAY_PAYLOAD "Data/QuakeBSPHubGameplay.bin"
+.endif
 .ifdef QC_HUB_SWIM_OFFSET
-        .incbin "Data/QuakeBSPHubGameplay.bin", 0, QC_HUB_SWIM_OFFSET
+        .incbin HUB_GAMEPLAY_PAYLOAD, 0, QC_HUB_SWIM_OFFSET
 .assert *-QuakeCHubData = QC_HUB_SWIM_OFFSET, error, "Hub prompt tables must precede the pool table"
 .elseif .defined(QC_E1M1_HINTS) .and .defined(PLAYABLE_WEAPON_OBJ)
         ; The cartridge draws text with BG2. Only the software-weapon preview
         ; needs the large OAM text arrays that follow the touch records.
-        .incbin "Data/QuakeBSPHubGameplay.bin", 0, QC_HUB_WARNING_OAM_TABLE_OFFSET
+        .incbin HUB_GAMEPLAY_PAYLOAD, 0, QC_HUB_WARNING_OAM_TABLE_OFFSET
 .else
-        .incbin "Data/QuakeBSPHubGameplay.bin"
+        .incbin HUB_GAMEPLAY_PAYLOAD
 .assert *-QuakeCHubData = QC_HUB_BYTES, error, "Hub table length differs from its source descriptors"
 .endif
-.if .defined(PLAYABLE_REGISTER_WALK_TRACE) .and QC_HUB_ENABLED
+.undefine HUB_GAMEPLAY_PAYLOAD
         .popseg
-.endif
 .endif

@@ -4,11 +4,16 @@ from hashlib import sha256
 import json
 from itertools import accumulate, product
 from math import floor
+from pathlib import Path
 from struct import iter_unpack, pack, pack_into, unpack_from
+from sys import version_info
+from tempfile import TemporaryDirectory
 
+from snes_tooling.quake.quake_capture_cache import CaptureCache, code_identity
 from snes_tooling.quake.quake_playable_footing import build_e1m1_footing
 from snes_tooling.quake.quake_playable_relocation import integer_definitions
-from snes_tooling.quake.quake_point_tail_certificate import build_table as point_tail_table, pack_column_masks
+from snes_tooling.quake.quake_point_tail_certificate import build_table as point_tail_table, build_walk_tail, pack_column_masks
+from snes_tooling.quake.quake_walk_floor_certificate import build_floor_table
 from snes_tooling.quake.quake_walk_hull import (
     AXIAL_MOVER_FLAG, E1M1_EXIT_MOVER_AXES, E1M1_EXIT_MOVER_SWEEPS, ENTRANCE_POINT_TERMINAL,
     EXIT_MOVER_OWNER, EXIT_MOVER_TRANSLATION_BOUND, EXIT_POINT_TERMINALS,
@@ -16,6 +21,7 @@ from snes_tooling.quake.quake_walk_hull import (
     SECRET_SELECTOR_BASE, SECRET_SHOOT_TRIGGER_MODEL, SECRET_TERMINAL_BASE, secret_axis_translation_bounds,
     static_plane_offset,
 )
+from snes_tooling.workspace import Workspace, primary_checkout
 
 INLINE_WALK_MAPS = ("start", "e1m1", "e1m2", "e1m3")
 COMPACT_POINT_MAPS = ("e1m4",)
@@ -23,6 +29,20 @@ MOVING_AXIAL_NODE = 0xC000
 STATIC_HULL_MOVING_AXIAL_NODE = 0xE000
 EXIT_TAIL_GUARD = 0xFFF8
 POINT_MOVER_TAIL_GUARD = 0xFFF0
+
+E1M1_HULL_INPUTS = (
+    "QuakeBSPWalkHull.bin", "QuakeBSPWalkHull.json",
+    "QuakeBSPShotHull.bin", "QuakeBSPShotHull.json",
+    "QuakeBSPQuakeCGameplay.json", "QuakeBSPMetadata.json", "QuakeBSPBrushAssets.i",
+    "QuakeBSPQuakeCEdicts.bin", "QuakeBSPQuakeCGruntFields.bin",
+)
+E1M1_HULL_OUTPUTS = frozenset((
+    "PlayableWalkHull.bin", "PlayableWalkHull.i", "PlayableWalkMovingRanks.bin", "PlayableWalkTail.bin",
+    "PlayableGruntFloor.bin",
+    "PlayableShotHull.bin", "PlayableShotMoverPrefixes.bin", "PlayableShotMovingRanks.bin",
+    "PlayableShotObliqueBounds.bin", "PlayableShotPair.bin", "PlayableShotResume.bin",
+    "PlayableShotSupport.bin", "PlayableShotTailMask.bin",
+))
 
 
 def _exit_tail_bounds(payload, meta, plane_start):
@@ -206,8 +226,8 @@ def derive_inline_walk_hull(payload, meta, *, shot_size=None, compact_point=Fals
             or len(payload) != meta["bytes"]
             or sha256(payload).hexdigest() != meta["sha256"]):
         raise ValueError("inline walk hull requires a checked source hull")
-    if compact_point and (not static or meta["positionFractionBits"] != 3 or axial_movers or exit_movers):
-        raise ValueError("compact point hull needs static Q3 geometry")
+    if compact_point and (not static or meta["positionFractionBits"] != 3 or exit_movers):
+        raise ValueError("compact point hull needs basic Q3 geometry")
 
     raw_nodes = tuple(iter_unpack("<3H", payload[:plane_start]))
     if compact_point:
@@ -354,18 +374,22 @@ def derive_inline_walk_hull(payload, meta, *, shot_size=None, compact_point=Fals
     return derived, constants
 
 
-def inline_e1m1_shot_moving_ranks(payload, constants):
+def inline_e1m1_moving_ranks(payload, constants, *, fraction_bits):
     """Bind exact live exit axial ranks to unused packed node tag bits."""
     plane_start = constants["PLAYABLE_WALK_HULL_PLANES"]
     if plane_start % 8 or not constants.get("PLAYABLE_WALK_HULL_EXIT_GUARD"):
-        raise ValueError("moving ranks require the packed E1M1 point hull")
-    bound = max(EXIT_MOVER_TRANSLATION_BOUND, MOVER_TRANSLATION_BOUND) * 8
+        raise ValueError("moving ranks require a packed E1M1 hull")
+    bound = max(EXIT_MOVER_TRANSLATION_BOUND, MOVER_TRANSLATION_BOUND) << fraction_bits
     # The two platforms and hydraulic door temporarily publish candidate
     # offsets during nested Q4 rider sweeps. Keep their original decoder.
     optional_live_slots = range(0, 64, 2)
     temporary_slots = (44, 46, 48)
     nodes = []
+    plane_offsets = {}
     for node, (tag, _, _, reference) in enumerate(iter_unpack("<4H", payload[:plane_start])):
+        if fraction_bits == 4 and node * 8 < constants["PLAYABLE_WALK_HULL_AXIS_COLD_END"]:
+            if tag & 0x8000 and tag not in (MOVING_AXIAL_NODE, EXIT_TAIL_GUARD):
+                raise ValueError("unrecognized E1M1 walk cold node tag")
         if tag != MOVING_AXIAL_NODE or reference & 7 != EXIT_MOVER_OWNER:
             continue
         plane = plane_start + (reference & 0x1ff8)
@@ -375,7 +399,8 @@ def inline_e1m1_shot_moving_ranks(payload, constants):
             raise ValueError("invalid E1M1 moving axial rank")
         if slot not in temporary_slots:
             nodes.append((node, slot, axis, distance))
-    keys = sorted({(slot, distance) for _, slot, _, distance in nodes})
+            plane_offsets.setdefault((slot, distance), reference & 0x1ff8)
+    keys = sorted(plane_offsets)
     if not 0 < len(keys) <= 64:
         raise ValueError("E1M1 moving axial ranks exceed the WRAM allocation")
     ids = {key: index * 2 for index, key in enumerate(keys)}
@@ -383,6 +408,10 @@ def inline_e1m1_shot_moving_ranks(payload, constants):
     for node, slot, axis, distance in nodes:
         tag = 0xc100 + axis * 128 + ids[slot, distance]
         pack_into("<H", packed, node * 8, tag)
+    if fraction_bits == 4:
+        # Reuse the original plane's slot and base at refresh time.
+        rows = b"".join(pack("<H", plane_offsets[key]) for key in keys)
+        return bytes(packed), rows
     rows = b"".join(pack("<H", slot) for slot, _ in keys)
     rows += b"".join(pack("<h", distance) for _, distance in keys)
     return bytes(packed), rows
@@ -450,6 +479,7 @@ def order_e1m1_walk_axes(payload, constants, meta):
         "PLAYABLE_WALK_HULL_EXPLOBOX_ROOT": packed_node(meta["exploboxRoot"]),
     }
     ranges = {row["model"]: row for row in meta["modelRanges"]}
+    constants["PLAYABLE_WALK_HULL_MOVER_TAIL_ROOT"] = packed_node(ranges[3]["root"])
     for leaf, model in enumerate((1, 2)):
         row = ranges[model]
         begin, end = row["nodeBegin"], row["nodeEnd"]
@@ -541,36 +571,86 @@ def _shot_pair_resume(packed, constants, visits, *, depth=19):
     for y, x, z in product(axes["Y"], axes["X"], axes["Z"]):
         low = (x * width, y * width, z * width)
         high = tuple(n + width - 1 for n in low)
-        path = [root]
+        path = _shot_pair_path(packed, planes, root, low, high, depth)
         offset = 0
-        for _ in range(depth):
-            node = path[-1]
-            if node >= 0x8000:
-                break
-            child, remaining = _static_hull_prefix(packed, planes, node, 2, low, high, owner_mask=6)
-            if remaining == 2:
-                break
-            front, back = unpack_from("<2H", packed, node + 2)
-            if front == back:
-                break
-            path.append(child)
-        else:
-            offset = paths.setdefault(tuple(path), 2 * (len(paths) + 1))
+        if len(path) == depth + 1:
+            offset = paths.setdefault(path, 2 * (len(paths) + 1))
             if offset > 255:
                 raise ValueError("point-hull cell path exceeds byte offsets")
         cells.append(offset)
+
+    prefix = "PLAYABLE_SHOT_PAIR_"
+    intervals = dict(X_MIN=-3, X_MAX=4, Y_MIN=-3, Y_MAX=6, Z_MIN=-1, Z_MAX=1,
+                     Y_SPLIT=-1, X_MIN_LOW_Y=-2, Z_SPLIT=0, X_MAX_HIGH_Z=3)
+    if depth == 19 and len(paths) == 1:
+        b = intervals
+        expected = bytes(
+            2 * (b["Y_MIN"] <= y < b["Y_MAX"] and b["Z_MIN"] <= z < b["Z_MAX"]
+                 and (b["X_MIN_LOW_Y"] if y < b["Y_SPLIT"] else b["X_MIN"]) <= x
+                 < (b["X_MAX"] if z < b["Z_SPLIT"] else b["X_MAX_HIGH_Z"]))
+            for y, x, z in product(axes["Y"], axes["X"], axes["Z"])
+        )
+        # Match every cell and require one complete immutable path before
+        # omitting the table. Its bounds align with the high coordinate byte.
+        if cells == expected:
+            base_path, = paths
+            return b"", {
+                prefix + "INTERVAL_NODE": base_path[-1],
+                prefix + "VISITS": visits - depth,
+                **{prefix + "INTERVAL_" + bound: value * width for bound, value in intervals.items()},
+                **_shot_pair_deep_interval(packed, planes, base_path, visits, width, intervals),
+            }
 
     # Zero names the fallback. A successful cell carries its destination's
     # byte offset directly so the CPU needs only two byte reads and a compare.
     nodes = (root, *(path[-1] for path in paths))
     payload = bytes(cells) + pack(f"<{len(nodes)}H", *nodes)
-    prefix = "PLAYABLE_SHOT_PAIR_"
     return payload, {
         **{prefix + f"{axis}_MIN": bounds.start & 0xffff for axis, bounds in axes.items()},
         **{prefix + f"{axis}_CELLS": len(bounds) for axis, bounds in axes.items()},
         prefix + "CELL_BYTES": len(cells),
         prefix + "VISITS": visits - depth,
         prefix + "BYTES": len(payload),
+    }
+
+
+def _shot_pair_path(packed, planes, root, low, high, depth):
+    nodes = [root]
+    for _ in range(depth):
+        node = nodes[-1]
+        if node >= 0x8000:
+            break
+        child, remaining = _static_hull_prefix(packed, planes, node, 2, low, high, owner_mask=6)
+        if remaining == 2:
+            break
+        front, back = unpack_from("<2H", packed, node + 2)
+        if front == back:
+            break
+        nodes.append(child)
+    return tuple(nodes)
+
+
+def _shot_pair_deep_interval(packed, planes, base_path, visits, width, intervals):
+    """Certify a smaller box inside the authored 19-node region."""
+    # The parent guard already checks the Y minimum and both Z limits.
+    low = (-2 * width, intervals["Y_MIN"] * width, intervals["Z_MIN"] * width)
+    high = (2 * width - 1, width - 1, intervals["Z_MAX"] * width - 1)
+    depth = 29
+    if visits <= depth:
+        return {}
+    path = _shot_pair_path(packed, planes, base_path[0], low, high, depth)
+    if len(path) != depth + 1 or path[:len(base_path)] != base_path:
+        return {}
+
+    def reverse_high(value):
+        return ((value & 0xffff) ^ 0x7fff) >> 8
+
+    return {
+        "PLAYABLE_SHOT_PAIR_DEEP_NODE": path[-1],
+        "PLAYABLE_SHOT_PAIR_DEEP_VISITS": visits - depth,
+        "PLAYABLE_SHOT_PAIR_DEEP_X_FROM_MIN": reverse_high(high[0]),
+        "PLAYABLE_SHOT_PAIR_DEEP_X_TO_LIMIT": reverse_high(low[0]) + 1,
+        "PLAYABLE_SHOT_PAIR_DEEP_Y_FROM_MIN": reverse_high(high[1]),
     }
 
 
@@ -744,13 +824,64 @@ def _e1m2_mover_plane_table(payload, meta, gameplay, fraction):
 
 def prepare_inline_walk_hull(example, *, check=False):
     data = example / "Data"
+    meta = json.loads((data / "QuakeBSPWalkHull.json").read_bytes())
+    outputs = None
+    if meta["schema"] == "quake-e1m1-walk-hull-v1" and meta.get("exitMoverModels"):
+        gameplay = json.loads((data / "QuakeBSPQuakeCGameplay.json").read_bytes())
+        machinery = gameplay.get("stockExitMachinery") or {}
+        shot = json.loads((data / "QuakeBSPShotHull.json").read_bytes())
+        if machinery.get("secretDoors") and "silverKey" not in machinery and shot.get("exitMoverModels"):
+            outputs = _cached_e1m1_hulls(data, Workspace.discover().root)
+    if outputs is None:
+        outputs = _derive_inline_walk_hull_outputs(data)
+    _write_derived_hulls(data, outputs, check)
+
+
+def _cached_e1m1_hulls(data, workspace):
+    inputs = {name: (data / name).read_bytes() for name in E1M1_HULL_INPUTS}
+    # Keep visibility and other renderer changes out of the collision proof.
+    # The producer sees only these fields, so new dependencies fail closed.
+    metadata = json.loads(inputs["QuakeBSPMetadata.json"])
+    world = metadata["world"]
+    inputs["QuakeBSPMetadata.json"] = json.dumps({
+        "source": {"bsp_sha256": metadata["source"]["bsp_sha256"]},
+        "world": {"quantization": {"origin": world["quantization"]["origin"]},
+                  "source_bounds": world["source_bounds"]},
+    }, sort_keys=True).encode()
+    identity = {
+        "schema": "quake-e1m1-derived-hulls-v2",
+        "python": list(version_info[:3]),
+        "inputs": {name: sha256(payload).hexdigest() for name, payload in inputs.items()},
+        "generator": code_identity([Path(__file__)], workspace / "tools"),
+    }
+
+    def produce(folder):
+        # Derive from the same input bytes used for the key even if staging changes.
+        with TemporaryDirectory(prefix="quake-hull-") as temporary:
+            snapshot = Path(temporary)
+            for name, payload in inputs.items():
+                (snapshot / name).write_bytes(payload)
+            outputs = _derive_inline_walk_hull_outputs(snapshot)
+        if outputs.keys() != E1M1_HULL_OUTPUTS:
+            raise ValueError("unexpected E1M1 collision proof outputs")
+        _write_derived_hulls(folder, outputs, False)
+
+    cache = CaptureCache(primary_checkout(workspace) / "tmp/cache/quake-playable-hulls")
+    result = cache.get_or_create(identity, produce)
+    folder = result["directory"]
+    if {path.name for path in folder.iterdir()} != E1M1_HULL_OUTPUTS:
+        raise ValueError("incomplete E1M1 collision proof cache entry")
+    return {name: (folder / name).read_bytes() for name in sorted(E1M1_HULL_OUTPUTS)}
+
+
+def _derive_inline_walk_hull_outputs(data):
     payload = (data / "QuakeBSPWalkHull.bin").read_bytes()
     meta = json.loads((data / "QuakeBSPWalkHull.json").read_bytes())
     gameplay = {}
     if meta.get("axialMoverModels") or meta.get("exitMoverModels"):
         gameplay = json.loads((data / "QuakeBSPQuakeCGameplay.json").read_bytes())
     exit_machinery = gameplay.get("stockExitMachinery") or {}
-    e1m2_movers = "silverKey" in exit_machinery
+    e1m2_movers = "silverKey" in exit_machinery and "platforms" not in exit_machinery
     secret_doors = exit_machinery.get("secretDoors")
     shot_source = data / "QuakeBSPShotHull.bin"
     shot_size = shot_source.stat().st_size
@@ -770,6 +901,16 @@ def prepare_inline_walk_hull(example, *, check=False):
         payload, meta, shot_size=shot_size, secret_doors=secret_doors)
     if "PLAYABLE_WALK_HULL_EXIT_GUARD" in constants:
         walk, constants = order_e1m1_walk_axes(walk, constants, meta)
+        brush_constants = integer_definitions((data / "QuakeBSPBrushAssets.i").read_text(encoding="ascii"))
+        table, budget, stack = build_walk_tail(payload, meta, brush_constants, gameplay)
+        outputs["PlayableWalkTail.bin"] = table
+        outputs["PlayableGruntFloor.bin"] = build_floor_table(payload, meta, brush_constants, gameplay)
+        constants.update(PLAYABLE_E1M1_WALK_TAIL_BYTES=len(table),
+                         PLAYABLE_E1M1_WALK_TAIL_DEBT=budget,
+                         PLAYABLE_E1M1_WALK_TAIL_STACK=stack)
+        walk, rows = inline_e1m1_moving_ranks(walk, constants, fraction_bits=meta["positionFractionBits"])
+        outputs["PlayableWalkMovingRanks.bin"] = rows
+        constants["PLAYABLE_WALK_MOVING_RANK_BYTES"] = len(rows)
     outputs["PlayableWalkHull.bin"] = walk
     if shot_constants is not None:
         if shot_meta.get("exitMoverModels"):
@@ -778,6 +919,13 @@ def prepare_inline_walk_hull(example, *, check=False):
             if point_mover_tail:
                 brush_constants = integer_definitions((data / "QuakeBSPBrushAssets.i").read_text(encoding="ascii"))
                 mover_inputs = (shot_payload, brush_constants, gameplay)
+                from snes_tooling.quake.quake_point_prefix_certificate import RUNTIME_RESERVE, build_prefix_boxes
+
+                prefix_boxes, box_count = build_prefix_boxes(
+                    shot_payload, shot_meta, brush_constants, gameplay, geometry)
+                outputs["PlayableShotMoverPrefixes.bin"] = prefix_boxes
+                constants["PLAYABLE_SHOT_MOVER_PREFIX_BOXES"] = box_count
+                constants["PLAYABLE_SHOT_MOVER_PREFIX_RESERVE"] = RUNTIME_RESERVE
             grid, resume_constants = _shot_resume_grid(
                 outputs["PlayableShotHull.bin"], shot_constants, geometry, shot_meta,
                 mover_tail_inputs=mover_inputs)
@@ -797,7 +945,7 @@ def prepare_inline_walk_hull(example, *, check=False):
             shot, shot_constants, bounds, directory_size = inline_e1m1_shot_bounds(shot, shot_constants)
             outputs["PlayableShotHull.bin"] = shot
             outputs["PlayableShotObliqueBounds.bin"] = bounds
-            shot, rows = inline_e1m1_shot_moving_ranks(shot, shot_constants)
+            shot, rows = inline_e1m1_moving_ranks(shot, shot_constants, fraction_bits=shot_meta["positionFractionBits"])
             outputs["PlayableShotHull.bin"] = shot
             outputs["PlayableShotMovingRanks.bin"] = rows
             pair, pair_constants = _shot_pair_resume(shot, shot_constants,
@@ -827,7 +975,7 @@ def prepare_inline_walk_hull(example, *, check=False):
             sizes[f"QC_E1M2_Q{fraction}_BYTES"] = size
         outputs["PlayableE1M2MoverPlanes.i"] = "".join(
             f"{name} = {value}\n" for name, value in sizes.items()).encode("ascii")
-    _write_derived_hulls(data, outputs, check)
+    return outputs
 
 
 def prepare_compact_point_hull(example, *, check=False):

@@ -28,6 +28,8 @@ PacketPrepareFaceCameraAxis:
 .if .defined(PLAYABLE_PACKET_VIEW_REUSE) && (BSP_RENDER_SCALE = 2)
         GSU_ABSOLUTE_GOTO PacketInvalidateViewCache
 .else
+        sub     R0
+        sm      (GSU_PACKET_VIEW_CACHE_VALID_OFFSET), R0
         GSU_ABSOLUTE_GOTO PacketScanLoadByte
 .endif
 
@@ -36,4 +38,3 @@ PacketGeneralFacePlaneDot:
         GSU_SET_ROM_BUFFER_ADDRESS R4
 .include "quake/PacketFacePlaneDot.i"
         ret
-        nop

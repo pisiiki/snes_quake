@@ -1,0 +1,643 @@
+; Native continuation derived from the T1261 regional solver. The caller
+; supplies live mover geometry and the original entry interval/stack.
+; Return status/lo/hi/enter/stack bytes/visits/native frontier in R0--R6.
+; A pending record contains next packed node, debt, original node, lo, hi,
+; and the oriented original plane. S-CPU continuation consumes the last four.
+.export Fx3RegionSweep, Fx3RegionStop, Fx3RegionVisit
+
+.ifndef FX3_MOVER_EMPTY_DEBT
+; The isolated stock E1M1 fixture uses the same original guard contract.
+FX3_MOVER_EMPTY_DEBT = 256
+FX3_MOVER_SECRET_DEPTH = 239-42
+FX3_MOVER_SECRET_FIRST = 303
+FX3_MOVER_SECRET_REPEAT = 31
+.endif
+
+Fx3RegionSweep:
+.if .defined(FX3_MOVER_USE_CACHE)
+        ; Reuse the hot entry/axis paths across visits in this one job.
+        ; Restoring PBR invalidates the lines before the next owner runs.
+        cache
+.endif
+ .if FX3_MOVER_DATA_BANK = 0
+        GSU_RAMBANK0
+ .else
+        ibt     R0, #FX3_MOVER_DATA_BANK
+        ramb
+ .endif
+.if .defined(FX3_MOVER_COMPACT_ROM)
+        ibt     R0, #FX3_MOVER_BANK
+        romb
+        iwt     R10, #FX3_MOVER_ROWS
+        move    R3, #0
+        move    R7, #0
+.else
+        iwt     R10, #FX3_REGION_IMAGE
+        lm      R0, (FX3_REGION_ROOT_CHOICE)
+        add     R10
+        movew   R3, (R0)
+        inc     R0
+        inc     R0
+        movew   R7, (R0)              ; Pruned root visits.
+.endif
+        lm      R5, (FX3_REGION_START_VISITS)
+        lm      R8, (FX3_REGION_START_LO)
+        lm      R9, (FX3_REGION_START_HI)
+        lm      R12, (FX3_REGION_START_STACK)
+        lm      R1, (FX3_REGION_START_ENTER)
+        sm      (FX3_REGION_ENTER), R1
+        move    R1, R7
+
+Fx3RegionCharge:
+        with    R5
+        sub     R1
+        bcc     :+
+        nop
+        bne     Fx3RegionVisit
+        nop
+:
+        GSU_ABSOLUTE_GOTO Fx3RegionAbort
+
+Fx3RegionVisit:
+        iwt     R1, #FX3_REGION_MOVER_NODE
+        from    R3
+        cmp     R1
+        bne     :+
+        nop
+        GSU_ABSOLUTE_GOTO Fx3RegionMover
+:
+        dec     R5
+        bne     :+
+        nop
+        GSU_ABSOLUTE_GOTO Fx3RegionAbort
+:
+        moves   R3, R3
+        bpl     Fx3RegionNode
+        nop
+        iwt     R1, #FX3_REGION_SOLID_NODE
+        from    R3
+        cmp     R1
+        bne     :+
+        nop
+        GSU_ABSOLUTE_GOTO Fx3RegionImpact
+:
+        iwt     R1, #FX3_REGION_EMPTY_NODE
+        from    R3
+        cmp     R1
+        beq     :+
+        nop
+        GSU_ABSOLUTE_GOTO Fx3RegionAbort
+:
+        GSU_ABSOLUTE_GOTO Fx3RegionEmpty
+
+.macro FX3_REGION_READ_NODE offset, destination
+  .if .defined(FX3_MOVER_COMPACT_ROM)
+    .if offset = 0
+        lm      destination, (FX3_MOVER_FRONT)
+    .elseif offset = 2
+        lm      destination, (FX3_MOVER_BACK)
+    .elseif offset = 4
+        lm      destination, (FX3_MOVER_SEMANTIC)
+    .elseif offset = 6
+        lm      destination, (FX3_MOVER_PARAM)
+    .else
+        move    destination, #0
+    .endif
+  .else
+        from    R3
+        add     R10
+  .if offset
+        add     #offset
+  .endif
+        movew   destination, (R0)
+  .endif
+.endmacro
+
+.macro FX3_REGION_EDGE child, debt, child_word, debt_word
+        FX3_REGION_READ_NODE child, R7
+        sm      (child_word), R7
+        FX3_REGION_READ_NODE debt, R7
+        sm      (debt_word), R7
+.endmacro
+
+Fx3RegionNode:
+.if .defined(FX3_MOVER_COMPACT_ROM)
+        ; Inline compact ROM decode directly inside Fx3RegionSweep's 512B cache
+        ; window so every visited node runs cached instead of uncached ROM.
+FX3_MOVER_DECODE_PHASE .set 1
+.include "quake/Fx3MoverTailDecode.i"
+Fx3RegionClassifyNode:
+.else
+        FX3_REGION_READ_NODE 4, R0
+.endif
+        iwt     R1, #$FFFF
+        cmp     R1
+        bne     :+
+        nop
+        GSU_ABSOLUTE_GOTO Fx3RegionExitGuard
+:
+        sm      (FX3_REGION_PLANE), R0
+        iwt     R1, #$6000
+        cmp     R1
+        bcs     Fx3RegionAxial
+        nop
+        GSU_ABSOLUTE_GOTO Fx3RegionOblique
+
+Fx3RegionAxial:
+        ; Reverse-biased threshold stores distance XOR $7FFF.
+        moves   R0, R0
+        bpl     Fx3RegionAxialX
+        nop
+        iwt     R1, #$A000
+        cmp     R1
+        bcc     Fx3RegionAxialY
+        nop
+        lm      R1, (FX3_REGION_FROM+4)
+        lm      R2, (FX3_REGION_TO+4)
+        bra     Fx3RegionAxialDistance
+        nop
+Fx3RegionAxialY:
+        lm      R1, (FX3_REGION_FROM+2)
+        lm      R2, (FX3_REGION_TO+2)
+        bra     Fx3RegionAxialDistance
+        nop
+Fx3RegionAxialX:
+        lm      R1, (FX3_REGION_FROM)
+        lm      R2, (FX3_REGION_TO)
+Fx3RegionAxialDistance:
+        FX3_REGION_READ_NODE 6, R7
+        iwt     R6, #$8000
+        with    R1
+        xor     R6
+        with    R2
+        xor     R6
+        with    R7
+        not
+        from    R1
+        cmp     R7
+        bcc     Fx3RegionAxialStartBack
+        nop
+        from    R2
+        cmp     R7
+        bcc     Fx3RegionAxialSplit
+        nop
+        bra     Fx3RegionFront
+        nop
+Fx3RegionAxialStartBack:
+        from    R2
+        cmp     R7
+        bcs     Fx3RegionAxialSplit
+        nop
+        bra     Fx3RegionBack
+        nop
+Fx3RegionAxialSplit:
+        ; Biased endpoint differences are signed 17-bit values. Preserve
+        ; the high sign word so the quotient agrees across the word boundary.
+        move    R6, #0
+        with    R1
+        sub     R7
+        from    R6
+        to      R13
+        sbc     R6
+        sm      (FX3_REGION_D0), R1
+        sm      (FX3_REGION_D0+2), R13
+        with    R2
+        sub     R7
+        from    R6
+        to      R13
+        sbc     R6
+        sm      (FX3_REGION_D1), R2
+        sm      (FX3_REGION_D1+2), R13
+        GSU_ABSOLUTE_GOTO Fx3RegionSplit
+
+Fx3RegionFront:
+.if .defined(FX3_MOVER_COMPACT_ROM)
+        lm      R3, (FX3_MOVER_FRONT)
+        GSU_ABSOLUTE_GOTO Fx3RegionVisit
+.else
+        FX3_REGION_READ_NODE 8, R1
+        FX3_REGION_READ_NODE 0, R3
+        GSU_ABSOLUTE_GOTO Fx3RegionCharge
+.endif
+Fx3RegionBack:
+.if .defined(FX3_MOVER_COMPACT_ROM)
+        lm      R3, (FX3_MOVER_BACK)
+        GSU_ABSOLUTE_GOTO Fx3RegionVisit
+.else
+        FX3_REGION_READ_NODE 10, R1
+        FX3_REGION_READ_NODE 2, R3
+        GSU_ABSOLUTE_GOTO Fx3RegionCharge
+.endif
+
+Fx3RegionRatioBegin:
+        ibt     R0, #0
+        ibt     R4, #12
+Fx3RegionRatioDigit:
+        add     R0
+        with    R1
+        add     R1
+        with    R2
+        adc     R2
+        from    R1
+        cmp     R6
+        from    R2
+        to      R13
+        sbc     R7
+        bcc     Fx3RegionRatioKeep
+        nop
+        with    R1
+        sub     R6
+        move    R2, R13
+        inc     R0
+Fx3RegionRatioKeep:
+        dec     R4
+        bne     Fx3RegionRatioDigit
+        nop
+        GSU_ABSOLUTE_GOTO Fx3RegionInterval
+
+.if .defined(FX3_MOVER_COMPACT_ROM)
+.if .defined(FX3_MOVER_USE_CACHE)
+Fx3RegionHotCacheEnd:
+.assert Fx3RegionHotCacheEnd - Fx3RegionSweep <= 512, error, "Fx3RegionSweep hot decode+axial+ratio escaped 512B cache window"
+.endif
+FX3_MOVER_DECODE_PHASE .set 2
+.include "quake/Fx3MoverTailDecode.i"
+.endif
+
+; Exact signed two-axis distance in R4:R0. LMULT produces the low word
+; in R4 and uses R6 as one signed factor. None of these paths changes the
+; current node, interval, remaining visit budget or far-stack pointer.
+.macro FX3_REGION_DISTANCE_AT first_axis, second_axis, endpoint, output
+        lm      R6, (FX3_REGION_COEFF_A)
+        lm      R0, (endpoint+first_axis)
+        lmult
+        move    R1, R4
+        move    R2, R0
+        lm      R6, (FX3_REGION_COEFF_B)
+        lm      R0, (endpoint+second_axis)
+        lmult
+        with    R4
+        add     R1
+        adc     R2
+        lm      R1, (FX3_REGION_DISTANCE)
+        lm      R2, (FX3_REGION_DISTANCE+2)
+        with    R4
+        sub     R1
+        sbc     R2
+        sm      (output), R4
+        sm      (output+2), R0
+.endmacro
+
+.macro FX3_REGION_OBLIQUE first_axis, second_axis
+        FX3_REGION_DISTANCE_AT first_axis, second_axis, FX3_REGION_FROM, FX3_REGION_D0
+        FX3_REGION_DISTANCE_AT first_axis, second_axis, FX3_REGION_TO, FX3_REGION_D1
+        GSU_ABSOLUTE_GOTO Fx3RegionClassify
+.endmacro
+
+Fx3RegionClassify:
+        lm      R2, (FX3_REGION_D0+2)
+        xor     R2
+        bmi     Fx3RegionSplit
+        nop
+        moves   R2, R2
+        bmi     :+
+        nop
+        GSU_ABSOLUTE_GOTO Fx3RegionFront
+:       GSU_ABSOLUTE_GOTO Fx3RegionBack
+
+Fx3RegionSplit:
+.if .defined(FX3_MOVER_COMPACT_ROM)
+        GSU_ABSOLUTE_GOTO Fx3MoverOriginalChildren
+Fx3RegionSplitWithOriginals:
+.else
+        ; (node - 16) / 2 = 6*i. Each continuation records the original
+        ; pair of children and the entering-plane token.
+        iwt     R1, #FX3_REGION_HEADER_BYTES
+        from    R3
+        sub     R1
+        lsr
+        lm      R1, (FX3_REGION_CONT)
+        add     R1
+        movew   R7, (R0)
+        sm      (FX3_REGION_FRONT_CPU), R7
+        inc     R0
+        inc     R0
+        movew   R7, (R0)
+        sm      (FX3_REGION_BACK_CPU), R7
+        inc     R0
+        inc     R0
+        movew   R7, (R0)
+        sm      (FX3_REGION_PLANE), R7
+.endif
+        lm      R2, (FX3_REGION_D0+2)
+        moves   R2, R2
+        bmi     Fx3RegionSplitBack
+        nop
+        FX3_REGION_EDGE 0, 8, FX3_REGION_NEAR, FX3_REGION_NEAR_DEBT
+        FX3_REGION_EDGE 2, 10, FX3_REGION_FAR, FX3_REGION_FAR_DEBT
+        lm      R7, (FX3_REGION_BACK_CPU)
+        sm      (FX3_REGION_FAR_CPU), R7
+        move    R13, #0
+        lm      R6, (FX3_REGION_D1)
+        lm      R7, (FX3_REGION_D1+2)
+        from    R13
+        to      R6
+        sub     R6
+        from    R13
+        to      R7
+        sbc     R7
+        lm      R1, (FX3_REGION_D0)
+        bra     Fx3RegionRatio
+        nop
+Fx3RegionSplitBack:
+        FX3_REGION_EDGE 2, 10, FX3_REGION_NEAR, FX3_REGION_NEAR_DEBT
+        FX3_REGION_EDGE 0, 8, FX3_REGION_FAR, FX3_REGION_FAR_DEBT
+        lm      R7, (FX3_REGION_FRONT_CPU)
+        sm      (FX3_REGION_FAR_CPU), R7
+        lm      R2, (FX3_REGION_D0+2)
+        lm      R0, (FX3_REGION_PLANE)
+        inc     R0
+        sm      (FX3_REGION_PLANE), R0
+        move    R13, #0
+        lm      R1, (FX3_REGION_D0)
+        from    R13
+        to      R1
+        sub     R1
+        from    R13
+        to      R2
+        sbc     R2
+        lm      R6, (FX3_REGION_D1)
+        lm      R7, (FX3_REGION_D1+2)
+
+Fx3RegionRatio:
+        ; Unsigned n/(n+other), with an inclusive 1.0 and a floor Q12
+        ; quotient. The static E1M1 pack bounds the two-axis product sum,
+        ; so doubling a remainder fits the full two-word accumulator.
+        with    R6
+        add     R1
+        with    R7
+        adc     R2
+        from    R6
+        cmp     R1
+        bne     :+
+        nop
+        from    R7
+        cmp     R2
+        bne     :+
+        nop
+        iwt     R0, #FX3_REGION_Q12_ONE
+        bra     Fx3RegionInterval
+        nop
+:       GSU_ABSOLUTE_GOTO Fx3RegionRatioBegin
+
+Fx3RegionInterval:
+        cmp     R8
+        bcc     Fx3RegionTakeFar
+        nop
+        beq     Fx3RegionFarBoundary
+        nop
+        cmp     R9
+        bcc     Fx3RegionPush
+        nop
+        beq     Fx3RegionPush
+        nop
+Fx3RegionTakeNear:
+        lm      R3, (FX3_REGION_NEAR)
+        lm      R1, (FX3_REGION_NEAR_DEBT)
+        GSU_ABSOLUTE_GOTO Fx3RegionCharge
+Fx3RegionFarBoundary:
+        lm      R1, (FX3_REGION_PLANE)
+        sm      (FX3_REGION_ENTER), R1
+Fx3RegionTakeFar:
+        lm      R3, (FX3_REGION_FAR)
+        lm      R1, (FX3_REGION_FAR_DEBT)
+        GSU_ABSOLUTE_GOTO Fx3RegionCharge
+Fx3RegionPush:
+        lm      R1, (FX3_REGION_STACK_LIMIT)
+        from    R12
+        cmp     R1
+        bcc     :+
+        nop
+        GSU_ABSOLUTE_GOTO Fx3RegionAbort
+:
+        move    R7, R12
+        lm      R1, (FX3_REGION_FAR)
+        movew   (R7), R1
+        with    R7
+        add     #2
+        lm      R1, (FX3_REGION_FAR_DEBT)
+        movew   (R7), R1
+        with    R7
+        add     #2
+        lm      R1, (FX3_REGION_FAR_CPU)
+        movew   (R7), R1
+        with    R7
+        add     #2
+        movew   (R7), R0
+        with    R7
+        add     #2
+        movew   (R7), R9
+        with    R7
+        add     #2
+        lm      R1, (FX3_REGION_PLANE)
+        movew   (R7), R1
+        with    R7
+        add     #2
+        move    R12, R7
+        move    R9, R0
+        bra     Fx3RegionTakeNear
+        nop
+
+Fx3RegionExitGuard:
+        ; The packed synthetic node refunds its own visit. Flags describe
+        ; only current geometry; stack and remaining debt are still live.
+        inc     R5
+        lm      R0, (FX3_REGION_GUARD_FLAGS)
+        and     #1
+        beq     Fx3RegionGuardExit
+        nop
+        iwt     R1, #FX3_REGION_PENDING
+        from    R12
+        cmp     R1
+        bne     Fx3RegionGuardExit
+        nop
+        iwt     R1, #FX3_MOVER_EMPTY_DEBT+2
+        from    R5
+        cmp     R1
+        bcc     Fx3RegionGuardExit
+        nop
+        iwt     R1, #FX3_MOVER_EMPTY_DEBT
+        with    R5
+        sub     R1
+        bra     Fx3RegionGuardEmpty
+        nop
+Fx3RegionGuardExit:
+        lm      R0, (FX3_REGION_GUARD_FLAGS)
+        and     #2
+        beq     :+
+        nop
+        GSU_ABSOLUTE_GOTO Fx3RegionFront
+:
+        lm      R0, (FX3_REGION_GUARD_FLAGS)
+        and     #4
+        beq     Fx3RegionGuardBack
+        nop
+        iwt     R1, #FX3_REGION_PENDING+FX3_MOVER_SECRET_DEPTH*12+1
+        from    R12
+        cmp     R1
+        bcs     Fx3RegionGuardBack
+        nop
+        lm      R0, (FX3_REGION_SECRET_STATE)
+        moves   R0, R0
+        bmi     Fx3RegionGuardBack
+        nop
+        beq     Fx3RegionSecretFirst
+        nop
+        iwt     R1, #FX3_MOVER_SECRET_REPEAT
+        bra     Fx3RegionSecretCharge
+        nop
+Fx3RegionSecretFirst:
+        ibt     R0, #1
+        sm      (FX3_REGION_SECRET_STATE), R0
+        iwt     R1, #FX3_MOVER_SECRET_FIRST
+Fx3RegionSecretCharge:
+        with    R5
+        sub     R1
+        bcc     :+
+        nop
+        bne     Fx3RegionGuardEmpty
+        nop
+:
+        GSU_ABSOLUTE_GOTO Fx3RegionAbort
+Fx3RegionGuardBack:
+        GSU_ABSOLUTE_GOTO Fx3RegionBack
+Fx3RegionGuardEmpty:
+        iwt     R3, #FX3_REGION_EMPTY_NODE
+        GSU_ABSOLUTE_GOTO Fx3RegionVisit
+
+Fx3RegionEmpty:
+        iwt     R1, #FX3_REGION_PENDING
+        from    R12
+        cmp     R1
+        beq     Fx3RegionClear
+        nop
+        from    R12
+        to      R7
+        sub     #12
+        movew   R3, (R7)
+        iwt     R1, #FX3_REGION_MOVER_NODE
+        from    R3
+        cmp     R1
+        bne     :+
+        nop
+        from    R7
+        add     #4
+        movew   R1, (R0)
+        sm      (FX3_REGION_FRONTIER), R1
+        ibt     R13, #FX3_REGION_CONTINUE
+        bra     Fx3RegionPublish
+        nop
+:
+        move    R12, R7
+        with    R7
+        add     #2
+        movew   R11, (R7)
+        with    R7
+        add     #4
+        movew   R8, (R7)
+        with    R7
+        add     #2
+        movew   R9, (R7)
+        with    R7
+        add     #2
+        movew   R1, (R7)
+        sm      (FX3_REGION_ENTER), R1
+        move    R1, R11
+        GSU_ABSOLUTE_GOTO Fx3RegionCharge
+
+Fx3RegionClear:
+        ibt     R13, #FX3_REGION_CLEAR
+        sm      (FX3_REGION_FRONTIER), R3
+        bra     Fx3RegionPublish
+        nop
+Fx3RegionAbort:
+        ibt     R13, #FX3_REGION_FALLBACK
+        bra     Fx3RegionPublish
+        nop
+Fx3RegionImpact:
+        ibt     R13, #FX3_REGION_IMPACT
+        sm      (FX3_REGION_FRONTIER), R3
+        bra     Fx3RegionPublish
+        nop
+Fx3RegionMover:
+        ibt     R13, #FX3_REGION_CONTINUE
+Fx3RegionPublish:
+.if .defined(FX3_MOVER_COMPACT_ROM)
+        lm      R0, (FX3_MOVER_ROM_BANK)
+        romb
+.endif
+        lm      R3, (FX3_REGION_ENTER)
+        lm      R6, (FX3_REGION_FRONTIER)
+        iwt     R1, #FX3_REGION_PENDING
+        from    R12
+        to      R4
+        sub     R1
+        lm      R0, (FX3_REGION_RAM_BANK)
+        ramb
+        move    R0, R13
+        move    R1, R8
+        move    R2, R9
+Fx3RegionStop:
+        stop
+        nop
+
+; Cold oblique plane evaluation kept outside the 512B hot axial+decode window.
+Fx3RegionOblique:
+        move    R7, R0
+.if !.defined(FX3_MOVER_COMPACT_ROM)
+        FX3_REGION_READ_NODE 6, R0
+        add     R10
+        movew   R1, (R0)
+        sm      (FX3_REGION_COEFF_A), R1
+        inc     R0
+        inc     R0
+        movew   R1, (R0)
+        sm      (FX3_REGION_COEFF_B), R1
+        inc     R0
+        inc     R0
+        movew   R1, (R0)
+        sm      (FX3_REGION_DISTANCE), R1
+        inc     R0
+        inc     R0
+        movew   R1, (R0)
+        sm      (FX3_REGION_DISTANCE+2), R1
+.endif
+        iwt     R1, #$4000
+        from    R7
+        cmp     R1
+        bcc     :+
+        nop
+        GSU_ABSOLUTE_GOTO Fx3RegionObliqueYZ
+:
+        iwt     R1, #$2000
+        from    R7
+        cmp     R1
+        bcc     :+
+        nop
+        GSU_ABSOLUTE_GOTO Fx3RegionObliqueXZ
+:
+        FX3_REGION_OBLIQUE 0, 2
+Fx3RegionObliqueXZ:
+        FX3_REGION_OBLIQUE 0, 4
+Fx3RegionObliqueYZ:
+        FX3_REGION_OBLIQUE 2, 4
+
+.if .defined(FX3_MOVER_COMPACT_ROM)
+FX3_MOVER_DECODE_PHASE .set 3
+.include "quake/Fx3MoverTailDecode.i"
+.endif
+
+.delmacro FX3_REGION_EDGE
+.delmacro FX3_REGION_READ_NODE
+.delmacro FX3_REGION_DISTANCE_AT
+.delmacro FX3_REGION_OBLIQUE

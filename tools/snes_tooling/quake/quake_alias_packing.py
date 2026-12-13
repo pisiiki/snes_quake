@@ -32,8 +32,9 @@ class HalfbankPacker:
         *,
         max_chunks: int = MAX_PHYSICAL_HALFBANKS,
         physical_halfbanks: tuple[int, ...] = STORAGE_PHYSICAL_HALFBANKS,
+        chunk_payload_bytes: int = HALFBANK_BYTES,
     ) -> None:
-        if not 0 <= reserved_bytes <= HALFBANK_BYTES:
+        if not 0 <= reserved_bytes <= chunk_payload_bytes <= HALFBANK_BYTES or chunk_payload_bytes == 0:
             raise ValueError("invalid first-halfbank reservation")
         if not 1 <= max_chunks <= len(physical_halfbanks):
             raise ValueError("invalid alias halfbank limit")
@@ -44,6 +45,7 @@ class HalfbankPacker:
         self.payload_bytes = 0
         self.max_chunks = max_chunks
         self.physical_halfbanks = physical_halfbanks
+        self.chunk_payload_bytes = chunk_payload_bytes
 
     def location(self, chunk: int, offset: int) -> Location:
         bank, address = gsu_location(chunk, offset, physical_halfbanks=self.physical_halfbanks)
@@ -52,12 +54,12 @@ class HalfbankPacker:
     def place(self, payload: bytes, *, alignment: int = 1) -> Location:
         if not payload:
             raise ValueError("cannot place an empty alias asset block")
-        if len(payload) > HALFBANK_BYTES:
-            raise ValueError("alias asset block crosses a 32 KiB halfbank")
+        if len(payload) > self.chunk_payload_bytes:
+            raise ValueError("alias asset block crosses its halfbank payload window")
         if alignment <= 0 or alignment & (alignment - 1):
             raise ValueError("alias asset alignment must be a positive power of two")
         cursor = (self.cursor + alignment - 1) & -alignment
-        if cursor + len(payload) > HALFBANK_BYTES:
+        if cursor + len(payload) > self.chunk_payload_bytes:
             next_chunk = self.chunk + 1
             if next_chunk >= self.max_chunks:
                 raise ValueError(
@@ -90,14 +92,14 @@ class HalfbankPacker:
 
         if not payload:
             raise ValueError("cannot place an empty alias asset block")
-        if len(payload) > HALFBANK_BYTES:
-            raise ValueError("alias asset block crosses a 32 KiB halfbank")
+        if len(payload) > self.chunk_payload_bytes:
+            raise ValueError("alias asset block crosses its halfbank payload window")
         if alignment <= 0 or alignment & (alignment - 1):
             raise ValueError("alias asset alignment must be a positive power of two")
         candidates: list[tuple[int, int, int]] = []
         for chunk, tail in enumerate(self.cursors):
             cursor = (tail + alignment - 1) & -alignment
-            remaining = HALFBANK_BYTES - cursor - len(payload)
+            remaining = self.chunk_payload_bytes - cursor - len(payload)
             if remaining >= 0:
                 candidates.append((remaining, chunk, cursor))
         if not candidates:

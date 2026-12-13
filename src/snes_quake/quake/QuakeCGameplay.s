@@ -92,7 +92,7 @@ QCE1M2SimulationActive: .res 2
 .endif
 QuakeCScratchEnd:
 .if .defined(PLAYABLE_LARGE_DISTANCE_CACHE) || .defined(PLAYABLE_FAST_WALK_PPU_MUL)
-w_ppu_latch_nmi: .res 1                 ; Each PPU product clears its own guard.
+w_ppu_latch_nmi: .res 1                 ; Retain the retry guard's DP slot in every layout.
 .endif
 .ifdef PLAYABLE_LARGE_DISTANCE_CACHE
 w_oblique_front_bound: .res 2
@@ -103,6 +103,25 @@ w_oblique_negative_bound: .res 2
 ; The indexed mover paths still use the endpoints in bank $7F.
 w_biased_from_dp: .res 6
 w_biased_to_dp: .res 6
+  .ifdef PLAYABLE_MAP_ID
+; Keep packed point-split thresholds in direct page on relocated E1M1.
+w_axial_span: .res 6
+w_axial_start: .res 6
+WalkAxialQuarter:
+w_axial_quarter: .res 6
+  .endif
+gr_dp_box_x: .res 2
+gr_dp_box_y: .res 2
+gr_dp_box_z: .res 2
+gr_dp_self: .res 2
+gr_dp_clock: .res 2
+gr_dp_sight_x: .res 2
+gr_dp_sight_y: .res 2
+  .ifdef PLAYABLE_MAP_ID
+w_z_cuts: .res 20
+w_z_low: .res 2
+w_z_high: .res 2
+  .endif
 .endif
 
 .segment "EXRAM"
@@ -112,6 +131,9 @@ w_biased_to_dp: .res 6
 QuakeCRamBegin:
 QuakeCGlobals: .res QC_GLOBAL_BYTES
 QuakeCEdicts: .res QC_EDICT_BYTES
+.ifdef QC_START_LAVA_ROOT
+.include "quake/StartHazardState.i"
+.endif
 .ifdef QC_PICKUP_NOTICES
 pickup_notice_rows: .res 8
 pickup_notice_life: .res 8
@@ -161,7 +183,6 @@ hub_warning_gate: .res 2
 hub_warning_events: .res 2
 hub_warning_cooldowns: .res 2*QC_HUB_WARNING_COUNT
 .endif
-.ifdef QC_SECRET_COUNT
 .ifdef QC_INTERMISSION_COUNT
 intermission_phase: .res 2            ; 1 schedules execute_changelevel, 2 shows its results.
 intermission_wait: .res 2
@@ -170,6 +191,10 @@ intermission_walk_cache_mask: .res 2
 intermission_subseconds: .res 2
 intermission_seconds: .res 2
 intermission_camera: .res 2
+.ifdef QC_TERMINAL_EPISODE_EXIT
+intermission_pitch: .res 2
+intermission_cached_scale: .res 2
+.endif
 intermission_kills: .res 2
 intermission_monsters: .res 2
 intermission_digits: .res 34
@@ -179,6 +204,7 @@ intermission_packet: .res 2
 intermission_byte: .res 2
 intermission_slot: .res 2
 .endif
+.ifdef QC_SECRET_COUNT
 quakec_found_secrets: .res 2
 qc_secret_mask: .res 2
 .endif
@@ -205,7 +231,7 @@ QC_WORD walk_drown_cooldown
 QC_WORD walk_drown_damage
 .endif
 QuakeCShellMask: .res 2
-.ifdef QC_CAMPAIGN_ITEMS
+.if .defined(QC_CAMPAIGN_ITEMS) || .defined(QC_START_LAVA_ROOT) || .defined(QC_E1M4_LIFTS)
 quad_msu_pending: .res 2
 .endif
 .if .defined(QC_NAIL_COUNT) || .defined(QC_CAMPAIGN_ITEMS)
@@ -366,6 +392,15 @@ qc_e1m2_mover_q4 = .loword(*)
         .res QC_EXIT_MOVER_COUNT*2
 qc_e1m2_mover_q3 = .loword(*)
         .res QC_EXIT_MOVER_COUNT*2
+.ifdef QC_E1M4_LIFTS
+qc_e1m4_plat_phase: .res 4
+qc_e1m4_plat_age: .res 4
+qc_e1m4_plat_wait: .res 4
+QC_WORD qc_e1m4_plat_slot
+QC_WORD qc_e1m4_plat_next
+QC_WORD qc_e1m4_plat_delta
+QC_WORD qc_e1m4_plat_supported
+.endif
 .endif
 .endif
 quakec_exit_targets: .res 2
@@ -384,6 +419,9 @@ QC_WORD qc_exit_wait
 QC_WORD qc_exit_started
 QC_WORD qc_exit_updated
 QC_WORD qc_exit_age
+.ifdef QC_E1M1_PLATFORM_FIRST
+QC_WORD qc_exit_age_sum
+.endif
 qc_exit_eye = .loword(*)
         .res 6
 .endif
@@ -539,29 +577,8 @@ BuildPlayableTextureTilemap:
 QuakeCProgramBegin:
 .pushseg
 .segment "BSP_QUAKEC_BYTECODE"
-QuakeCCode:
-.ifdef PLAYABLE_E1M1_LINKED_QC_CODE
-        .include "Data/PlayableQuakeCCode.i"
-        .assert * - QuakeCCode = QC_CODE_BYTES, error, "Linked QuakeC records changed size"
-.else
-        .incbin "Data/QuakeBSPQuakeCCode.bin"
-.endif
-.if .defined(QC_DOG_FIRST) || .defined(QC_KNIGHT_ROSTER)
-.segment "BSP_QUAKEC_INIT"
-.endif
-.if .defined(QC_SECRET_DOOR_COUNT) || .defined(QC_CAMPAIGN_ITEMS)
-QuakeCSparseInitial:
-        .incbin "Data/QuakeBSPQuakeCInitSparse.bin"
-QuakeCInitEdicts = * - QC_GRUNT
-        .incbin "Data/QuakeBSPQuakeCEdicts.bin", QC_GRUNT
-.else
-QuakeCInitGlobals:
-        .incbin "Data/QuakeBSPQuakeCGlobals.bin"
-QuakeCInitEdicts:
-        .incbin "Data/QuakeBSPQuakeCEdicts.bin"
-.endif
-QuakeCInitGruntFields:
-        .incbin "Data/QuakeBSPQuakeCGruntFields.bin"
+.include "quake/QuakeCProgram.i"
+.include "quake/QuakeCInitData.i"
 .popseg
 .pushseg
 .if .defined(QC_DOG_FIRST) || .defined(QC_KNIGHT_ROSTER)
@@ -588,6 +605,8 @@ qcn = QuakeCInitRamEnd - QuakeCRamBegin
 .ifdef PLAYABLE_E1M1_WIDE_Q3
 .include "quake/PointWideFraction.s"
 .endif
+
+.include "quake/QuakeCSparseInit.i"
 
 QuakeCInit:
         RW_forced a16i16
@@ -663,20 +682,10 @@ QuakeCInit:
         dex
         bpl     @MoverOffsets
 .endif
-.if .defined(QC_SECRET_DOOR_COUNT) || .defined(QC_CAMPAIGN_ITEMS)
-        ldx     #0
-@Sparse:
-        lda     f:QuakeCSparseInitial,x
-        bmi     @Initialized
-        tay
-        lda     f:QuakeCSparseInitial+2,x
-        sta     a:qcg,y
-        txa
-        clc
-        adc     #4
-        tax
-        bra     @Sparse
-@Initialized:
+.if .defined(PLAYABLE_PACKED_E1M4_INITIAL)
+        jsl     QCE1M4RestoreInitial
+.elseif .defined(QC_SECRET_DOOR_COUNT) || .defined(QC_CAMPAIGN_ITEMS)
+        QC_RESTORE_SPARSE_INITIAL
 .else
         ldx     #QC_GLOBAL_BYTES-2
 @Globals:
@@ -699,7 +708,7 @@ QuakeCInit:
         tax
         lda     f:QuakeSkillSpawnExclusions,x
         sta     a:gr_skill_mask
-.if (.defined(QC_SECRET_DOOR_COUNT) || .defined(QC_CAMPAIGN_ITEMS)) = 0
+.if !(.defined(QC_SECRET_DOOR_COUNT) || .defined(QC_CAMPAIGN_ITEMS) || .defined(PLAYABLE_PACKED_E1M4_INITIAL))
 .ifdef QC_HUB_CLUE_EDICT
         ldx     #QC_EDICT_BYTES-2       ; START also initializes the spare clue actor.
 .else
@@ -712,8 +721,10 @@ QuakeCInit:
         dex
         bpl     @Edicts
 .endif
-        jsr     GruntInitRoster
-.if QC_ENTRANCE_INIT_BYTES > 0
+        jsl     GruntInitRoster
+.ifdef PLAYABLE_PACKED_ENTRANCE_EDICTS
+        .include "quake/QuakeCInitEntrance.i"
+.elseif QC_ENTRANCE_INIT_BYTES > 0
         ldx     #0
 @EntranceEdicts:
         lda     f:QuakeCInitEdicts+QC_ENTRANCE_INIT_OFFSET,x
@@ -794,6 +805,9 @@ QuakeCInit:
 .endif
         lda     #QC_GRUNT_START_YAW
         sta     a:grunt_yaw
+.ifdef QC_START_LAVA_ROOT
+        jsl     StartHazardInit
+.endif
         plb
         rtl
 
@@ -831,6 +845,7 @@ QuakeCInvoke:
         asl
 .endif
         tax
+QuakeCInvokeDescriptor:
         lda     f:QuakeCFunctions,x
 .ifdef PLAYABLE_E1M1_LINKED_BUILTINS
         sec                             ; Match CMP #0 on entry to a script.
@@ -855,6 +870,19 @@ QuakeCInvoke:
         jmp     QuakeCBuiltin
 .endif
 @Function:
+.ifdef PLAYABLE_E1M1_BOUNDED_QC_LOCALS
+        tay                             ; Keep entry PC in Y for empty-frame fast path.
+        lda     f:QuakeCFunctions+4,x
+        beq     @CheckEmptyFrame
+        phy                             ; Entry PC.
+        stx     z:qc_descriptor
+        sta     z:qc_size
+        lda     f:QuakeCFunctions+2,x
+        sta     z:qc_local
+        pha                             ; First local byte.
+        lda     z:qc_size
+@SaveFrameSize:
+.else
         pha                             ; Entry PC.
         stx     z:qc_descriptor
         lda     f:QuakeCFunctions+2,x
@@ -862,12 +890,17 @@ QuakeCInvoke:
         pha                             ; First local byte.
         lda     f:QuakeCFunctions+4,x
         sta     z:qc_size
+.endif
         pha                             ; Saved local byte count.
         clc
         adc     z:qc_stack_top
         cmp     #257
         bcc     :+
         jmp     @StackFault
+.ifdef PLAYABLE_E1M1_BOUNDED_QC_LOCALS
+@CheckEmptyFrame:
+        jmp     @CheckEmptyLocalArguments
+.endif
 :
 .ifdef PLAYABLE_E1M1_LOCAL_COPY_END
         ; Keep the checked end of the frame for the local copy loop.
@@ -1016,6 +1049,9 @@ QuakeCInvoke:
         pla
         dec     z:qc_depth
         rts
+.ifdef PLAYABLE_E1M1_BOUNDED_QC_LOCALS
+        .include "quake/QuakeCEmptyFrame.i"
+.endif
 @StackFault:
         pla
         pla
@@ -1039,6 +1075,14 @@ QuakeCDispatchChecked:
         bcs     QuakeCInvalidEntry
 .endif
 QuakeCDispatch:
+.ifdef PLAYABLE_E1M1_VM_PBR_DISPATCH
+        lda     z:qc_pc
+QuakeCDispatchTarget:
+        ; Taken linked branches already have their checked target in A.
+        dec     z:qc_budget
+        beq     QCNoOpcodeTarget
+        tax
+.else
         dec     z:qc_budget
         beq     QCNoOpcode
         ldx     z:qc_pc
@@ -1060,6 +1104,7 @@ QuakeCDispatch:
         sta     z:qc_c
 .endif
         txa
+.endif
         ; The linker validates every branch and nonterminal successor.
         clc
         adc     #8
@@ -1088,6 +1133,10 @@ QuakeCDispatch:
 .endif
         tax
         jmp     (.loword(QuakeCDispatchTable),x)
+.endif
+.ifdef PLAYABLE_E1M1_VM_PBR_DISPATCH
+QCNoOpcodeTarget:
+        sta     z:qc_pc                 ; Preserve a taken target on exhaustion.
 .endif
 QCNoOpcode:
 .ifdef PLAYABLE_E1M1_LINKED_QC_CODE
@@ -1227,7 +1276,6 @@ QuakeCDispatchTable:
         QC_OPCODE 65, QCOpBitOr
         QC_OPCODE 66, QCOpInventoryAnd
         QC_OPCODE 67, QCOpInventoryOr
-
 .if .defined(QC_ARMOR_COUNT) || .defined(QC_CAMPAIGN_ITEMS)
         QC_OPCODE 68, QCOpArmorSave
 .ifdef QC_GIB_FIRST_ROW
@@ -1251,7 +1299,6 @@ QCOpArmorSave:
         jsl     ArmorSaved
         jmp     QCStoreResult
 .endif
-
 QCOpReturn:
         QC_LOAD_A_X 0
 QCOpReturnCopy:
@@ -1262,31 +1309,58 @@ QCOpReturnCopy:
         lda     a:qcg+4,x
         sta     a:qcg+6
         rts
+.ifdef PLAYABLE_E1M1_LINKED_QC_CODE
+QCOpReturnGlobalZero:
+        ; The first store supplies the second read, and the second store
+        ; supplies the third. Keep the first live value and the original X.
+        ldx     #0
+        lda     a:qcg
+        sta     a:qcg+2
+        sta     a:qcg+4
+        sta     a:qcg+6
+        rts
+.assert ^QCOpReturnGlobalZero = ^QuakeCDispatch, lderror, "Linked QuakeC return escaped dispatch bank"
+.endif
 QCOpCall:
         lda     z:qc_pc
         pha
         QC_LOAD_A_X 0
         lda     a:qcg,x
         jsr     QuakeCInvoke
+QCReturnFromCall:
+.ifdef PLAYABLE_E1M1_VM_PBR_DISPATCH
+        pla
+        ldx     a:.loword(quakec_fault)
+        bne     @ReturnFault
+        jmp     QuakeCDispatchTarget
+@ReturnFault:
+        rts
+.else
         pla
         sta     z:qc_pc
         jmp     QuakeCDispatchChecked
-QCOpIf:
-.ifdef PLAYABLE_E1M1_LINKED_QC_CODE
-        txy                             ; A taken branch needs the raw B operand.
 .endif
+.macro QC_LOAD_BRANCH_CONDITION
+.ifdef PLAYABLE_E1M1_LINKED_QC_CODE
+        ; Keep X on the linked statement so a taken branch can read B.
+        lda     f:QuakeCCode+2,x
+        tay
+        lda     a:qcg,y
+.else
         QC_LOAD_A_X 0
         lda     a:qcg,x
+.endif
+.endmacro
+
+QCOpIf:
+        QC_LOAD_BRANCH_CONDITION
         bne     QCBranch
         jmp     QuakeCDispatch
 QCOpIfNot:
-.ifdef PLAYABLE_E1M1_LINKED_QC_CODE
-        txy
-.endif
-        QC_LOAD_A_X 0
-        lda     a:qcg,x
+        QC_LOAD_BRANCH_CONDITION
         beq     QCBranch
         jmp     QuakeCDispatch
+.delmacro QC_LOAD_BRANCH_CONDITION
 QCOpGoto:
 .ifdef PLAYABLE_E1M1_LAZY_QC_OPERANDS
   .ifndef PLAYABLE_E1M1_LINKED_QC_CODE
@@ -1299,19 +1373,26 @@ QCOpGoto:
         bra     QCJump
 QCBranch:
 .ifdef PLAYABLE_E1M1_LAZY_QC_OPERANDS
+  .ifndef PLAYABLE_E1M1_LINKED_QC_CODE
         tyx
+  .endif
         lda     f:QuakeCCode+4,x
 .else
         lda     z:qc_b
 .endif
 QCJump:
+.ifdef PLAYABLE_E1M1_VM_PBR_DISPATCH
+        jmp     QuakeCDispatchTarget
+.else
         sta     z:qc_pc
         jmp     QuakeCDispatch
-
+.endif
+.ifndef PLAYABLE_E1M1_LINKED_QC_FIELDS
 QCOpLoad:
         jsr     QCEntityAddress
         lda     a:qce,x
         jmp     QCStoreResult
+.endif
 QCOpLoadVector:
         jsr     QCEntityAddress
         ldy     z:qc_c
@@ -1351,6 +1432,15 @@ QCOpStore:
         lda     a:qcg,x
         sta     a:qcg,y
         jmp     QuakeCDispatch
+.ifdef PLAYABLE_E1M1_LINKED_QC_CODE
+QCStoreReturnWord:
+        lda     f:QuakeCCode+4,x
+        tay
+        lda     a:qcg+2
+        sta     a:qcg,y
+        jmp     QuakeCDispatch
+.assert ^QCStoreReturnWord = ^QuakeCDispatch, lderror, "Linked QuakeC store escaped dispatch bank"
+.endif
 QCOpStoreVector:
 .ifdef PLAYABLE_E1M1_LINKED_QC_CODE
         lda     f:QuakeCCode+4,x
@@ -1371,6 +1461,14 @@ QCStoreVectorSource:
 .ifdef PLAYABLE_E1M1_LINKED_QC_CODE
         .include "quake/QuakeCLinkedOperands.i"
         .include "quake/QuakeCLinkedCompare.i"
+  .ifdef PLAYABLE_E1M1_LINKED_QC_VECTOR_BLOCKS
+        .pushseg
+        .segment "BSP_QUAKEC_BYTECODE"
+        RW_assume a16i16
+        .include "quake/QuakeCLinkedVectorBlocks.i"
+        .include "Data/PlayableQuakeCVectorBlocks.i"
+        .popseg
+  .endif
 .endif
 
 QCOpStorePointer:
@@ -1502,7 +1600,12 @@ QCOpSubVector:
         sta     a:qcg+4,y
         jmp     QuakeCDispatch
 QCCompare:
+.if .defined(PLAYABLE_E1M1_TRACE_LAYOUT) .and .defined(PLAYABLE_MAP_ID)
+        QC_LOAD_AB_XY 1
+        lda     a:qcg,x
+.else
         jsr     QCOperands
+.endif
         cmp     a:qcg,y
         rts
 QCSignedCompare:
@@ -1519,53 +1622,6 @@ QCOperands:
         QC_LOAD_AB_XY 1
         lda     a:qcg,x
         rts
-
-QCOpDivide:
-.ifdef PLAYABLE_E1M1_LAZY_QC_OPERANDS
-        QC_LOAD_AB_XY 1
-        lda     a:qcg,y
-.else
-        ldx     z:qc_b
-        lda     a:qcg,x
-.endif
-        bne     :+
-        jmp     QuakeCTrap
-:       sta     z:qc_rhs
-.ifndef PLAYABLE_E1M1_LAZY_QC_OPERANDS
-        ldx     z:qc_a
-.endif
-        lda     a:qcg,x
-        jsr     QCAbsOperands
-        stz     a:qc_hi
-        .repeat 6
-        asl     a:qc_lo
-        rol     a:qc_hi
-        .endrepeat
-        ldx     #16
-@Divide:
-        asl     a:qc_lo
-        rol     a:qc_hi
-        bcs     @Subtract
-        lda     a:qc_hi
-        cmp     z:qc_factor
-        bcc     @Next
-@Subtract:
-        lda     a:qc_hi
-        sec
-        sbc     z:qc_factor
-        sta     a:qc_hi
-        inc     a:qc_lo
-@Next:
-        dex
-        bne     @Divide
-        lda     a:qc_hi
-        asl
-        cmp     z:qc_factor
-        bcc     :+
-        inc     a:qc_lo
-:       lda     a:qc_lo
-        jsr     QCApplySign
-        jmp     QCStoreResult
 
 QCOpScaleLeft:
 .ifdef PLAYABLE_E1M1_LAZY_QC_OPERANDS
@@ -1601,17 +1657,20 @@ QCScaleDecoded:
         dec     z:qc_size
         bne     @Component
         jmp     QuakeCDispatch
-
 QCAbsOperands:
-        sta     a:qc_lo
+        tax
         eor     z:qc_rhs
         sta     z:qc_sign
-        lda     a:qc_lo
-        jsr     QCAbs
-        sta     a:qc_lo
+        txa
+        bpl     :+
+        eor     #$ffff
+        inc
+:       sta     a:qc_lo
         lda     z:qc_rhs
-        jsr     QCAbs
-        sta     z:qc_factor
+        bpl     :+
+        eor     #$ffff
+        inc
+:       sta     z:qc_factor
         rts
 QCApplySign:
         ldx     z:qc_sign
@@ -1625,7 +1684,6 @@ QCNegate:
         inc
 QCPositive:
         rts
-
 ; Inventory masks are raw integer words; all ordinary scalars remain Q6.
 QCOpInventoryAnd:
         jsr     QCOperands
@@ -1635,7 +1693,6 @@ QCOpInventoryOr:
         jsr     QCOperands
         ora     a:qcg,y
         jmp     QCStoreResult
-
 .ifdef PLAYABLE_E1M1_LINKED_BUILTINS
 QCGenericBuiltin:
         cmp     #0                      ; The ordinary classifier selected a negative entry.
@@ -1792,6 +1849,9 @@ QCVectorLengthBuiltin = @Length
 .include "quake/Intermission.s"
 .include "quake/IntermissionOverlay.s"
 .endif
+.ifdef QC_E1M4_LIFTS
+.include "quake/GameplayTrack.s"
+.endif
 .include "quake/Shotgun.s"
 .include "quake/Grunt.s"
 .include "quake/GruntMath.s"
@@ -1799,6 +1859,9 @@ QCVectorLengthBuiltin = @Length
 .include "quake/Explobox.s"
 .endif
 .include "quake/GruntTrace.s"
+.ifdef QC_START_LAVA_ROOT
+.include "quake/StartHazards.s"
+.endif
 .include "quake/GruntMove.s"
 .ifdef QC_BACKPACK_COUNT
 .include "quake/Backpacks.s"
@@ -1859,6 +1922,14 @@ WalkAxesByTag:
 .ifdef PLAYABLE_REGISTER_POINT_TRACE
 .include "Data/PlayableShotHull.i"
 .endif
+.ifdef PLAYABLE_SHOT_MOVER_PREFIX_BOXES
+.pushseg
+.zeropage
+w_mover_prefix_proved: .res 2
+w_mover_prefix_rejected: .res 2
+w_mover_prefix_candidate: .res 2
+.popseg
+.endif
 .ifdef PLAYABLE_POINT_MOVING_RANK
 .include "quake/PointTraceMovingRank.s"
 .endif
@@ -1882,91 +1953,22 @@ WalkHullData = ::ShotHullData
 .include "quake/PlayerWalk.s"
 .ifdef QC_E1M3_GOLD_KEY
 .include "quake/QuakeCE1M3.s"
+.elseif .defined(QC_E1M4_LIFTS)
+.include "quake/QuakeCE1M4.s"
 .endif
 .ifdef PLAYABLE_FX3_PLANE_DISTANCE
 .include "quake/CollisionFx3.s"
+.endif
+.ifdef PLAYABLE_FX3_MOVER_TAIL
+.include "quake/CollisionFx3MoverTail.i"
 .endif
 WalkProgramEnd:
 .ifdef PLAYABLE_E1M1_FOOTING
 .include "quake/PointTraceFooting.s"
 .endif
-.import __BSP_WALK_HULL_LOAD__, __BSP_WALK_HULL_RUN__
-.assert __BSP_WALK_HULL_RUN__ = BSP_CPU_CODE_ADDRESS(__BSP_WALK_HULL_LOAD__), lderror, "Player hull needs the S-CPU ROM mirror"
-.segment "BSP_WALK_HULL"
-WalkHullData:
-.ifdef PLAYABLE_REGISTER_WALK_TRACE
-  .ifdef PLAYABLE_WALK_HULL_SPLIT_THIRD
-        .incbin "Data/PlayableWalkHull.bin", 0, PLAYABLE_WALK_HULL_THIRD
-.assert *-WalkHullData = PLAYABLE_WALK_HULL_THIRD, error, "Playable walk node/plane length changed"
-  .else
-        .incbin "Data/PlayableWalkHull.bin"
-.assert *-WalkHullData = PLAYABLE_WALK_HULL_BYTES, error, "Playable hull asset length changed"
-  .endif
-.else
-        .incbin "Data/QuakeBSPWalkHull.bin"
-.assert *-WalkHullData = WALK_HULL_BYTES, error, "Player hull asset length changed"
-.endif
-.ifdef QC_LIQUID_ROOT
-WalkLiquidNodes:
-        .incbin "Data/QuakeBSPLiquids.bin"
-.endif
-.ifdef QC_HUB_SWIM_OFFSET
-WalkSwimData:
-        .incbin "Data/QuakeBSPHubGameplay.bin", QC_HUB_SWIM_OFFSET, QC_HUB_SWIM_END-QC_HUB_SWIM_OFFSET
-.assert QC_HUB_SWIM_END = QC_HUB_BYTES, error, "Pool table must be last in the hub asset"
-.endif
-.import __BSP_SHOT_HULL_LOAD__, __BSP_SHOT_HULL_RUN__
-.assert __BSP_SHOT_HULL_RUN__ = BSP_CPU_CODE_ADDRESS(__BSP_SHOT_HULL_LOAD__), lderror, "Shot hull needs the S-CPU ROM mirror"
-.segment "BSP_SHOT_HULL"
-ShotHullData:
-.ifdef PLAYABLE_SHOT_HULL_BYTES
-        .incbin "Data/PlayableShotHull.bin"
-.assert *-ShotHullData = PLAYABLE_SHOT_HULL_BYTES, error, "Playable shot hull asset length changed"
-  .ifdef PLAYABLE_SHOT_RESUME_BYTES
-ShotResumeGrid:
-        .incbin "Data/PlayableShotResume.bin"
-        .assert *-ShotResumeGrid = PLAYABLE_SHOT_RESUME_BYTES, error, "Point-hull resume asset length changed"
-    .ifdef PLAYABLE_SHOT_TAIL_MASK_BYTES
-        .pushseg
-        .segment "BSP_CPU_SHOT_TAIL_MASK"
-ShotTailColumnMasks:
-      .ifdef PLAYABLE_SHOT_TAIL_PACKED_BYTES
-        .assert PLAYABLE_SHOT_TAIL_PACKED_BYTES * 2 = PLAYABLE_SHOT_TAIL_MASK_BYTES, error, "Point-tail column count changed"
-        .incbin "Data/PlayableShotTailMask.bin", 0, PLAYABLE_SHOT_TAIL_PACKED_BYTES
-ShotTailMaskDictionary:
-        .incbin "Data/PlayableShotTailMask.bin", PLAYABLE_SHOT_TAIL_PACKED_BYTES
-        .assert *-ShotTailMaskDictionary = PLAYABLE_SHOT_TAIL_DICTIONARY_BYTES, error, "Point-tail mask dictionary length changed"
-      .else
-        .incbin "Data/PlayableShotTailMask.bin"
-        .assert *-ShotTailColumnMasks = PLAYABLE_SHOT_TAIL_MASK_BYTES, error, "Point-tail certificate asset length changed"
-      .endif
-        .popseg
-    .endif
-    .ifdef PLAYABLE_E1M1_POINT_OBLIQUE
-        .assert *-ShotHullData <= $8000, error, "E1M1 point hull and resume grid exceed one halfbank"
-        .pushseg
-        .segment "BSP_WALK_HULL"
-        ; Both helpers use far dispatch and long table reads. Keep the larger
-        ; point hull contiguous and use the remaining player hull bank space.
-        .include "quake/PointTraceVerticalResume.s"
-        .include "quake/PointTraceObliqueBounds.s"
-        .assert *-WalkHullData <= $8000, error, "E1M1 player hull and point helpers exceed one halfbank"
-      .ifdef PLAYABLE_SHOT_PAIR_BYTES
-        .segment "BSP_CPU_SHOT_PAIR"
-        .include "quake/PointTracePairResume.s"
-      .endif
-        .popseg
-    .endif
-  .endif
-.else
-        .incbin "Data/QuakeBSPShotHull.bin"
-.assert *-ShotHullData = SHOT_HULL_BYTES, error, "Shot hull asset length changed"
-.endif
-.ifdef PLAYABLE_WALK_HULL_SPLIT_THIRD
-WalkHullThirdData:
-        .incbin "Data/PlayableWalkHull.bin", PLAYABLE_WALK_HULL_THIRD, PLAYABLE_WALK_HULL_BYTES-PLAYABLE_WALK_HULL_THIRD
-.assert *-ShotHullData <= $8000, error, "Shot hull and walk coefficients exceed a halfbank"
-.endif
+.include "quake/QuakeCFindTarget.i"
+.include "quake/QuakeCAIBlocks.i"
+.include "quake/QuakeCCollisionAssets.i"
 .endif
 
 .ifdef QC_STOCK_AIM

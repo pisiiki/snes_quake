@@ -87,7 +87,8 @@ def build_raw_contours(allocator, plan, directory, visibility):
     uv = _contour_bytes({path.name: path.read_bytes()
                          for path in directory.glob(f"{WORLD_COORDINATE_PREFIX}*.bin")})
     faces = tuple(WORLD_FACE.iter_unpack(plan.faces))
-    rows = np.frombuffer(visibility.payload, dtype=np.uint8).reshape(visibility.row_count, visibility.stride)
+    rows = np.frombuffer(visibility.payload, dtype=np.uint8,
+                         count=visibility.row_count * visibility.stride).reshape(visibility.row_count, visibility.stride)
     # Leaf zero is the all-visible fallback. Rank by the ordinary camera
     # leaves, keeping the original face order as the deterministic tie-break.
     masks = rows[1:, 4:4 + visibility.row_bytes]

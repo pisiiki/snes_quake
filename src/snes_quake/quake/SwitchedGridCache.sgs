@@ -1,0 +1,96 @@
+; Uses padding in the active renderer image. Both call sites keep their old
+; footprint and pass the original R10 destination and R12 sample count.
+
+; Publish the original width and pass the lamp ordinal in R7's high byte.
+DecodeSwitchedGridCount:
+        ibt     R6, #31
+        to      R4
+        and     R6
+        sub     R4
+        beq     @Count
+        swap
+        sm      (LIGHTMAP_WIDTH), R4
+        to      R7
+        or      R7
+@Count:
+        lm      R6, (LIGHTMAP_HEIGHT)
+        from    R4
+        umult   R6
+        ret
+        nop
+
+SwitchedGridCacheEntry:
+        ; Sign-extended directory pointers use the common ROM decoder.
+        iwt     R4, #$FF00
+        from    R7
+        cmp     R4
+        bcc     @Ordinary
+        nop
+        move    R0, R7
+        add     #2
+        beq     @Decode
+        nop
+        ibt     R4, #$7F
+        with    R7
+        and     R4
+        move    R0, R7
+        romb
+        GSU_SET_ROM_BUFFER_ADDRESS R14
+        GSU_ABSOLUTE_GOTO SwitchedGridSelectAlternate
+@Ordinary:
+        from    R7
+        hib
+        beq     @Decode
+        nop
+        .repeat 5
+          lsr
+        .endrepeat
+        move    R3, R0
+.ifdef PLAYABLE_RESIDENT_NIBBLE_LIGHTMAPS
+        ; Ordinal 7 ($E0) tags a resident base-plus-nibbles grid (switched
+        ; lamps occupy ordinals 1..6, $20..$C0); preserve R7's nonzero high
+        ; byte for TextureUnpackLightmapSamplesROM.
+        sub     #7
+        beq     @Decode
+        nop
+.endif
+        lm      R0, (GSU_SWITCHED_GRID_MASK_OFFSET)
+@SelectedBit:
+        lsr
+        dec     R3
+        bne     @SelectedBit
+        nop
+        bcs     @Dark
+        nop
+        with    R7
+        lob
+@Decode:
+        GSU_ABSOLUTE_GOTO TextureLoadFaceLightmapCache
+
+@Dark:
+        ; Both destinations are even. STW writes the high byte at address
+        ; XOR one, so write an odd byte only after all complete pairs.
+        iwt     R1, #$FFFF
+        with    R12
+        lsr
+        beq     @Tail
+        nop
+@DarkPair:
+        movew   (R10), R1
+        inc     R10
+        inc     R10
+        dec     R12
+        bne     @DarkPair
+        nop
+@Tail:
+        bcc     @Complete
+        nop
+        moveb   (R10), R1
+@Complete:
+        move    R0, #0
+        sm      (LIGHTMAP_ROM_BANK), R0
+.if .defined(PLAYABLE_PAIRED_WORLD_CODE) && ((BSP_RENDER_SCALE = 2) || ((BSP_RENDER_SCALE = 3) && .defined(PLAYABLE_E1M1_SHADED_PROJECTOR)))
+        sm      (TEXTURE_SIGN_SHADE), R0
+.endif
+        ret
+        nop

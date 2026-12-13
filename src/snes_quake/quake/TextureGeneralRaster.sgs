@@ -1,8 +1,7 @@
-; X2 world-only correction for polygons bent by integer transform/projection.
-.if BSP_RENDER_SCALE = 2
+; Correct world polygons bent by integer transform/projection.
+.if (BSP_RENDER_SCALE = 2) || .defined(START_X3_BAKED_GENERAL)
 .segment "GSU_TEXTURE_GENERAL_ROM_CODE"
 
-TEXTURE_GENERAL_BANK = $03
 TEXTURE_GENERAL_RECORD_BYTES = 8
 TEXTURE_GENERAL_INTERSECTIONS = GSU_TEXTURE_ENDPOINT_STAGE_OFFSET
 .assert TEXTURE_GENERAL_INTERSECTIONS >= TEXTURE_SHADE_SCREEN_END, error, "General intersections overlap live projected vertices"
@@ -34,11 +33,11 @@ GENERAL_BRIDGE = CONVEX_OUT_UP
         nop
 .endmacro
 
+.if BSP_RENDER_SCALE = 2
 TextureFinalizeProjectedYROM:
         lm      R0, (TEXTURE_Y_STATE)
         lob                             ; Count is bounded by28; ignore signbit.
         move    R1, #4                   ; State has a one-biased change count.
-        with    R0
         cmp     R1
         move    R0, #0
         bcc     TextureGeneralFinalizeReturn
@@ -101,7 +100,6 @@ TextureGeneralMaskCallbacksReady:
         sm      (GENERAL_SKY), R0
         lm      R0, (CONVEX_RASTER_Y)
         lm      R1, (FLY_MASK_FIRST_Y)
-        with    R0
         cmp     R1
         bcs     TextureGeneralMaskFirstReady
         nop
@@ -110,7 +108,6 @@ TextureGeneralMaskFirstReady:
         sm      (CONVEX_RASTER_Y), R0
         lm      R0, (CONVEX_TOP_PTR)
         lm      R1, (FLY_MASK_RECT_LAST_Y)
-        with    R0
         cmp     R1
         bcc     TextureGeneralMaskLastReady
         nop
@@ -118,7 +115,6 @@ TextureGeneralMaskFirstReady:
 TextureGeneralMaskLastReady:
         sm      (CONVEX_TOP_PTR), R0
         lm      R1, (CONVEX_RASTER_Y)
-        with    R0
         sub     R1
         bpl     TextureGeneralMaskRowsPresent
         nop
@@ -130,13 +126,20 @@ TextureGeneralRasterT4ROM:
         iwt     R0, #TextureGeneralT4ReturnToROM
         bra     TextureGeneralRasterEnter
         nop
+.endif
 TextureGeneralRasterROM:
         iwt     R0, #TextureGeneralReturnToROM
 TextureGeneralRasterEnter:
         sm      (GENERAL_BRIDGE), R0
-        cache
+        nop
         move    R0, #1
         ramb
+.ifdef START_X3_BAKED_GENERAL
+        iwt     R1, #TextureIntersectActiveEdgeProjective
+        sm      (GENERAL_EDGE_FN), R1
+        iwt     R2, #BakedDrawSpan
+        sm      (GENERAL_SPAN_FN), R2
+.else
         move    R0, #0
         sm      (GSU_TEXTURE_ENDPOINT_READ_PTR_OFFSET), R0
         sm      (GSU_TEXTURE_ENDPOINT_WORLD_PROOF_OFFSET), R0
@@ -149,7 +152,6 @@ TextureGeneralRasterEnter:
         iwt     R2, #TextureDrawSpanLightmapped
         lm      R0, (TEXTURE_RENDER_MODE)
         move    R3, #2
-        with    R0
         cmp     R3
         bne     TextureGeneralCallbacksReady
         nop
@@ -161,7 +163,6 @@ TextureGeneralCallbacksReady:
         ; Same fail-closed sampler/flag check as existing Sky row replay.
         lm      R0, (TEXTURE_SAMPLE_ROUTINE)
         iwt     R1, #SkyMarkerSampler
-        with    R0
         cmp     R1
         bne     TextureGeneralRowBegin
         nop
@@ -173,9 +174,10 @@ TextureGeneralCallbacksReady:
         sm      (GENERAL_SKY), R0
         iwt     R0, #SkyDrawMarkerSpan
         sm      (GENERAL_SPAN_FN), R0
+.endif
 
 TextureGeneralRowBegin:
-        cache
+        nop
         move    R0, #0
         sm      (GENERAL_COUNT), R0
         iwt     R0, #TEXTURE_SCREEN
@@ -186,7 +188,6 @@ TextureGeneralRowBegin:
         swap
         lsr
         iwt     R1, #64
-        with    R0
         add     R1
         sm      (CONVEX_SAMPLE_Y), R0
 
@@ -230,17 +231,18 @@ TextureGeneralEdgeOrdered:
         bmi     TextureGeneralEdgeAdvance
         nop
         ; Shaded helper reuses sampleY-upperY in R2, exactly like its walker.
-        with    R0
         sub     R2
         move    R2, R0
         bpl     TextureGeneralEdgeAdvance
         nop
+.if BSP_RENDER_SCALE = 2
         ; The shaded helper reads/writes its reciprocal record through R13.
         ; Every edge/span may destroy R13, so restore it for every call.
         iwt     R13, #GSU_TEXTURE_EDGE_DIVIDE_CACHE_OFFSET
+.endif
         TEXTURE_GENERAL_RAM_CALL GENERAL_EDGE_FN, TextureGeneralEdgeReturned
 TextureGeneralEdgeReturned:
-        cache
+        nop
         lm      R0, (CONVEX_INTER_RIGHT)
         sm      (GENERAL_NEW_FIRST), R0
         lm      R0, (TEXTURE_EDGE_S)
@@ -253,7 +255,6 @@ TextureGeneralEdgeReturned:
         nop
 TextureGeneralEdgeAdvance:
         lm      R0, (GENERAL_EDGE_CURSOR)
-        with    R0
         add     #TEXTURE_SHADE_SCREEN_RECORD_BYTES
         sm      (GENERAL_EDGE_CURSOR), R0
         lm      R0, (GENERAL_EDGES_LEFT)
@@ -267,6 +268,7 @@ TextureGeneralEdgesDone:
         lsr
         sm      (GENERAL_PAIRS_LEFT), R0
         iwt     R0, #TEXTURE_GENERAL_INTERSECTIONS
+.if BSP_RENDER_SCALE = 2
         lm      R1, (GENERAL_SKY)
         move    R2, #2
         with    R1
@@ -280,15 +282,16 @@ TextureGeneralEdgesDone:
         with    R1
         add     R1
   .endrepeat
-        with    R0
         add     R1
         move    R2, #16
-        with    R0
         sub     R2
 TextureGeneralPairStartReady:
+.endif
         sm      (GENERAL_PAIR_CURSOR), R0
+.if BSP_RENDER_SCALE = 2
         iwt     R0, #$FFFF
         sm      (GENERAL_PENDING_FIRST), R0
+.endif
 
 TextureGeneralPairLoop:
         lm      R0, (GENERAL_PAIRS_LEFT)
@@ -302,6 +305,7 @@ TextureGeneralPairPresent:
         moves   R0, R0
         beq     TextureGeneralPairLoop
         nop
+.if BSP_RENDER_SCALE = 2
         lm      R0, (GENERAL_SKY)
         dec     R0
         beq     TextureGeneralSkyPair
@@ -321,12 +325,14 @@ TextureGeneralPairPresent:
         lm      R0, (GENERAL_BRIDGE)
         sm      (FLY_VIS_RASTER_RETURN), R0
 TextureGeneralDrawPair:
+.endif
         lm      R1, (GENERAL_NEW_FIRST)
         lm      R3, (GENERAL_NEW_LAST)
         lm      R2, (CONVEX_RASTER_Y)
         TEXTURE_GENERAL_RAM_CALL GENERAL_SPAN_FN, TextureGeneralSpanReturned
 TextureGeneralSpanReturned:
-        cache
+        nop
+.if BSP_RENDER_SCALE = 2
         lm      R0, (GENERAL_SKY)
         dec     R0
         bmi     TextureGeneralContinuePairs
@@ -339,8 +345,10 @@ TextureGeneralSpanReturned:
         sm      (CONVEX_PLANE), R1
         GSU_ABSOLUTE_GOTO TextureGeneralReturn
 TextureGeneralContinuePairs:
+.endif
         GSU_ABSOLUTE_GOTO TextureGeneralPairLoop
 
+.if BSP_RENDER_SCALE = 2
 TextureGeneralSkyPair:
         lm      R0, (GENERAL_PENDING_FIRST)
         moves   R0, R0
@@ -389,10 +397,12 @@ TextureGeneralPairsDone:
         TEXTURE_GENERAL_RAM_CALL GENERAL_SPAN_FN, TextureGeneralLastSkyReturned
 TextureGeneralLastSkyReturned:
         cache
+.else
+TextureGeneralPairsDone:
+.endif
 TextureGeneralNextRow:
         lm      R0, (CONVEX_RASTER_Y)
         lm      R1, (CONVEX_TOP_PTR)
-        with    R0
         cmp     R1
         beq     TextureGeneralDone
         nop
@@ -414,7 +424,6 @@ TextureGeneralInsert:
         lm      R12, (GENERAL_COUNT)
         move    R0, R12
   .repeat 3
-        with    R0
         add     R0
   .endrepeat
         iwt     R10, #TEXTURE_GENERAL_INTERSECTIONS
@@ -429,7 +438,6 @@ TextureGeneralInsertLoop:
         sub     #TEXTURE_GENERAL_RECORD_BYTES
         movew   R0, (R9)
         lm      R1, (GENERAL_NEW_FIRST)
-        with    R0
         sub     R1
         bmi     TextureGeneralInsertWrite
         nop
@@ -470,9 +478,12 @@ TextureGeneralInsertWrite:
         nop
 
 TextureGeneralLoadPair:
+        ; FlyBrushMaskSpanReady consumes the sorted Q7 endpoints in R6/R7
+        ; as well as the clipped pixel bounds in R1/R3. Preserve the pair
+        ; across rounding, independent of the last edge callback's scratch.
         lm      R10, (GENERAL_PAIR_CURSOR)
-        movew   R0, (R10)
-        sm      (CONVEX_MIN_X), R0
+        movew   R6, (R10)
+        sm      (CONVEX_MIN_X), R6
         inc     R10
         inc     R10
         movew   R0, (R10)
@@ -487,8 +498,8 @@ TextureGeneralLoadPair:
         sm      (TEXTURE_LEFT_SHADE), R0
         inc     R10
         inc     R10
-        movew   R0, (R10)
-        sm      (CONVEX_MAX_X), R0
+        movew   R7, (R10)
+        sm      (CONVEX_MAX_X), R7
         inc     R10
         inc     R10
         movew   R0, (R10)
@@ -503,9 +514,9 @@ TextureGeneralLoadPair:
         sm      (TEXTURE_RIGHT_SHADE), R0
         inc     R10
         inc     R10
+.if BSP_RENDER_SCALE = 2
         lm      R0, (GENERAL_SKY)
         move    R1, #2
-        with    R0
         cmp     R1
         bne     TextureGeneralPairAdvanceReady
         nop
@@ -513,13 +524,14 @@ TextureGeneralLoadPair:
         with    R10
         sub     R1
 TextureGeneralPairAdvanceReady:
+.endif
         sm      (GENERAL_PAIR_CURSOR), R10
         lm      R0, (GENERAL_PAIRS_LEFT)
         dec     R0
         sm      (GENERAL_PAIRS_LEFT), R0
-        lm      R1, (CONVEX_MIN_X)
-        iwt     R0, #59
-        with    R1
+        ibt     R0, #59
+        to      R1
+        from    R6
         add     R0
         BSP_ARITH_SHIFT7 R1, R2
         moves   R1, R1
@@ -527,9 +539,9 @@ TextureGeneralPairAdvanceReady:
         nop
         move    R1, #0
 TextureGeneralFirstReady:
-        lm      R3, (CONVEX_MAX_X)
-        iwt     R0, #60
-        with    R3
+        ibt     R0, #60
+        to      R3
+        from    R7
         sub     R0
         BSP_ARITH_SHIFT7 R3, R4
         move    R0, #BSP_VIEW_WIDTH-1
@@ -552,6 +564,6 @@ TextureGeneralPairEmpty:
         nop
 
 TextureGeneralRasterROMEnd:
-.assert .bankbyte(TextureGeneralRasterROM) = ($80+BSP_GSU_ROM3_BANK), lderror, "General raster left owned ROM3 segment"
+.assert .bankbyte(TextureGeneralRasterROM) = ($80+BSP_GSU_ROM3_BANK), lderror, "General raster left its owned ROM3 segment"
 .assert .bankbyte(TextureGeneralRasterROMEnd-1) = ($80+BSP_GSU_ROM3_BANK), lderror, "General raster crosses its ROM3 bank"
 .endif

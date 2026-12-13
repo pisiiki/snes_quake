@@ -73,6 +73,58 @@ ViewMatrixInitCommon:
         nop
 
 .if BSP_QUAKEC_GAMEPLAY
+.ifdef PLAYABLE_AXIAL_NODE_RECORDS
+; R0 is a native node plane word. High two bits are zero for an ordinary
+; table index, or 1/2/3 for a positive X/Y/Z plane with signed low14 distance.
+; R5/R6 are live selector children. The brush caller also saves R11 in R5.
+PlayableCameraNodePlaneSide:
+        moves   R4, R0                   ; N = bit 15; delay slot sets R0 = 2*R4, N = bit 14.
+        bmi     PlayableCameraTaggedYZ
+        add     R0
+        bpl     PlayableCameraOrdinaryNode
+        nop
+        lm      R10, (GSU_PLAYABLE_CAMERA_Q2_X)
+        bra     PlayableCameraTaggedNodeDistanceShifted
+        add     R0
+PlayableCameraTaggedYZ:
+        bpl     PlayableCameraTaggedNodeY
+        nop
+        lm      R10, (GSU_PLAYABLE_CAMERA_Q2_Z)
+        bra     PlayableCameraTaggedNodeDistanceShifted
+        add     R0
+PlayableCameraTaggedNodeY:
+        lm      R10, (GSU_PLAYABLE_CAMERA_Q2_Y)
+PlayableCameraTaggedNodeDistance:
+        add     R0
+PlayableCameraTaggedNodeDistanceShifted:
+        asr
+        to      R1
+        asr                              ; Strip tag and restore signed distance.
+        from    R10
+        add     R10
+  .repeat 3
+        add     R0
+  .endrepeat
+        sub     R1                       ; Same signed result as the old axial path.
+        ret
+PlayableCameraOrdinaryNode:
+        move    R0, #WORLD_PLANES_ROM_BANK
+        romb
+        from    R4
+        add     R4
+        add     R0
+        add     R4
+        iwt     R2, #WORLD_PLANES_ROM_ADDRESS
+        to      R14                     ; gsu-lint: allow-r14-rom-buffer
+        add     R2
+        BSP_ROM_LOAD_SIGNED_BYTE R7
+        BSP_ROM_LOAD_SIGNED_BYTE R8
+        BSP_ROM_LOAD_SIGNED_BYTE R9
+        getb
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        to      R10
+        getbh
+.endif
 ; Return the sign of the packed BSP distance at the staged Q2 camera.
 ; R7..R9 are signed Q6 normals and R10 is distance at the old scale.
 ; The asset proof bounds the signed coarse distance and the sum of normals
@@ -92,16 +144,20 @@ PlayableCameraPlaneSide:
         nop
 PlayableCameraPlaneGeneral:
         lm      R0, (WORLD_CAMERA_X)
+        to      R2
         mult    R7
-        move    R2, R0
         lm      R0, (WORLD_CAMERA_Y)
         mult    R8
         with    R2
         add     R0
+        moves   R9, R9
+        beq     PlayableCameraPlaneCoarseZDone
+        nop
         lm      R0, (WORLD_CAMERA_Z)
         mult    R9
         with    R2
         add     R0
+PlayableCameraPlaneCoarseZDone:
         with    R2
         sub     R10
         ibt     R0, #83
@@ -163,63 +219,4 @@ PlayableCameraPlaneAxialDistance:
         sub     R10
         ret
         nop
-
-.ifdef PLAYABLE_AXIAL_NODE_RECORDS
-; R0 is a native node plane word. High two bits are zero for an ordinary
-; table index, or 1/2/3 for a positive X/Y/Z plane with signed low14 distance.
-; R5/R6 are live selector children. The brush caller also saves R11 in R5.
-PlayableCameraNodePlaneSide:
-        move    R4, R0
-        iwt     R1, #$C000
-        and     R1
-        bne     PlayableCameraTaggedNode
-        nop
-        move    R1, R4
-        with    R1
-        add     R1
-        with    R1
-        add     R1
-        with    R1
-        add     R4
-        iwt     R2, #WORLD_PLANES_ROM_ADDRESS
-        with    R2
-        add     R1
-        move    R0, #WORLD_PLANES_ROM_BANK
-        romb
-        GSU_SET_ROM_BUFFER_ADDRESS R2
-        BSP_ROM_LOAD_SIGNED_BYTE R7
-        BSP_ROM_LOAD_SIGNED_BYTE R8
-        BSP_ROM_LOAD_SIGNED_BYTE R9
-        BSP_ROM_LOAD_WORD R10
-        GSU_ABSOLUTE_GOTO PlayableCameraPlaneSide
-
-PlayableCameraTaggedNode:
-        bpl     PlayableCameraTaggedNodeX
-        add     R0                       ; Y becomes zero. Z remains negative.
-        beq     PlayableCameraTaggedNodeY
-        nop
-        lm      R10, (GSU_PLAYABLE_CAMERA_Q2_Z)
-        bra     PlayableCameraTaggedNodeDistance
-        nop
-PlayableCameraTaggedNodeY:
-        lm      R10, (GSU_PLAYABLE_CAMERA_Q2_Y)
-        bra     PlayableCameraTaggedNodeDistance
-        nop
-PlayableCameraTaggedNodeX:
-        lm      R10, (GSU_PLAYABLE_CAMERA_Q2_X)
-PlayableCameraTaggedNodeDistance:
-        from    R4
-        add     R4
-        add     R0
-        asr
-        to      R1
-        asr                              ; Strip tag and restore signed distance.
-        move    R0, R10
-  .repeat 4
-        add     R0
-  .endrepeat
-        sub     R1                       ; Same signed result as the old axial path.
-        ret
-        nop
-.endif
 .endif

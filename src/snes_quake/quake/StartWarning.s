@@ -66,6 +66,22 @@ CENTERPRINT_ENTRY StartWarningArm
         sta     BG12NBA
         ldx     start_warning_scroll
         stx     A1T1L
+        ; Subtract RGB5(10,10,10) from BG2 pal 0[1..8] so CONCHARS shades 4..10
+        ; match RGB5(7..19) and shade 2 renders as a crisp black drop-shadow.
+        stz     CGSWSEL
+        lda     presented_palette_mode
+        cmp     #1
+        beq     @WhiteMath
+        lda     #$ea
+        sta     COLDATA
+        lda     #$80 | CG_BG2_ON
+        bra     @MathReady
+@WhiteMath:
+        lda     #$ff
+        sta     COLDATA
+        lda     #CG_BG2_ON
+@MathReady:
+        sta     CGADSUB
         rts
 
 ; Preserve hardware weapon OAM. Each new message needs one small VRAM DMA.
@@ -118,12 +134,6 @@ CENTERPRINT_ENTRY StartWarningVBlank
         lda     #$80
         sta     VMAINC
         sta     MDMAEN
-        ; Only BG2 is whitened. The world and weapon use the same CGRAM tint.
-        stz     CGSWSEL
-        lda     #$ff
-        sta     COLDATA
-        lda     #CG_BG2_ON
-        sta     CGADSUB
         sec
         rts
 @Hide:

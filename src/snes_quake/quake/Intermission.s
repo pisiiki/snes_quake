@@ -59,7 +59,15 @@ IntermissionService:
         lsr
         lsr
         sta     f:intermission_camera
+.ifdef QC_TERMINAL_EPISODE_EXIT
         asl
+        tax
+        lda     f:IntermissionCameraPitches,x
+        sta     f:intermission_pitch
+        txa
+.else
+        asl
+.endif
         asl
         asl
         tax
@@ -104,7 +112,7 @@ IntermissionService:
         stz     a:w_velocity_y
         stz     a:w_velocity_z
         jsl     GameplayPublishPose
-.ifdef PLAYABLE_LARGE_DISTANCE_CACHE
+.if .defined(PLAYABLE_LARGE_DISTANCE_CACHE) || .defined(QC_TERMINAL_EPISODE_EXIT)
   .ifdef PLAYABLE_MAP_ID
         jsl     IntermissionPrepare
   .else
@@ -140,7 +148,9 @@ IntermissionService:
         bra     @Animate
 @GateOpen:
         stz     a:.loword(intermission_wait)
-@Input: lda     f:QC_INPUT_BUTTONS
+@Input:
+.ifndef QC_TERMINAL_EPISODE_EXIT
+        lda     f:QC_INPUT_BUTTONS
         and     #(JOY_L | JOY_R)
         beq     @Animate
   .ifdef PLAYABLE_MAP_ID
@@ -151,6 +161,7 @@ IntermissionService:
   .endif
         sec
         rtl
+.endif
 
 @Animate:
         ; The player is intangible, but the server still advances monsters,
@@ -179,8 +190,16 @@ IntermissionCameras:
 .repeat QC_INTERMISSION_COUNT,I
         .word .loword(.ident(.sprintf("QC_INTERMISSION_%u_X",I))), .loword(.ident(.sprintf("QC_INTERMISSION_%u_Y",I)))
         .word .loword(.ident(.sprintf("QC_INTERMISSION_%u_Z",I))), .ident(.sprintf("QC_INTERMISSION_%u_YAW",I))
+.ifndef QC_TERMINAL_EPISODE_EXIT
         .assert .ident(.sprintf("QC_INTERMISSION_%u_PITCH",I)) = QC_INTERMISSION_0_PITCH, error, "unexpected intermission pitch"
+.endif
 .endrepeat
+.ifdef QC_TERMINAL_EPISODE_EXIT
+IntermissionCameraPitches:
+.repeat QC_INTERMISSION_COUNT,I
+        .word .loword(.ident(.sprintf("QC_INTERMISSION_%u_PITCH",I)))
+.endrepeat
+.endif
 IntermissionMonsterTotals:
 .repeat 4,I
         .word .ident(.sprintf("QC_INTERMISSION_%u_MONSTERS",I))

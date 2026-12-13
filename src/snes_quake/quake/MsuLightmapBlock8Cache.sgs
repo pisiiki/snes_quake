@@ -40,6 +40,7 @@ TextureBuildCoordinateOrdinaryStart:
         with    R1
 TextureBuildCoordinateOrdinaryFinish:
         lm      R11, (TEXTURE_COORD_RETURN)
+TextureBuildCoordinateOrdinaryFinishR11:
         lm      R5, (TEXTURE_SPAN_S)
         lm      R6, (TEXTURE_SPAN_T)
         GSU_ABSOLUTE_GOTO TextureBuildCoordinateOrdinaryStart

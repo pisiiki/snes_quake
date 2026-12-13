@@ -3,18 +3,34 @@
 .export SpriteStreamRequestBank, SpriteStreamRequestAddress, SpriteStreamRequestBytes
 .export SpriteStreamRequestReady, SpriteStreamCacheBank, SpriteStreamCacheAddress
 .export SpriteStreamCacheBytes, SpriteStreamRequestResume, AliasSpriteStreamResume
-SpriteStreamRequestBank    = $710000 + ALIAS_STATE + $90
-SpriteStreamRequestAddress = $710000 + ALIAS_STATE + $92
-SpriteStreamRequestBytes   = $710000 + ALIAS_STATE + $94
-SpriteStreamRequestReady   = $710000 + ALIAS_STATE + $96
-SpriteStreamCacheBank      = $710000 + ALIAS_STATE + $98
-SpriteStreamCacheAddress   = $710000 + ALIAS_STATE + $9A
-SpriteStreamCacheBytes     = $710000 + ALIAS_STATE + $9C
-AliasSpriteStreamPixelRam  = ALIAS_STATE + $9E
-AliasSpriteStreamSampleReturn = ALIAS_STATE + $A2
-AliasSpriteStreamRegisters = ALIAS_STATE + $A4
-SpriteStreamRequestResume  = $710000 + ALIAS_STATE + $C4
-.assert .loword(SpriteStreamRequestResume)+2 <= GSU_FACE_PLANES_OFFSET+$03F8, error, "Sprite stream state overlaps live brush material/screen storage"
+.if BSP_START_LARGE_PACKET
+SPRITE_STREAM_STATE_BASE   = $BD20
+.else
+SPRITE_STREAM_STATE_BASE   = ALIAS_STATE + $90
+.endif
+SpriteStreamRequestBank    = $710000 + SPRITE_STREAM_STATE_BASE + $00
+SpriteStreamRequestAddress = $710000 + SPRITE_STREAM_STATE_BASE + $02
+SpriteStreamRequestBytes   = $710000 + SPRITE_STREAM_STATE_BASE + $04
+SpriteStreamRequestReady   = $710000 + SPRITE_STREAM_STATE_BASE + $06
+SpriteStreamCacheBank      = $710000 + SPRITE_STREAM_STATE_BASE + $08
+SpriteStreamCacheAddress   = $710000 + SPRITE_STREAM_STATE_BASE + $0A
+SpriteStreamCacheBytes     = $710000 + SPRITE_STREAM_STATE_BASE + $0C
+AliasSpriteStreamPixelRam  = SPRITE_STREAM_STATE_BASE + $0E
+AliasSpriteStreamSampleReturn = SPRITE_STREAM_STATE_BASE + $12
+AliasSpriteStreamRegisters = SPRITE_STREAM_STATE_BASE + $14
+SpriteStreamRequestResume  = $710000 + SPRITE_STREAM_STATE_BASE + $34
+.if BSP_START_LARGE_PACKET
+.assert SPRITE_STREAM_STATE_BASE >= GSU_PACKET_SCREEN_BIT_MASK + 2, error, "START sprite stream state overlaps packet caches"
+.ifdef PLAYABLE_WORLD_COORDINATE_STREAM
+.assert WorldCoordinateStreamRequest = SpriteStreamRequestBank, error, "START coordinate request overlaps alias mask bits instead of sharing sprite request mailbox"
+.endif
+.ifdef PLAYABLE_RESIDENT_WORLD
+.assert SPRITE_STREAM_STATE_BASE >= GSU_RESIDENT_WORLD_MASK + 2, error, "START sprite stream state overlaps resident world state"
+.endif
+.assert .loword(SpriteStreamRequestResume)+2 <= GSU_RECIPROCAL_OFFSET, error, "START sprite stream state overlaps reciprocal table"
+.else
+.assert .loword(SpriteStreamRequestResume)+2 <= GSU_BRUSH_ARBITER_SCREEN_OFFSET, error, "Sprite stream state overlaps live brush material/screen storage"
+.endif
 .assert SPRITE_STREAM_CACHE_OFFSET = GSU_TEXTURE_COLORMAP_OFFSET, error, "Sprite pixels must use retired opaque colormap storage"
 .assert SPRITE_STREAM_CACHE_BYTES = $0600, error, "Selected-sprite cache capacity changed"
 
@@ -48,7 +64,7 @@ AliasSpriteStreamFinish:
         lm      R11, (AliasSpriteStreamRegisters+22)
         ret
         nop
-.ifdef PLAYABLE_E1M1_CULL_STREAMED_ALIAS
+.if .defined(PLAYABLE_E1M1_CULL_STREAMED_ALIAS) || .defined(PLAYABLE_START_CULL_STREAMED_ALIAS)
 AliasSpriteStreamVisibilityReturn:
         move    R9, #BSP_GSU_ROM3_BANK
         iwt     R8, #.loword(SpriteStreamVisibilityComplete)

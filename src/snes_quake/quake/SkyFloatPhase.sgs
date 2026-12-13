@@ -8,7 +8,6 @@ SkyFloatPreparePhase:
         beq     @Binary32
         nop
         move    R1, #GSU_SKY_EXACT_PHASE_Q24
-        with    R0
         cmp     R1
         ibt     R1, #$E8 ; -24
         beq     @FixedExponent
@@ -30,7 +29,6 @@ SkyFloatPreparePhase:
         lm      R4, (GSU_SKY_EXACT_PHASE_OFFSET)
         lm      R5, (GSU_SKY_EXACT_PHASE_OFFSET+2)
         move    R0, R4
-        with    R0
         or      R5
         bne     @Nonzero
         nop
@@ -94,7 +92,6 @@ SkyFloatPreparePhase:
         nop
 @ShiftRight:
         move    R0, #0
-        with    R0
         sub     R8
         move    R8, R0
         move    R1, #24
@@ -118,7 +115,6 @@ SkyFloatPreparePhase:
         sm      (SF_PHASE_NATIVE_LO), R4
         move    R0, R5
         iwt     R1, #$FF80
-        with    R0
         and     R1
         sm      (SF_PHASE_EPOCH_HI), R0
         iwt     R1, #$007F

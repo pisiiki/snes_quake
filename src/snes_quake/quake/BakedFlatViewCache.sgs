@@ -1,0 +1,98 @@
+; Copy the exact cached Q6 positions into the ten-byte clip records.
+; R7 accumulates the outcode union. The clipper reads the final cursor and ID.
+.macro BakedCopyFlatViewCache alias_depth, regs_live
+.local Vertex
+        cache
+        iwt     R8, #TEXTURE_VIEW_A
+  .if alias_depth
+        move    R12, R1
+        ibt     R11, #15
+  .elseif .blank(regs_live)
+        lm      R10, (CONVEX_INDEX_PTR)
+        lm      R12, (CONVEX_FACE_VERTICES)
+  .endif
+        sm      (CONVEX_OUTPUT_COUNT), R12
+        move    R7, #0
+        iwt     R5, #PACKET_VIEW_CACHE
+  .if !alias_depth
+        sm      (CONVEX_INPUT_PTR), R8
+        iwt     R13, #Vertex
+        sm      (CONVEX_COUNT), R12
+  .else
+        move    R9, #0
+        sm      (TEXTURE_CUR_S), R9
+        iwt     R13, #Vertex
+        sm      (TEXTURE_CUR_T), R9
+  .endif
+Vertex:
+        movew   R6, (R10)
+        inc     R10
+        from    R6
+        add     R6
+        add     R0
+        add     R0
+        to      R4
+        add     R5
+        ; Batch all four PACKET_VIEW_CACHE reads before stores to avoid stw->ldw stalls.
+        ldw     (R4)
+        inc     R4
+        inc     R4
+        movew   R1, (R4)
+        inc     R4
+        inc     R4
+        movew   R3, (R4)
+        inc     R4
+        inc     R4
+        movew   R2, (R4)
+        with    R7
+        or      R2
+  .if alias_depth
+        with    R11
+        and     R2
+  .endif
+        stw     (R8)
+        inc     R8
+        inc     R8
+        movew   (R8), R1
+        inc     R8
+        inc     R8
+        movew   (R8), R3
+        with    R8
+        add     #6
+        loop
+        inc     R10
+  .if alias_depth
+        sm      (CLIP_VERTEX_INDEX), R6
+  .endif
+        sm      (CONVEX_OUTPUT_CURSOR), R8
+.endmacro
+
+.if .defined(PLAYABLE_E1M1_X3_WORLD_CLIP) && (BSP_RENDER_SCALE = 3)
+BakedLoadE1M1X3FlatContour:
+        lm      R10, (CONVEX_INDEX_PTR)
+        lm      R12, (CONVEX_FACE_VERTICES)
+        bra     BakedLoadE1M1X3FlatContourBody
+        nop
+BakedLoadE1M1X3FlatContourRegs:
+        sm      (TEXTURE_FACE_RETURN), R11
+        bra     BakedLoadE1M1X3FlatContourBody
+        nop
+.ifdef PLAYABLE_WORLD_SCREEN_CACHE
+FlatX3WorldScreenClipped:
+        lm      R0, (TEXTURE_RASTER_RETURN)
+        sm      (TEXTURE_FACE_RETURN), R0
+        iwt     R1, #BakedFaceSampler
+        sm      (TEXTURE_SAMPLE_ROUTINE), R1
+        move    R10, R11
+        lm      R12, (CONVEX_SCREEN_COUNT)
+.endif
+BakedLoadE1M1X3FlatContourBody:
+        BakedCopyFlatViewCache 0, 1
+        GSU_ABSOLUTE_GOTO BakedClipX3StaticWorld
+.endif
+
+.include "quake/TextureShadedViewCache.sgs"
+
+.if .defined(PLAYABLE_SWITCHED_LIGHTS) && (BSP_RENDER_SCALE = 3) && !PACKET_SELECTOR_FAN_CACHE_X3
+.include "quake/SwitchedGridCache.sgs"
+.endif

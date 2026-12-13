@@ -6,13 +6,11 @@
         with    R1
         sub     R5
         move    R0, R7
-        with    R0
         sub     R5
         move    R2, R0
   .ifblank baked_x_only
         sm      (CONVEX_BASE_RIGHT), R4
         move    R0, R6
-        with    R0
         sub     R4
         sm      (CONVEX_DELTA_RIGHT), R0
   .else
@@ -28,7 +26,6 @@
         move    R12, #10
         iwt     R13, #DivideLoop
 DivideLoop:
-        with    R0
         add     R0
         with    R3
         add     R3

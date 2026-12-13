@@ -2,9 +2,294 @@
 ; copied over shared-code windows; the S-CPU restores the
 ; original GSUCODE bytes before the legacy path or another technique runs.
 
+.if .defined(PAIR_CACHED_T4_LOOP) && .defined(PLAYABLE_PAIRED_NO_PIXEL_REPEAT)
+  .ifndef PAIR_R11_LIGHTMAP_BASE
+PAIR_R11_LIGHTMAP_BASE = 1
+  .endif
+.endif
+
 .segment "GSU_T4_RASTER_CODE"
 
+.ifdef PLAYABLE_E1M1_X3_WORLD_CLIP
+DEFINE_TEXTURE_SHADED_RASTER T4TextureRasterPolygonShaded, 1, TextureCacheActiveEdgeShaded, TextureIntersectActiveEdgeShadedSampleY, T4TextureStageLightmapEdge, 1
+.else
 DEFINE_TEXTURE_SHADED_RASTER T4TextureRasterPolygonShaded, 1, TextureCacheActiveEdgeShaded, TextureIntersectActiveEdgeShaded, T4TextureStageLightmapEdge, 1
+.endif
+
+.if .defined(PLAYABLE_PAIRED_WORLD_CODE) && .defined(PLAYABLE_SHORT_LIGHTMAP_CARRY) && ((BSP_RENDER_SCALE = 2) || ((BSP_RENDER_SCALE = 3) && .defined(PLAYABLE_E1M1_SHADED_PROJECTOR))) && .defined(PLAYABLE_MAP_ID)
+; Final 1..7-pixel paired world block. Keeps CBR on WorldPairedCache so the
+; DDA loop and endpoint reload run 100% cached via PairedCoordinateLoop /
+; PairedCoordinateDone instead of falling out to uncached TextureBuildCoordinateLoop.
+PairedFinalShortBlock:
+.ifndef PAIR_CACHED_T4_LOOP
+        to      R4
+        from    R1
+        sub     R0
+        inc     R1
+        sm      (TEXTURE_SIGN_S), R1
+        jal     PairedReadEndpoint
+.endif
+.ifdef PAIR_CACHED_T4_LOOP
+  .ifdef PAIR_R11_LIGHTMAP_BASE
+        ; R4 is 1 (2-pixel), 2 (3-pixel), or 3..7 (4..8-pixel).
+        from    R4
+        sub     #3
+        bmi     PairedFinalOneOrTwo
+        nop
+        with    R4
+        sub     #2
+  .else
+        ; WorldPairedCache already decremented R4 and handled the 2-pixel case (R4 == 0).
+        ; Remaining R4 is 1 (3-pixel) or 2..6 (4..8-pixel).
+        dec     R4
+        beq     PairedFinalOneOrTwo
+        nop
+  .endif
+        from    R4
+        add     R4
+        add     R0
+        from    R4
+        to      R12
+        add     #2
+        move    R8, R6
+.ifdef PLAYABLE_EMPTY_COMPOSED
+        iwt     R4, #GSU_SHORT_CARRY_PAIRS_OFFSET - 4
+        to      R4
+        add     R4
+        movew   R10, (R4)
+        inc     R4
+        inc     R4
+        movew   R13, (R4)
+.else
+        iwt     R4, #TextureShortCarryPairs - 4
+        to      R4
+        add     R4
+        sub     R0
+        ramb
+        movew   R10, (R4)
+        inc     R4
+        inc     R4
+        movew   R13, (R4)
+        inc     R0
+        ramb
+.endif
+        GSU_ABSOLUTE_GOTO PairedShortCarryCached
+.else
+        from    R4
+        to      R1
+        sub     #3
+        bmi     PairedFinalOneOrTwo
+        nop
+        move    R0, R4
+        sm      (TEXTURE_BLOCK_END_T), R6
+        GSU_ABSOLUTE_GOTO TextureLightmapShortCarrySetup
+PairedShortCarryFinish:
+        lm      R5, (TEXTURE_SPAN_S)
+        lm      R6, (TEXTURE_SPAN_T)
+        move    R11, #0
+        iwt     R10, #GSU_TEXTURE_BLOCK_COORDS_OFFSET+4
+        iwt     R13, #PairedCoordinateLoop
+        jmp     R13
+        with    R1
+.endif
+PairedFinalOneOrTwo:
+.ifdef PAIR_R11_LIGHTMAP_BASE
+        dec     R4
+        beq     PairedFinalTwoPixels
+        nop
+        iwt     R10, #GSU_TEXTURE_BLOCK_COORDS_OFFSET+24
+        move    R11, R10
+.else
+        iwt     R10, #GSU_TEXTURE_BLOCK_COORDS_OFFSET+4
+  .ifndef PAIR_CACHED_T4_LOOP
+        dec     R4
+        beq     PairedFinalStoreEndpoints
+        nop
+  .endif
+.endif
+        lm      R1, (TEXTURE_SPAN_S)
+        lm      R2, (TEXTURE_SPAN_T)
+        from    R5
+        sub     R1
+        asr
+        bpl     PairedFinalHalfSReady
+        nop
+        adc     #0
+PairedFinalHalfSReady:
+        add     R1
+        movew   (R10), R0
+        inc     R10
+        inc     R10
+        from    R6
+        sub     R2
+        asr
+        bpl     PairedFinalHalfTReady
+        nop
+        adc     #0
+PairedFinalHalfTReady:
+        add     R2
+        movew   (R10), R0
+        inc     R10
+        inc     R10
+.ifdef PAIR_R11_LIGHTMAP_BASE
+        bra     PairedFinalStoreEndpoints
+        nop
+PairedFinalTwoPixels:
+        iwt     R10, #GSU_TEXTURE_BLOCK_COORDS_OFFSET+28
+        move    R11, R10
+.endif
+PairedFinalStoreEndpoints:
+        movew   (R10), R5
+        inc     R10
+        inc     R10
+        movew   (R10), R6
+.ifdef PAIR_PIXEL_REPEAT
+        move    R11, #0
+.endif
+        GSU_ABSOLUTE_GOTO PairedCoordinateDone
+.endif
+
+.if .defined(PLAYABLE_PAIRED_WORLD_CODE) && ((BSP_RENDER_SCALE = 2) || ((BSP_RENDER_SCALE = 3) && .defined(PLAYABLE_E1M1_SHADED_PROJECTOR))) && .defined(PLAYABLE_PAIRED_CACHED_SHORT_SPANS) && .defined(PLAYABLE_PAIRED_TEXEL_REUSE) && (BSP_COMPOSED_CACHE_SELECTED_FACE_COUNT = 0) && .defined(PLAYABLE_SHORT_LIGHTMAP_CARRY) && .defined(PLAYABLE_PAIRED_FAST_INTERPOLATION) && .defined(BSP_WORLD_LIGHTMAP_CLOSED_GRID_PROVEN) && (BSP_WORLD_LIGHTMAP_CLOSED_GRID_PROVEN <> 0)
+; Warm paired grids reuse every span of width >= 2 pixels (keeping WorldPairedCache
+; resident without CBR thrash). Cold faces check width locally before ROM grid setup.
+WorldPairedSpanAdmit:
+        ; When WORLD_PROOF is zero, WorldPairedCache never ran on this face so CBR
+        ; is already on TexturePrimeLightmapCache.
+        lm      R0, (GSU_TEXTURE_ENDPOINT_WORLD_PROOF_OFFSET)
+        moves   R0, R0
+        beq     WorldPairedOrdinaryUnbuffered
+        nop
+WorldPairedSpanAdmitProven:
+        from    R3
+        to      R6
+        sub     R1
+WorldPairedSpanAdmitProvenR6:
+        lm      R0, (TEXTURE_SIGN_SHADE)
+        asr
+        bmi     WorldPairedOrdinaryBuffered
+        nop
+        bne     WorldPairedWarm
+        nop
+  .if BSP_RENDER_SCALE = 3
+        ibt     R2, #4
+  .else
+        ibt     R2, #(PLAYABLE_PAIRED_MIN_SPAN_WIDTH - 1)
+  .endif
+        from    R6
+        cmp     R2
+        bcs     WorldPairedPrepare
+        nop
+WorldPairedOrdinaryBuffered:
+        ; WORLD_PROOF != 0 guarantees READ_PTR != 0 and CBR is already on
+        ; TexturePrimeLightmapCache. R1=SPAN_X, R3=SPAN_END_X, R6=R3-R1.
+  .ifdef PLAYABLE_EMPTY_COMPOSED
+        GSU_ABSOLUTE_GOTO TextureOrdinaryBufferedFast
+  .else
+        GSU_ABSOLUTE_GOTO TexturePerspectiveReciprocalReady
+  .endif
+WorldPairedWarm:
+        ; Warm paired grid: all widths (including width 1) stay in WorldPairedCache
+        ; without CBR thrash.
+        GSU_ABSOLUTE_GOTO WorldPairedCache
+WorldPairedPrepare:
+        lm      R11, (TEXTURE_SPAN_RETURN)
+        iwt     R8, #.loword(WorldPairedPrepareROM)
+        iwt     R9, #(.bankbyte(WorldPairedPrepareROM) & $7F)
+        from    R8
+        ljmp    R9
+        nop
+WorldPairedOrdinaryUnbuffered:
+        GSU_ABSOLUTE_GOTO TextureDrawSpanLightmappedDenominator
+.endif
+
+.if .defined(PLAYABLE_PAIRED_CACHED_SHORT_SPANS) && .defined(PLAYABLE_PAIRED_WORLD_CODE) && ((BSP_RENDER_SCALE = 2) || ((BSP_RENDER_SCALE = 3) && .defined(PLAYABLE_E1M1_SHADED_PROJECTOR)))
+; Cold bank-$70 tails for the 512-byte RAM-cached T4WorldEdgeLoopRAM kernel.
+T4StageEnterRAM:
+        iwt     R0, #GSU_LIGHTMAP_ROW_STAGE_OFFSET
+        sm      (TEXTURE_COORD_PTR), R0
+        iwt     R0, #T4TextureStageLightmapEdge
+        sm      (TEXTURE_LIGHTMAP_FAST_ROUTINE), R0
+        GSU_ABSOLUTE_GOTO T4WorldEdgeLoopRAM
+
+T4RomForwardStep:
+        lm      R12, (CONVEX_SCREEN_COUNT)
+T4RomForwardRetry:
+        move    R10, R9
+        dec     R12
+        beq     T4RomDone
+        nop
+        jal     T4RomWalkForward
+        bpl     T4RomForwardRetry
+        nop
+        sm      (CONVEX_FORWARD_PTR), R10
+        GSU_ABSOLUTE_GOTO T4RomForwardAccepted
+
+T4RomReverseStep:
+        lm      R12, (CONVEX_SCREEN_COUNT)
+T4RomReverseRetry:
+        move    R10, R9
+        dec     R12
+        beq     T4RomDone
+        nop
+        jal     T4RomWalkReverse
+        bpl     T4RomReverseRetry
+        nop
+        sm      (CONVEX_REVERSE_PTR), R10
+        GSU_ABSOLUTE_GOTO T4RomReverseAccepted
+
+T4RomDone:
+        GSU_ABSOLUTE_GOTO T4LightmapReplayAvailable
+
+T4RomRightReverse:
+        TEXTURE_STAGE_SWAP_PAIRS T4RomRightReverseSwapLoop
+        sm      (TEXTURE_COORD_PTR), R10
+        GSU_ABSOLUTE_GOTO T4RomNextRow
+
+T4RomUnityOutputsCold:
+        ; Unity perspective factor: S, T, depth equal lower vertex; X uses CONVEX_FACTOR.
+        lm      R8, (TEXTURE_BASE_S)
+        lm      R9, (TEXTURE_BASE_T)
+        lm      R10, (TEXTURE_COORD_PTR)
+        dec     R8
+        dec     R8
+        movew   R5, (R8)
+        movew   R7, (R9)
+        with    R7
+        sub     R5
+        inc     R9
+        inc     R9
+        move    R12, #3
+        iwt     R13, #@UnityCopy
+@UnityCopy:
+        inc     R9
+        inc     R9
+        movew   R0, (R9)
+        with    R10
+        add     #4
+        movew   (R10), R0
+        loop
+        nop
+        lm      R6, (CONVEX_FACTOR)
+        BSP_SIGNED_MUL_SCALED8_SHIFT12 R7
+        add     R5
+        with    R10
+        sub     #12
+        movew   (R10), R0
+        GSU_ABSOLUTE_GOTO T4RomReturnDispatch
+
+T4RomEdgeDivCacheMiss:
+        iwt     R10, #T4RomEdgeLocalCacheFill
+        GSU_ABSOLUTE_GOTO T4RomPerspLookup
+T4RomEdgeLocalCacheFill:
+        movew   (R7), R9
+        inc     R7
+        inc     R7
+        movew   (R7), R6
+        inc     R7
+        inc     R7
+        movew   (R7), R13
+        GSU_ABSOLUTE_GOTO T4RomDivLoaded
+.endif
 
 ; Walkers now share resident padding. Retain the old dead fallback envelope
 ; so the CPU copy extent and every following packed ROM load stay unchanged.
@@ -75,27 +360,7 @@ T4TextureEdgePerspectiveLookupPrepared:
 .segment "GSU_T4_STAGE_CODE"
 
 T4TextureStageLightmapEdge:
-        lm      R10, (TEXTURE_COORD_PTR)
-        with    R10
-        add     R2
-        movew   (R10), R0
-        with    R10
-        add     #4
-        movew   (R10), R8
-        with    R10
-        add     #4
-        movew   (R10), R9
-        with    R10
-        add     #4
-        movew   (R10), R12
-        ; Left edges return directly; only right edges finish the row.
-        dec     R2
-        bpl     T4TextureStageLightmapFinishRight
-        nop
-        ret
-        nop
-T4TextureStageLightmapFinishRight:
-        GSU_ABSOLUTE_GOTO T4TextureStageLightmapRight
+        TEXTURE_STAGE_INTERLEAVED_EDGE T4TextureStageLightmapRight
         .res 32 - (* - T4TextureStageLightmapEdge)
 DEFINE_TEXTURE_EDGE_PERSPECTIVE_LOOKUP T4TextureEdgePerspectiveLookup
         .res GSU_T4_STAGE_CODE_CAPACITY - (* - T4TextureStageLightmapEdge)

@@ -1,0 +1,268 @@
+; Per-frame X2 Q7 world vertex screen-coordinate cache builder.
+; Stored in upper CPU ROM BSP_CPU_MAP_PALETTE (0 bytes in ROM0 and 0 bytes in
+; 0..300000 GSU ROM) and copied into bank-$70 RAM at GSU_X2_WORLD_SCREEN_CODE_OFFSET
+; (just below the bank-$70 screen cache) at boot and on SyncTextureDivideQ12Mirror.
+; X3 builder lives in the $D940 RAM NOP gap (TexturePolygonProjection.sgs);
+; X2/X3 Flat replay lives in the $D817/$D7E1 RAM NOP gap;
+; X2/X3 Full replay lives in GSU_T4_PROJECTION_CODE ($DA15..$DA7F).
+.if .defined(PLAYABLE_WORLD_SCREEN_CACHE) && (BSP_RENDER_SCALE = 2)
+.pushseg
+.segment "BSP_CPU_MAP_PALETTE"
+.export WorldScreenBuildCodeLoad
+WorldScreenBuildCodeLoad:
+.org GSU_X2_WORLD_SCREEN_CODE_OFFSET
+.include "quake/t4/X3ProjectionBody.i"
+
+BuildWorldScreenCacheReprimeRAM:
+        cache
+        bra     WorldScreenBuildDepthReady
+        nop
+BuildWorldScreenCacheRAM:
+        cache
+WorldScreenBuildLoop:
+        movew   R0, (R10)               ; outcode (R10 at +6, bank $71)
+        moves   R0, R0
+        bne     WorldScreenBuildClipped
+        dec     R10                     ; R10 -> +5
+        dec     R10                     ; R10 -> +4 (depth)
+        movew   R9, (R10)               ; R9 = depth (preserved by projector)
+        from    R9
+        sub     #1                      ; 0 -> $FFFF (>= LOOKUP_ENTRIES)
+        iwt     R4, #GSU_DIVIDE_Q12_HOT_MIRROR_LOOKUP_ENTRIES
+        cmp     R4
+        bcs     WorldScreenBuildMissCold
+        add     R0                      ; delay slot: 2*(depth-1)
+        add     R0                      ; 4*(depth-1)
+        iwt     R4, #GSU_DIVIDE_Q12_HOT_MIRROR_OFFSET
+        with    R4
+        add     R0
+        sub     R0
+        ramb                            ; bank $70
+        movew   R12, (R4)
+        inc     R4
+        inc     R4
+        movew   R13, (R4)
+        inc     R0
+        ramb                            ; bank $71
+WorldScreenBuildDepthReady:
+        dec     R10
+        dec     R10
+        movew   R1, (R10)               ; up (R10 at +2)
+        link    #3
+        bra     WorldScreenProjectComponent
+        nop
+        iwt     R1, #BSP_VIEW_CENTER_Y_Q7
+        to      R2
+        from    R1
+        sub     R0                      ; R2 = screen_y_Q7 (preserved across 2nd call)
+        dec     R10
+        dec     R10
+        movew   R1, (R10)               ; right (R10 at +0)
+        link    #3
+        bra     WorldScreenProjectComponent
+        nop
+        iwt     R1, #BSP_VIEW_CENTER_X_Q7
+        to      R1
+        add     R1                      ; R1 = screen_x_Q7
+WorldScreenBuildStoreXY:
+        sub     R0
+        ramb                            ; bank $70
+        movew   (R5), R1                ; store screen_x_Q7
+        with    R10
+        add     #14                     ; +0 -> next +6 (overlaps RAM store)
+        inc     R5
+        inc     R5
+        movew   (R5), R2                ; store screen_y_Q7
+        inc     R0
+        ramb                            ; bank $71
+        inc     R5
+        dec     R7
+        bne     WorldScreenBuildLoop
+        inc     R5                      ; R5 += 4 total
+WorldScreenBuildDone:
+        GSU_ABSOLUTE_GOTO BuildPacketViewCacheDone
+WorldScreenBuildMissCold:
+        moves   R9, R9
+        beq     WorldScreenBuildZeroDepth
+        nop
+        sm      (CONVEX_CURRENT_PTR), R10
+        move    R2, R9
+        iwt     R10, #BuildWorldScreenCacheMissReturnRAM
+        GSU_ABSOLUTE_GOTO TextureDivideQ12HotMirrorMissCold
+WorldScreenBuildZeroDepth:
+        iwt     R1, #BSP_VIEW_CENTER_X_Q7
+        iwt     R2, #BSP_VIEW_CENTER_Y_Q7
+        with    R10
+        sub     #4                      ; +4 -> +0
+        bra     WorldScreenBuildStoreXY
+        nop
+WorldScreenBuildClipped:
+        ; Delay slot of bne decremented R10 from +6 to +5.
+        sub     R0
+        ramb                            ; bank $70
+        iwt     R0, #$8000
+        movew   (R5), R0                ; sentinel screen_x = $8000
+        move    R0, #1
+        ramb                            ; bank $71
+        with    R10
+        add     #9                      ; +5 + 9 = next +6
+        with    R5
+        add     #4
+        dec     R7
+        beq     WorldScreenBuildDone
+        nop
+        GSU_ABSOLUTE_GOTO WorldScreenBuildLoop
+        DEFINE_CACHED_COMPONENT_PROJECTOR WorldScreenProjectComponent, WorldScreenDivideLoaded, WorldScreenDivideReady, 2
+BuildWorldScreenCacheRAMEnd:
+; Uncached X2 Flat direct firstY/lastY clamp and straight-line quad Y-classifier.
+; Deliberately executes NO `cache` so CBR stays pinned to $3530..$372F across
+; consecutive unclipped world faces (FlatX2WorldScreenLoop runs cached in $3530..$372F).
+; Entry from FlatX2WorldScreenLoop: R2=minY, R3=maxY, R5=endPtr, R9=minYPtr.
+FlatX2WorldScreenPostLoop:
+        ibt     R0, #63
+        add     R2
+        bpl     @FirstYPos
+        add     R0
+        sub     R0
+@FirstYPos:
+        hib
+        move    R2, R0
+        ibt     R1, #BSP_VIEW_HEIGHT
+        sub     R1
+        bcs     FlatX2WorldScreenReject
+        dec     R1
+        ibt     R0, #65
+        from    R3
+        sub     R0
+        bmi     FlatX2WorldScreenReject
+        add     R0
+        hib
+        cmp     R1
+        bcc     @LastYReady
+        nop
+        move    R0, R1
+@LastYReady:
+        cmp     R2
+        bmi     FlatX2WorldScreenReject
+        swap                            ; Delay slot; R0 is dead on reject.
+        lsr
+        ibt     R4, #65
+        add     R4
+        ; Interleave ALU work between the four SM stores to hide RAM write stalls
+        ; and precompute R6 = (firstY << 7) + 65 while R4 = 65 is already loaded.
+        sm      (CONVEX_TOP_PTR), R0
+        from    R2
+        swap
+        lsr
+        add     R4
+        sm      (CONVEX_SCREEN_END_PTR), R5
+        move    R6, R0
+        sm      (CONVEX_FORWARD_PTR), R9
+        iwt     R0, #TEXTURE_SCREEN + 40
+        sm      (CONVEX_REVERSE_PTR), R9
+        from    R5
+        sub     R0
+        bne     FlatX2WorldScreenNotQuad
+        nop
+        ; Direct straight-line quad Y-classifier (R2=CONVEX_RASTER_Y, R5=endPtr).
+        lm      R1, (TEXTURE_SCREEN+2)          ; y0
+        lm      R7, (TEXTURE_SCREEN+12)         ; y1
+        from    R7
+        to      R4
+        sub     R1                              ; d0 = y1 - y0
+        beq     FlatX2WorldScreenMonotone
+        nop
+        lm      R8, (TEXTURE_SCREEN+22)         ; y2
+        from    R8
+        to      R3
+        sub     R7                              ; d1 = y2 - y1
+        beq     FlatX2WorldScreenMonotone
+        nop
+        from    R4
+        xor     R3
+        bpl     FlatX2WorldScreenMonotone
+        nop
+        lm      R9, (TEXTURE_SCREEN+32)         ; y3
+        from    R9
+        to      R4
+        sub     R8                              ; d2 = y3 - y2
+        beq     FlatX2WorldScreenMonotone
+        nop
+        from    R3
+        xor     R4
+        bpl     FlatX2WorldScreenMonotone
+        nop
+        from    R1
+        sub     R9                              ; d3 = y0 - y3
+        beq     FlatX2WorldScreenMonotone
+        nop
+        xor     R4
+        bmi     FlatX2WorldScreenNonmonotoneStub
+        nop
+FlatX2WorldScreenMonotone:
+        move    R0, R6
+        GSU_ABSOLUTE_GOTO FlatMonotoneRowLoop
+FlatX2WorldScreenReject:
+        lm      R11, (TEXTURE_RASTER_RETURN)
+        ret
+        nop
+FlatX2WorldScreenNotQuad:
+        bmi     FlatX2WorldScreenMonotone
+        nop
+FlatX2WorldScreenPoly:
+        lm      R12, (CONVEX_SCREEN_COUNT)
+        from    R5
+        to      R9
+        sub     #8
+        iwt     R10, #TEXTURE_SCREEN+2
+        movew   R3, (R9)
+        ; Peel initial nonzero edge so @PolyLoop never checks R4 == 0 and skips
+        ; move R4, R8 on same-sign edges.
+@FindFirstDir:
+        movew   R0, (R10)
+        to      R4
+        sub     R3
+        move    R3, R0
+        with    R10
+        add     #10
+        moves   R4, R4
+        bne     @DirReady
+        dec     R12
+        bne     @FindFirstDir
+        nop
+        bra     FlatX2WorldScreenMonotone
+        nop
+@DirReady:
+        ibt     R5, #3
+        iwt     R13, #@PolyLoop
+@PolyLoop:
+        movew   R0, (R10)
+        to      R8
+        sub     R3
+        move    R3, R0
+        beq     @PolyNext
+        inc     R10
+        from    R4
+        xor     R8
+        bpl     @PolyNext
+        nop
+        dec     R5
+        beq     FlatX2WorldScreenNonmonotoneStub
+        nop
+        move    R4, R8
+@PolyNext:
+        with    R10
+        add     #8
+        loop
+        inc     R10
+        bra     FlatX2WorldScreenMonotone
+        nop
+FlatX2WorldScreenNonmonotoneStub:
+        GSU_ABSOLUTE_GOTO FlatX2WorldScreenNonmonotone
+WorldScreenCodeSlotEnd:
+.assert (BuildWorldScreenCacheRAM - BuildWorldScreenCacheReprimeRAM) < GSU_CACHE_LINE_BYTES, error, "BuildWorldScreenCacheRAM left first cache line"
+.assert (WorldScreenCodeSlotEnd - BuildWorldScreenCacheReprimeRAM) <= GSU_X2_WORLD_SCREEN_CODE_CAPACITY, error, "X2 world screen builder/post-loop exceeds bank-70 code slot"
+        .res    GSU_X2_WORLD_SCREEN_CODE_CAPACITY - (WorldScreenCodeSlotEnd - BuildWorldScreenCacheReprimeRAM), $01
+.reloc
+.popseg
+.endif

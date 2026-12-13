@@ -111,10 +111,20 @@ def build_basic_gameplay(archive, bsp, entities, models, row, brushes, *, map_na
     if map_name == "e1m2":
         payloads[Path("QuakeBSPQuakeCInitSparse.bin")] = sparse_initial(
             payloads[Path("QuakeBSPQuakeCGlobals.bin")] + edicts[:grunt_start])
+    if map_name == "e1m4":
+        from snes_tooling.quake.quake_liquid_hull import liquid_hull
+
+        water, packed = liquid_hull(
+            bsp, (*hull_origin[:2], hull_origin[2] + 22), fractional_planes=True)
+        metadata["stockLiquids"] = water
+        constants.update(QC_LIQUID_ROOT=water["root"] * 16, QC_LIQUID_CEILING=water["ceilingQ4"])
+        constants.setdefault("QC_FIELD_RADSUIT_FINISHED", 2 * program.fields["radsuit_finished"][1])
+        payloads[Path("QuakeBSPLiquids.bin")] = packed
     # Inline models retain their signon poses. Only the subsequently merged
     # pickup visibility states belong to this frame's mutable brush row.
     rows = (replace(row, index=0, brushes=()),)
-    if map_name in ("e1m2", "e1m3"):
+    has_machinery = map_name in ("e1m2", "e1m3", "e1m4")
+    if has_machinery:
         from snes_tooling.quake.quake_e1m2_machinery import (
             add_e1m2_pose_rows, build_e1m2_machinery,
             e1m2_machinery_constants, e1m2_machinery_outputs,
@@ -126,6 +136,10 @@ def build_basic_gameplay(archive, bsp, entities, models, row, brushes, *, map_na
             from snes_tooling.quake.quake_e1m3_machinery import build_e1m3_machinery
             builder = build_e1m3_machinery
             key_kind = "goldKey"
+        elif map_name == "e1m4":
+            from snes_tooling.quake.quake_e1m4_machinery import build_e1m4_machinery
+
+            builder = build_e1m4_machinery
         machinery = builder(program, archive, models, entities, drop)
         rows = add_e1m2_pose_rows(rows, brushes, machinery)
         from snes_tooling.quake.quake_start_ambient import key_actor
@@ -143,6 +157,6 @@ def build_basic_gameplay(archive, bsp, entities, models, row, brushes, *, map_na
             constants.update({f"QC_KNIGHT_KEY_{axis}": coordinate
                               for axis, coordinate in zip("XYZ", key["renderOriginQ2"], strict=True)})
     include = "".join(f"{key} = {value}\n" for key, value in constants.items()).encode("ascii")
-    if map_name in ("e1m2", "e1m3"):
+    if has_machinery:
         include += e1m2_machinery_constants(machinery)
     return rows, include, metadata, payloads

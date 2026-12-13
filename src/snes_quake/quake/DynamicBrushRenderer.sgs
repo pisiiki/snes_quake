@@ -12,61 +12,58 @@ DynamicBrushOverlayStart:
 .include "DynamicBrushRaster.sgs"
 .include "DynamicBrushArbiter.sgs"
 .include "DynamicBrushArbiterSpan.sgs"
-; The fragment loader has returned before any facing query. Its old return
-; word is free while the exact predicate uses State84. R13 stays untouched;
-; all caller-live data other than R0/R11 is already dead across the old dot.
-BRUSH_FACING_LAZY_RETURN = BRUSH_FRAGMENT_LOAD_RETURN
+; BrushFaceLazyFacing and BrushFaceLazyMiss live in $9550..$974F. Reuse
+; this retired $A78E..$A7CF envelope for the slow overlap scan fallback.
         .res $1B8E - (* - DynamicBrushOverlayStart), $01
-BrushFaceLazyFacing:
-        lm      R0, (BRUSH_CURRENT_FRAGMENT_ID)
-        moves   R0, R0
-        bpl     BrushFaceLazyMiss
+BrushArbiterStageOverlapSlow:
+        from    R1
+        cmp     R4
+        bcs     @MinOk
         nop
-        ; KNOWN is bit15; double to test BACK in bit14 without extra masks.
-        add     R0
-        bmi     BrushFaceLazyHitDone
-        sub     R0                      ; Single-byte delay clears either result.
-        inc     R0
-BrushFaceLazyHitDone:
-        ret
-BrushFaceLazyMiss:
-        sm      (BRUSH_FACING_LAZY_RETURN), R11
-        jal     BrushFaceFrontFacing
-        move    R3, R0                   ; Exact0/1 survives pointer reconstruction.
-        dec     R0
-        iwt     R1, #BRUSH_LINK_BACKFACING_TAG
-        and     R1
-        iwt     R1, #BRUSH_LINK_KNOWN_TAG
-        or      R1
-        ; Clear both old memo bits before installing the authoritative result.
-        lm      R1, (BRUSH_CURRENT_FRAGMENT_ID)
-.if BSP_BRUSH_TEN_BIT_LINKS
-        iwt     R2, #BRUSH_LINK_PAYLOAD_MASK ; Preserve packed next bit9.
-.else
-        iwt     R2, #BRUSH_LINK_FRAGMENT_MASK
-.endif
-        with    R1
-        and     R2
-        or      R1
-        sm      (BRUSH_CURRENT_FRAGMENT_ID), R0
-        lm      R1, (BRUSH_CURRENT_LINK)
-        with    R1
-        add     R1
-        with    R1
-        add     R1
-        iwt     R10, #BRUSH_LINKS
-        with    R10
-        add     R1
-        movew   (R10), R0
-        move    R0, R3
-        lm      R11, (BRUSH_FACING_LAZY_RETURN)
-        ret
-BrushFaceLazyEnd:
-.assert .loword(BrushFaceLazyFacing) = $A78E, lderror, "Lazy facing left retired padding"
-.assert .loword(BrushFaceLazyEnd) <= $A7E9, lderror, "Lazy facing exceeds retired padding"
+        sm      (BRUSH_ARB_STAGE_HULL_MIN_X), R1
+@MinOk:
+        from    R5
+        cmp     R3
+        bcs     @MaxOk
+        nop
+        sm      (BRUSH_ARB_STAGE_HULL_MAX_X), R3
+@MaxOk:
+        iwt     R9, #GSU_BRUSH_ROW_STAGE_OFFSET+2
+        ibt     R2, #20
+        ibt     R7, #$7F
+BrushArbiterStageOverlapLoop:
+        movew   R0, (R9)
+        to      R4
+        lob
+        hib
+        to      R5
+        and     R7
+        from    R3
+        sub     R4
+        bcc     BrushArbiterStageOverlapAdvance
+        nop
+        from    R5
+        sub     R1
+        bcc     BrushArbiterStageOverlapAdvance
+        nop
+        move    R0, #1
+        sm      (BRUSH_ARB_STAGE_CONTESTED), R0
+BrushArbiterStageOverlapDone:
+        lm      R12, (BRUSH_ARB_STAGE_COUNT)
+        GSU_ABSOLUTE_GOTO BrushArbiterStageRecordReady
+BrushArbiterStageOverlapAdvance:
+        with    R9
+        add     R2
+        dec     R12
+        bne     BrushArbiterStageOverlapLoop
+        nop
+        bra     BrushArbiterStageOverlapDone
+        nop
+.assert * - BrushArbiterStageOverlapSlow <= $41, error, "BrushArbiterStageOverlapSlow exceeds retired $A78E envelope"
+        .res $41 - (* - BrushArbiterStageOverlapSlow), $01
 
 ; Keep the following brush entries and T4 fallback windows pinned.
-.if .defined(PLAYABLE_MAP_ID) && (BSP_RENDER_SCALE = 2)
+.if .defined(PLAYABLE_MAP_ID) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_E1M1_X3_WORLD_CLIP))
 ; T4 passes the bounds comparison in carry and the marker address in R10.
 ; A bounded peek at the second following token proves there is no contest.
 BrushArbiterCheckSingleton:
@@ -134,14 +131,7 @@ BrushRendererComposeReady:
         ; Packet selection's Q2 camera cache is phase-overlaid with the
         ; near-clip return words. Dynamic fragments invoke that clipper many
         ; times, so preserve a brush-private copy for every later face cull.
-.if BSP_QUAKEC_GAMEPLAY
-        lm      R0, (GSU_PLAYABLE_CAMERA_Q2_X)
-        sm      (BRUSH_CAMERA_Q2_X), R0
-        lm      R0, (GSU_PLAYABLE_CAMERA_Q2_Y)
-        sm      (BRUSH_CAMERA_Q2_Y), R0
-        lm      R0, (GSU_PLAYABLE_CAMERA_Q2_Z)
-        sm      (BRUSH_CAMERA_Q2_Z), R0
-.else
+.if !BSP_QUAKEC_GAMEPLAY
         lm      R0, (CAMERA_X)
         with    R0
         add     R0
@@ -212,10 +202,14 @@ BuildPacketViewCacheIfNeeded:
 ; Source tiles occupy the first eleven columns of each 16-tile planar row.
 ; PLOT keeps unwritten pixels, including holes between clipped polygon spans.
 ClearFreshX3Rows:
+        cache
         iwt     R13, #ClearFreshX3Word
 ClearFreshX3Row:
-        iwt     R12, #((BSP_VIEW_WIDTH+7)/8)*32
+        iwt     R12, #((BSP_VIEW_WIDTH+7)/8)*16
 ClearFreshX3Word:
+        movew   (R10), R0
+        inc     R10
+        inc     R10
         movew   (R10), R0
         inc     R10
         loop
@@ -242,9 +236,14 @@ BrushRenderMixedFast:
 .else
         jal     BrushRenderMixedTokens
 .endif
+        .export BrushRenderMixedReturned:far
+BrushRenderMixedReturned:
+        ; LINK names this explicit NOP before the completion branch.
+        .assert BrushRenderMixedReturned - BrushRenderMixedFast = 5, error, "Mixed painter link must name the five-byte JAL continuation"
         nop
         bra     BrushRenderComplete
         nop
+        .res GSU_T4_BRUSH_FALLBACK_OFFSET - GSU_BRUSH_CODE_OFFSET - (* - DynamicBrushOverlayStart), $01
 BrushRenderFallbackWorld:
         jal     TextureRenderFaces
         nop

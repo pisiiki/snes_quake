@@ -39,6 +39,9 @@ QuakeCHealthPacks:
 ; and health fields use the same WRAM bank as the existing QuakeC service.
 QuakeCHealthTouch:
         RW_assume a16i16
+        lda     f:QuakeCHealthMask
+        beq     @Reject
+        tay
         lda     a:qce+QC_ENTITY_STRIDE+QC_FIELD_HEALTH
         beq     @Reject
         bmi     @Reject
@@ -48,26 +51,35 @@ QuakeCHealthTouch:
         rtl
 @Scan:
         ldx     #0
-@Box:
-        lda     f:QuakeCHealthMask
-        and     f:QuakeCHealthPacks,x
-        bne     :+
-        jmp     @Next
-:       cpx     #QC_REGULAR_HEALTH_COUNT*HEALTH_RECORD_BYTES
-        bcs     @Bounds
-        lda     a:qce+QC_ENTITY_STRIDE+QC_FIELD_HEALTH
         cmp     a:qce+QC_ENTITY_STRIDE+QC_FIELD_MAX_HEALTH
-        bcc     @Bounds
-        jmp     @Next
+        bcc     @Box
+.if QC_REGULAR_HEALTH_COUNT = QC_HEALTH_COUNT
+        rtl
+.else
+        ldx     #QC_REGULAR_HEALTH_COUNT*HEALTH_RECORD_BYTES
+.endif
+@Box:
+        tya
+        and     f:QuakeCHealthPacks,x
+        beq     @Next
 @Bounds:
         .repeat 3, Axis
         lda     a:w_from+2*Axis
         sec
         sbc     f:QuakeCHealthPacks+2+4*Axis,x
         cmp     f:QuakeCHealthPacks+4+4*Axis,x
-        bcc     :+
-        jmp     @Next
-:       .endrepeat
+        bcs     @Next
+        .endrepeat
+        bra     @Pickup
+@Next:
+        txa
+        clc
+        adc     #HEALTH_RECORD_BYTES
+        tax
+        cpx     #QC_HEALTH_COUNT*HEALTH_RECORD_BYTES
+        bcc     @Box
+        rtl
+@Pickup:
         lda     a:qce+QC_ENTITY_STRIDE+QC_FIELD_HEALTH
         clc
         adc     f:QuakeCHealthPacks+14,x
@@ -126,14 +138,22 @@ QuakeCHealthTouch:
         inc     control_revision
         inc     pickup_pixels_dirty
         plb
-@Next:
-        txa
-        clc
-        adc     #HEALTH_RECORD_BYTES
-        tax
-        cpx     #QC_HEALTH_COUNT*HEALTH_RECORD_BYTES
-        bcs     @Done
+        lda     f:QuakeCHealthMask
+        beq     @Done
+        tay
+        cpx     #(QC_REGULAR_HEALTH_COUNT-1)*HEALTH_RECORD_BYTES
+        bcs     @Continue
+        lda     a:qce+QC_ENTITY_STRIDE+QC_FIELD_HEALTH
+        cmp     a:qce+QC_ENTITY_STRIDE+QC_FIELD_MAX_HEALTH
+        bcc     @Continue
+.if QC_REGULAR_HEALTH_COUNT = QC_HEALTH_COUNT
+        rtl
+.else
+        ldx     #QC_REGULAR_HEALTH_COUNT*HEALTH_RECORD_BYTES
         jmp     @Box
+.endif
+@Continue:
+        jmp     @Next
 @Done:
         rtl
 
@@ -216,6 +236,8 @@ QuakeCExternalPickupMask:
         lda     pickup_render_mask
         rts
 
+; Y is the active viewport's MVN count. QuakeCExternalPickupMask preserves
+; it. X3 keeps live projected vertices immediately above the staged rows.
 QuakeCClearCollectedHealthPixels:
         RW_assume a16i16
         lda     pickup_pixels_dirty
@@ -235,7 +257,14 @@ QuakeCClearVisibleOutput:
         sta     f:GSU_DATA_BASE+GSU_RESIDENT_WORLD_STATUS
 .endif
         sta     f:GSU_OUTPUT
-        BSP_STATIC_COPY GSU_OUTPUT+1, GSU_OUTPUT, BSP_TEXTURE_CLEAR_BYTES-1
+        ; The store seeded two zero bytes. Propagate that word forward
+        ; for the remaining stage bytes (MVN count = remaining - 1).
+        phb
+        tya
+        ldx     #.loword(GSU_OUTPUT)
+        ldy     #.loword(GSU_OUTPUT+2)
+        mvn     #^GSU_OUTPUT, #^GSU_OUTPUT
+        plb
 :       rts
 .popseg
 .endif

@@ -11,6 +11,9 @@
 .segment "BSP_CPU_MENU_FONT"
 .endif
 RuntimeMenuFont:
+.ifdef PLAYABLE_MAP_ID
+        .incbin "../Data/QuakeBSPRuntimeMenuFont.bin"
+.else
         RUNTIME_MENU_GLYPH $00, $00, $00, $00, $00, $00, $00, $00 ; space
         RUNTIME_MENU_GLYPH $10, $10, $10, $10, $10, $00, $10, $00 ; !
         RUNTIME_MENU_GLYPH $28, $28, $28, $00, $00, $00, $00, $00 ; "
@@ -70,6 +73,7 @@ RuntimeMenuFont:
         RUNTIME_MENU_GLYPH $44, $44, $28, $10, $28, $44, $44, $00 ; X
         RUNTIME_MENU_GLYPH $44, $44, $28, $10, $10, $10, $10, $00 ; Y
         RUNTIME_MENU_GLYPH $7C, $04, $08, $10, $20, $40, $7C, $00 ; Z
+.endif
 RuntimeMenuFontEnd:
 .assert ^RuntimeMenuFont = ^(RuntimeMenuFontEnd - 1), lderror, "Menu font crosses a DMA source bank"
 .assert RuntimeMenuFontEnd - RuntimeMenuFont = RUNTIME_MENU_FONT_BYTES, error, "Runtime-menu font size changed"
@@ -114,7 +118,11 @@ RuntimeMenuFontEnd:
         .byte   row4, $FF, row5, $FF, row6, $FF, row7, $FF
 .endmacro
 RuntimeMenuHighlightFont:
+.ifdef PLAYABLE_MAP_ID
+        .incbin "../Data/QuakeBSPRuntimeMenuHighlightFont.bin"
+.else
         RUNTIME_MENU_PLAYABLE_GLYPHS RUNTIME_MENU_GLYPH_HIGHLIGHT
+.endif
 RuntimeMenuHighlightFontEnd:
 RuntimeMenuHighlightFontBytes = RuntimeMenuHighlightFontEnd - RuntimeMenuHighlightFont
 .assert ^RuntimeMenuHighlightFont = ^(RuntimeMenuHighlightFontEnd - 1), lderror, "Highlight font crosses a DMA source bank"
@@ -126,6 +134,77 @@ RuntimeMenuHighlightGlyphs:
         .byte   .lobyte(RUNTIME_MENU_HIGHLIGHT_TILE_BASE)
   .endif
 .endrepeat
+.ifdef PLAYABLE_MAP_ID
+RuntimeMenuConcharsPalette:
+        .incbin "../Data/QuakeBSPRuntimeMenuPalette.bin"
+RuntimeMenuConcharsPaletteEnd:
+.assert RuntimeMenuConcharsPaletteEnd - RuntimeMenuConcharsPalette = 64, error, "Runtime-menu CONCHARS palette must cover OBJ palettes 6 and 7"
+.popseg
+.pushseg
+.segment "BSP_CPU_WALK_RUN"
+
+RuntimeMenuOpenPPU:
+        RW_assume a8i16
+        lda     SFX_inidisp
+        sta     runtime_menu_saved_inidisp
+        lda     #inidisp(ON, DISP_BRIGHTNESS_MAX)
+        sta     SFX_inidisp
+        stz     CGADD
+        lda     CGDATAREAD
+        sta     runtime_menu_saved_backdrop
+        lda     CGDATAREAD
+        and     #$7f
+        sta     runtime_menu_saved_backdrop+1
+        lda     #224
+        sta     CGADD
+        ldx     #0
+@SavePal:
+        lda     CGDATAREAD
+        sta     f:runtime_menu_saved_palette,x
+        inx
+        cpx     #64
+        bne     @SavePal
+        lda     #224
+        sta     CGADD
+        ldx     #0
+@LoadPal:
+        lda     f:RuntimeMenuConcharsPalette,x
+        sta     CGDATA
+        inx
+        cpx     #64
+        bne     @LoadPal
+        stz     HDMAEN
+        stz     TMW
+        lda     #tm(OFF, OFF, OFF, OFF, ON)
+        sta     TM
+        stz     CGADSUB
+        lda     #RUNTIME_MENU_COLOR_WINDOW_CLOSED
+        sta     CGSWSEL
+        stz     CGADD
+        stz     CGDATA
+        stz     CGDATA
+        rtl
+
+RuntimeMenuClosePPU:
+        RW_assume a8i16
+        lda     runtime_menu_saved_inidisp
+        sta     SFX_inidisp
+        stz     CGADD
+        lda     runtime_menu_saved_backdrop
+        sta     CGDATA
+        lda     runtime_menu_saved_backdrop+1
+        sta     CGDATA
+        lda     #224
+        sta     CGADD
+        ldx     #0
+@RestorePal:
+        lda     f:runtime_menu_saved_palette,x
+        sta     CGDATA
+        inx
+        cpx     #64
+        bne     @RestorePal
+        rtl
+.endif
 .popseg
 .endif
 .ifdef PLAYABLE_MAP_ID

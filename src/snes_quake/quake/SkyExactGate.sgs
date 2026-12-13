@@ -6,7 +6,6 @@
         move    R0, lowreg
         move    R1, highreg
         iwt     R2, #72
-        with    R0
         cmp     R2
         bcs     MinReady
         nop
@@ -15,7 +14,6 @@ MinReady:
         sm      (minimum), R1
         move    R1, highreg
         iwt     R2, #$10000-72
-        with    R0
         cmp     R2
         bcc     MaxReady
         nop
@@ -37,7 +35,6 @@ SkyCheckColorEnvelope:
         sm      (SF_GATE_BASE_COLOR), R0
         lm      R8, (SF_GATE_SMAX)
         lm      R0, (SF_GATE_SMIN)
-        with    R0
         cmp     R8
         beq     @UpperRow
         nop
@@ -45,14 +42,12 @@ SkyCheckColorEnvelope:
         jal     SkyGateSampleColor
         nop
         lm      R1, (SF_GATE_BASE_COLOR)
-        with    R0
         cmp     R1
         bne     @Different
         nop
 @UpperRow:
         lm      R9, (SF_GATE_TMAX)
         lm      R0, (SF_GATE_TMIN)
-        with    R0
         cmp     R9
         beq     @ProvedSame
         nop
@@ -60,13 +55,11 @@ SkyCheckColorEnvelope:
         jal     SkyGateSampleColor
         nop
         lm      R1, (SF_GATE_BASE_COLOR)
-        with    R0
         cmp     R1
         bne     @Different
         nop
         lm      R8, (SF_GATE_SMAX)
         lm      R0, (SF_GATE_SMIN)
-        with    R0
         cmp     R8
         beq     @ProvedSame
         nop
@@ -74,7 +67,6 @@ SkyCheckColorEnvelope:
         jal     SkyGateSampleColor
         nop
         lm      R1, (SF_GATE_BASE_COLOR)
-        with    R0
         cmp     R1
         bne     @Different
         nop
@@ -173,7 +165,6 @@ SkyExactRestartChunk:
           lm    R1, (SKY_RIGHT_S_HI+axis*4)
           lm    R2, (SKY_LEFT_S_LO+axis*4)
           lm    R3, (SKY_LEFT_S_HI+axis*4)
-          with  R0
           sub   R2
           with  R1
           sbc   R3

@@ -68,12 +68,32 @@ SyncTextureColormap:
 SyncTextureColormapDispatch:
         lda     render_camera+10
         and     #$00FF
-.if .defined(PLAYABLE_FLAT_MONOTONE_RASTER) && .defined(PLAYABLE_PAIRED_WORLD_CODE) && (BSP_RENDER_SCALE = 2)
+.ifdef PLAYABLE_FINE_FOOTING_SEEK
+        cmp     #RUNTIME_MENU_TECHNIQUE_FACE_COLORS
+        bne     :+
+        jsr     SyncFlatFootingTable
+        lda     #RUNTIME_MENU_TECHNIQUE_FACE_COLORS
+:
+.endif
+.if .defined(PLAYABLE_FLAT_MONOTONE_RASTER) && .defined(PLAYABLE_PAIRED_WORLD_CODE) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_E1M1_SHADED_PROJECTOR))
         cmp     #$0003
         beq     SyncFlatMonotoneOverlay
         lda     flat_monotone_resident
         beq     @ReloadTechnique
+  .if BSP_RENDER_SCALE = 2
+    .ifdef PLAYABLE_E1M1_SHADED_PROJECTOR
+      .if PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID
+        stz     texture_phase_overlay_valid
+        jsr     SyncTextureDivideQ12Mirror
+      .else
         jsr     InstallPairedWorldOverlay
+      .endif
+    .else
+        jsr     InstallPairedWorldOverlay
+    .endif
+  .else
+        jsr     F3InstallPairedWorldOverlay
+  .endif
 @ReloadTechnique:
         lda     render_camera+10
         and     #$00FF
@@ -88,7 +108,7 @@ SyncTextureColormapDispatch:
 :
         rts
 
-.if .defined(PLAYABLE_FLAT_MONOTONE_RASTER) && .defined(PLAYABLE_PAIRED_WORLD_CODE) && (BSP_RENDER_SCALE = 2)
+.if .defined(PLAYABLE_FLAT_MONOTONE_RASTER) && .defined(PLAYABLE_PAIRED_WORLD_CODE) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_E1M1_SHADED_PROJECTOR))
 ; The reciprocal mirror can reinstall the paired image. Select the Flat
 ; owner after the mirror fence while the GSU is still stopped.
 SyncFlatMonotoneOverlay:
@@ -96,10 +116,29 @@ SyncFlatMonotoneOverlay:
         beq     @Install
         rts
 @Install:
+  .if BSP_RENDER_SCALE = 2
+    .ifdef PLAYABLE_MAP_ID
+        BSP_STATIC_COPY __GSU_FACE_COLOR_CODE_RUN__, BSP_CPU_CODE_ADDRESS(__GSU_FACE_COLOR_CODE_LOAD__), __GSU_FACE_COLOR_CODE_SIZE__
+    .endif
         BSP_STATIC_COPY __GSU_FLAT_MONOTONE_CODE_RUN__, BSP_CPU_CODE_ADDRESS(__GSU_FLAT_MONOTONE_CODE_LOAD__), __GSU_FLAT_MONOTONE_CODE_SIZE__
+    .ifdef PLAYABLE_E1M1_SHADED_PROJECTOR
+      .if PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID
+        jsl     StageWorldScreenBuildCode
+      .endif
+    .endif
         lda     #$0001
         sta     flat_monotone_resident
         jmp     InvalidateFlatBrushCodeCache
+  .else
+        BSP_STATIC_COPY __GSU_FACE_COLOR_CODE_RUN__, BSP_CPU_CODE_ADDRESS(__GSU_FACE_COLOR_CODE_LOAD__), __GSU_FACE_COLOR_CODE_SIZE__
+        lda     #$0001
+        sta     flat_monotone_resident
+        RW      a8
+        lda     #$70
+        sta     FX3_PBR
+        RW      a16
+        rts
+  .endif
 .endif
 
 ; Flat renderers phase-overlay the bank-$70 hot reciprocal mirror and overwrite
@@ -117,10 +156,16 @@ SyncTextureDivideQ12Mirror:
         BSP_STATIC_COPY __GSU_TURBULENCE_HOT_CODE_RUN__, BSP_CPU_CODE_ADDRESS(__GSU_TURBULENCE_HOT_CODE_LOAD__), __GSU_TURBULENCE_HOT_CODE_SIZE__
         BSP_STATIC_COPY __GSU_TEXTURE_TAIL_CODE_RUN__, BSP_CPU_CODE_ADDRESS(__GSU_TEXTURE_TAIL_CODE_LOAD__), __GSU_TEXTURE_TAIL_CODE_SIZE__
 .ifdef PLAYABLE_MAP_ID
+  .if !(.defined(PLAYABLE_PAIRED_WORLD_CODE) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_E1M1_SHADED_PROJECTOR)))
         BSP_STATIC_COPY __GSU_FACE_COLOR_CODE_RUN__, BSP_CPU_CODE_ADDRESS(__GSU_FACE_COLOR_CODE_LOAD__), __GSU_FACE_COLOR_CODE_SIZE__
+  .endif
 .endif
-.if .defined(PLAYABLE_PAIRED_WORLD_CODE) && (BSP_RENDER_SCALE = 2)
+.if .defined(PLAYABLE_PAIRED_WORLD_CODE) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_E1M1_SHADED_PROJECTOR))
+  .if BSP_RENDER_SCALE = 2
         jsr     InstallPairedWorldOverlay
+  .else
+        jsr     F3InstallPairedWorldOverlay
+  .endif
 .endif
         lda     #$0001
         sta     texture_phase_overlay_valid
@@ -136,12 +181,17 @@ SyncTextureColormapTexturedLightmap:
         bra     SyncTextureColormapNaturalRows
 :
 .endif
+.ifdef PLAYABLE_FINE_FOOTING_SEEK
+        ldx     z:flat_footing_resident
+        bne     @Full
+        .assert .defined(PLAYABLE_SPRITE_STREAM), error, "Flat footing requires the shared sprite cache"
+.endif
         cmp     #TEXTURE_COLORMAP_TEXTURED_LIGHTMAP
 .ifdef PLAYABLE_SPRITE_STREAM
         bne     @Full
         lda     SpriteStreamColormapDirty
         beq     SyncTextureColormapTexturedLightmapDone
-        ; Restore the checked natural rows saved at map boot.
+        ; Restore only the overwritten prefix of the natural rows saved at boot.
         ; DMA6 reads the WRAM port and writes the idle FX3 RAM window.
         RW      a8
         ldx     #.loword(SpriteStreamColormapShadow)
@@ -155,7 +205,7 @@ SyncTextureColormapTexturedLightmap:
         lda     #$80
         sta     DMAP6
         sta     BBAD6
-        ldx     #SPRITE_STREAM_CACHE_BYTES
+        ldx     SpriteStreamColormapDirty
         stx     DAS6L
         lda     #$40
         sta     MDMAEN
@@ -169,7 +219,14 @@ SyncTextureColormapTexturedLightmap:
 .ifdef PLAYABLE_TEXTURELESS_WHITE
 SyncTextureColormapNaturalRows:
 .endif
+.ifdef PLAYABLE_FINE_FOOTING_SEEK
+        stz     z:flat_footing_resident
+.endif
+.ifdef PLAYABLE_LIGHTMAP_COLORMAP_SEEK
+        jsr     StageLightmapColormapFromArchive
+.else
         BSP_STATIC_COPY GSU_TEXTURE_COLORMAP, QuakeBSPLightmapColormap, GSU_LIGHTMAP_COLORMAP_BYTES
+.endif
 .ifdef PLAYABLE_SPRITE_STREAM
         stz     SpriteStreamColormapDirty
 .endif

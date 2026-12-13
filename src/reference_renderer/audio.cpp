@@ -28,6 +28,12 @@ struct QuakeMixChannel
     double sample_position{};
 };
 
+struct QuakeLeafMixChannel
+{
+    QuakeMixChannel channel;
+    float gain{}, target{};
+};
+
 class QuakeSoundMixer
 {
   public:
@@ -58,6 +64,24 @@ class QuakeSoundMixer
     void reset_live()
     {
         dynamic_ = {};
+        statics_.clear();
+        for (auto& layer : leaf_ambience_)
+        {
+            layer.channel.sample_position = 0;
+            layer.gain = layer.target = 0;
+        }
+    }
+
+    void start_leaf_ambience(const std::array<std::uint16_t, 2>& slots)
+    {
+        for (std::size_t index = 0; index < slots.size(); ++index)
+            leaf_ambience_[index].channel = {true, slots[index], 0, 0, 0, 0, {}, 0.0};
+    }
+
+    void set_leaf_ambience(const std::array<std::uint8_t, 2>& volumes)
+    {
+        for (std::size_t index = 0; index < volumes.size(); ++index)
+            leaf_ambience_[index].target = volumes[index];
     }
 
     void seek(double seconds)
@@ -112,6 +136,14 @@ class QuakeSoundMixer
             for (auto& channel : statics_)
             {
                 mix_channel(channel, left, right);
+            }
+            for (auto& layer : leaf_ambience_)
+            {
+                if (!layer.channel.active)
+                    continue;
+                constexpr auto step = 100.0F / kAudioOutputRate;
+                layer.gain += std::clamp(layer.target - layer.gain, -step, step);
+                mix_channel(layer.channel, left, right, layer.gain / 255.0F);
             }
             stereo[frame * 2U] = std::clamp(left * volume_, -1.0F, 1.0F);
             stereo[frame * 2U + 1U] = std::clamp(right * volume_, -1.0F, 1.0F);
@@ -173,6 +205,7 @@ class QuakeSoundMixer
     ViewTransform listener_{};
     std::array<QuakeMixChannel, kDynamicSoundChannels> dynamic_{};
     std::vector<QuakeMixChannel> statics_;
+    std::array<QuakeLeafMixChannel, 2> leaf_ambience_{};
     std::size_t next_event_{};
     double timeline_seconds_{};
     float volume_{0.7F};
@@ -326,7 +359,7 @@ class QuakeSoundMixer
         };
     }
 
-    void mix_channel(QuakeMixChannel& channel, float& left, float& right)
+    void mix_channel(QuakeMixChannel& channel, float& left, float& right, float centered_level = -1.0F)
     {
         if (!channel.active)
         {
@@ -346,7 +379,8 @@ class QuakeSoundMixer
         }
         const float fraction = static_cast<float>(channel.sample_position - static_cast<double>(first));
         const float sample = std::lerp(wave.samples[first], wave.samples[second], fraction);
-        const auto [left_volume, right_volume] = spatial_volume(channel);
+        const auto [left_volume, right_volume] = centered_level >= 0.0F
+            ? std::pair{centered_level, centered_level} : spatial_volume(channel);
         left += sample * left_volume;
         right += sample * right_volume;
         channel.sample_position += static_cast<double>(wave.sample_rate) / kAudioOutputRate;
@@ -700,7 +734,7 @@ class QuakeAudioSession::Impl
     }
 
     void play_live(std::string_view sound, std::uint16_t entity, std::uint8_t channel,
-                   std::uint8_t volume, std::uint8_t attenuation, Vec3 origin)
+                   std::uint8_t volume, std::uint8_t attenuation, Vec3 origin, bool stationary)
     {
         if (!stream_ || live_pak_.empty() || sound.empty() || sound == "misc/null.wav")
             return;
@@ -730,7 +764,8 @@ class QuakeAudioSession::Impl
             slot = live_slots_.emplace(sound, index).first;
             live_assets_.waves.push_back(std::move(*wave));
         }
-        mixer_->play_live({0, kSoundEventStart, slot->second, entity, channel, volume, attenuation, origin, 0});
+        const auto kind = static_cast<std::uint8_t>(stationary ? kSoundEventStatic : kSoundEventStart);
+        mixer_->play_live({0, kind, slot->second, entity, channel, volume, attenuation, origin, 0});
         SDL_UnlockAudioStream(stream_);
         last_live_sound_ = sound;
     }
@@ -743,6 +778,44 @@ class QuakeAudioSession::Impl
         SDL_ClearAudioStream(stream_);
         SDL_UnlockAudioStream(stream_);
         last_live_sound_.clear();
+        live_leaf_volumes_ = {};
+    }
+
+    void set_live_leaf_ambience(const std::array<std::uint8_t, 2>& volumes)
+    {
+        if (!stream_ || live_pak_.empty() || live_leaf_volumes_ == volumes)
+            return;
+        if (!live_leaf_loaded_)
+        {
+            constexpr std::array names{"sound/ambience/water1.wav", "sound/ambience/wind2.wav"};
+            std::array<QuakeWave, names.size()> waves;
+            try
+            {
+                for (std::size_t index = 0; index < names.size(); ++index)
+                    waves[index] = parse_quake_wave(extract_pak_entry(live_pak_, names[index]), names[index]);
+            }
+            catch (const std::exception& error)
+            {
+                device_error_ = error.what();
+                live_leaf_volumes_ = volumes;
+                return;
+            }
+            if (!SDL_LockAudioStream(stream_))
+                return;
+            std::array<std::uint16_t, names.size()> slots;
+            for (std::size_t index = 0; index < names.size(); ++index)
+            {
+                slots[index] = static_cast<std::uint16_t>(live_assets_.waves.size());
+                live_assets_.waves.push_back(std::move(waves[index]));
+            }
+            mixer_->start_leaf_ambience(slots);
+            live_leaf_loaded_ = true;
+        }
+        else if (!SDL_LockAudioStream(stream_))
+            return;
+        mixer_->set_leaf_ambience(volumes);
+        SDL_UnlockAudioStream(stream_);
+        live_leaf_volumes_ = volumes;
     }
 
     void synchronize(
@@ -863,6 +936,8 @@ class QuakeAudioSession::Impl
     QuakeSoundAssets live_assets_;
     std::span<const std::uint8_t> live_pak_;
     std::map<std::string, std::uint16_t, std::less<>> live_slots_;
+    std::array<std::uint8_t, 2> live_leaf_volumes_{};
+    bool live_leaf_loaded_{};
     std::string last_live_sound_;
     const QuakeSoundAssets* assets_{};
     std::unique_ptr<QuakeSoundMixer> mixer_;
@@ -937,14 +1012,19 @@ impl_(std::make_unique<Impl>(gameplay_pak))
 QuakeAudioSession::~QuakeAudioSession() = default;
 
 void QuakeAudioSession::play_live(std::string_view sound, std::uint16_t entity, std::uint8_t channel,
-                                  std::uint8_t volume, std::uint8_t attenuation, Vec3 origin)
+                                std::uint8_t volume, std::uint8_t attenuation, Vec3 origin, bool stationary)
 {
-    impl_->play_live(sound, entity, channel, volume, attenuation, origin);
+    impl_->play_live(sound, entity, channel, volume, attenuation, origin, stationary);
 }
 
 void QuakeAudioSession::reset_live()
 {
     impl_->reset_live();
+}
+
+void QuakeAudioSession::set_live_leaf_ambience(const std::array<std::uint8_t, 2>& volumes)
+{
+    impl_->set_live_leaf_ambience(volumes);
 }
 
 void QuakeAudioSession::synchronize(
@@ -1037,7 +1117,31 @@ bool run_quake_audio_self_test()
     mixer.mix(output);
     const bool audible = std::ranges::any_of(output, [](float sample) { return sample != 0.0F; });
     mixer.seek(1.0);
-    return run_audio_callback_failure_self_test() && audible && mixer.processed_events() >= 3 &&
+    QuakeSoundAssets live_assets;
+    live_assets.waves.push_back(assets.waves.front());
+    QuakeSoundMixer live(live_assets, true);
+    live.set_listener({{}, {1, 0, 0}, {0, -1, 0}, {0, 0, 1}});
+    live.set_mixing(true);
+    live.play_live({0, kSoundEventStatic, 0, 0, 0, 128, 192, {0, -64, 0}, 0});
+    live.mix(output);
+    const bool audible_static = live.active_static() == 1 && live.active_dynamic() == 0 &&
+                                std::ranges::any_of(output, [](float sample) { return sample != 0.0F; });
+    live.reset_live();
+    live.mix(output);
+    const bool cleared_static = live.active_static() == 0 &&
+                                std::ranges::all_of(output, [](float sample) { return sample == 0.0F; });
+    live.set_volume(1.0F);
+    live.start_leaf_ambience({0, 0});
+    live.set_leaf_ambience({76, 76});
+    live.mix(output);
+    const bool centered_fade = output[0] > 0 && output[0] < output[30] &&
+                               output[0] == output[1] && output[30] == output[31];
+    live.set_leaf_ambience({0, 0});
+    live.mix(output);
+    live.mix(output);
+    const bool silent_after_fade = std::ranges::all_of(output, [](float sample) { return sample == 0.0F; });
+    return run_audio_callback_failure_self_test() && audible && audible_static && cleared_static &&
+           centered_fade && silent_after_fade && mixer.processed_events() >= 3 &&
            mixer.active_dynamic() == 0 && mixer.active_static() == 1 && mixer.ignored_static_sounds() == 0;
 }
 

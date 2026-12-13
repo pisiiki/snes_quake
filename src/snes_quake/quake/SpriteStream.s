@@ -1,7 +1,12 @@
 ; Mandatory playable QBA pixel refill. Source baselines and demos omit this.
+.if .defined(PLAYABLE_MAP_ID) && .defined(PLAYABLE_VISIBILITY_STREAM) && .defined(PLAYABLE_E1M1_TERMINAL_SELECTOR_CPU) && .defined(PLAYABLE_COORDINATE_COOP) && .defined(PLAYABLE_E1M1_PREFETCH_GAMEPLAY_CODE)
+; Values above the ordinary selector or painter owner.
+X3_SELECTOR_YIELD_ARMED = 2
+X3_PAINTER_PRELAUNCHED = 3
+.endif
 .ifdef PLAYABLE_COORDINATE_COOP
   .ifdef PLAYABLE_SPRITE_STREAM
-    .if PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID
+    .if PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID || PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID
 PLAYABLE_SPRITE_STREAM_COOP = 1
     .endif
   .endif
@@ -25,6 +30,34 @@ SpriteStreamYieldCoordinate:
         phb
         phk
         plb
+    .ifdef X3_SELECTOR_YIELD_ARMED
+      .ifdef PLAYABLE_COORDINATE_YIELD_DP
+        lda     z:SpriteStreamCoordinateYield
+      .else
+        lda     SpriteStreamCoordinateYield
+      .endif
+        cmp     #X3_SELECTOR_YIELD_ARMED
+        bne     :+
+        ; Switch from selector ownership to the usual refill path only if the
+        ; already frozen painter was started. The live simulation never recurses.
+        lda     active_render_scale
+        cmp     #2
+        beq     @PrelaunchX2
+        jsr     F3_TryPrelaunchOverlappedPainter
+        bra     @PrelaunchResult
+@PrelaunchX2:
+        jsr     TryPrelaunchOverlappedPainter
+@PrelaunchResult:
+        lda     #0
+        adc     #0
+      .ifdef PLAYABLE_COORDINATE_YIELD_DP
+        sta     z:SpriteStreamCoordinateYield
+      .else
+        sta     SpriteStreamCoordinateYield
+      .endif
+        jmp     @Done
+:
+    .endif
     .ifdef PLAYABLE_LIGHTMAP_COOP
         lda     f:WorldLightmapStreamBank
         and     #$FFC0
@@ -67,6 +100,24 @@ SpriteStreamYieldCoordinate:
     .else
         stz     SpriteStreamCoordinateYield
     .endif
+    .if .defined(PLAYABLE_E1M1_PREFETCH_GAMEPLAY_CODE) && .defined(PLAYABLE_FX3_PLANE_DISTANCE)
+        lda     render_coverage_mode
+        bne     @Done
+      .ifdef PLAYABLE_WORLD_LIGHTMAP_STREAM
+        ; A lightmap miss can still own a stopped painter's registers.
+        lda     f:WorldLightmapStreamBank
+        and     #$FFC0
+        cmp     #WORLD_LIGHTMAP_REQUEST_TAG
+        beq     @Done
+      .endif
+        lda     f:GSU_DATA_BASE+GSU_TELEMETRY_MAGIC
+        cmp     #$B529
+        bne     @Done
+        ; The flushed painter has no live registers. Give collision the
+        ; stopped processor until the enclosing gameplay callback returns.
+        lda     #FX3_COLLISION_COOP_ARMED
+        sta     f:qc_fx3_plane_foreground_wram
+    .endif
 @Done:
         plb
         ply
@@ -101,7 +152,7 @@ SpriteStreamYieldCoordinate:
 .assert .bankbyte(F3_AliasSpriteStreamResume) = $70, lderror, "F3 alias resume must execute in retained RAM bank70"
 
 .segment "LORAM"
-SpriteStreamColormapDirty: .res 2
+SpriteStreamColormapDirty: .res 2        ; Maximum overwritten prefix since the last restore.
 SpriteStreamCopyBytes: .res 2
 SpriteStreamCopyValue: .res 1
 SpriteStreamUploads: .res 2
@@ -114,6 +165,21 @@ SpriteStreamWramNext: .res 2
 SpriteStreamWramHits: .res 2
 ; Retain the linked low WRAM layout while reclaiming one raster slot in $7E.
 SpriteStreamWramTags: .res 28 * 8
+  .ifdef PLAYABLE_E1M1_PREFETCH_GAMEPLAY_CODE
+PLAYABLE_E1M1_FINAL_TOKEN_HOLD = 1
+final_mixed_wait_used: .res 2
+  .endif
+.assert * <= $002000, lderror, "Sprite cache tags must fit in low WRAM"
+.segment "PLAYABLE_STREAM_CACHE"
+SpriteStreamWramData: .res SPRITE_WRAM_SLOTS * SPRITE_WRAM_SLOT_BYTES
+.assert .bankbyte(SpriteStreamWramData) = $7E && .bankbyte(*-1) = $7E, lderror, "Sprite cache data must fit in bank $7E"
+.elseif PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID
+PLAYABLE_SPRITE_WRAM_CACHE = 1
+SPRITE_WRAM_SLOTS = 26
+SPRITE_WRAM_SLOT_BYTES = $0480
+SpriteStreamWramNext: .res 2
+SpriteStreamWramHits: .res 2
+SpriteStreamWramTags: .res SPRITE_WRAM_SLOTS * 8
 .assert * <= $002000, lderror, "Sprite cache tags must fit in low WRAM"
 .segment "PLAYABLE_STREAM_CACHE"
 SpriteStreamWramData: .res SPRITE_WRAM_SLOTS * SPRITE_WRAM_SLOT_BYTES
@@ -143,10 +209,22 @@ SpriteStreamPrepareRenderer:
         sta     f:SpriteStreamRequestBank
         sta     f:SpriteStreamRequestReady
         sta     f:SpriteStreamCacheBytes
+  .ifdef PLAYABLE_E1M1_FINAL_TOKEN_HOLD
+        sta     f:final_mixed_wait_used
+  .endif
+  .if .defined(PLAYABLE_E1M1_PREFETCH_GAMEPLAY_CODE) && .defined(PLAYABLE_FX3_PLANE_DISTANCE)
+        ; Selector completion uses the same marker. Retire it before launch.
+        sta     f:GSU_DATA_BASE+GSU_TELEMETRY_MAGIC
+  .endif
         lda     #$FFFF
         sta     f:SpriteStreamCacheBank
 .else
         sta     f:WorldCoordinateStreamRequest
+.endif
+.ifdef PLAYABLE_SWITCHED_LIGHTS
+        lda     switched_render_mask
+        eor     #15
+        sta     f:GSU_DATA_BASE+GSU_SWITCHED_GRID_MASK_OFFSET
 .endif
         pla
         plp
@@ -176,7 +254,21 @@ SpriteStreamJoinRenderer:
         RW      a16
 .endif
 @Wait:
+.ifdef X3_SELECTOR_YIELD_ARMED
+        lda     overlap_selector_active
+        cmp     #X3_PAINTER_PRELAUNCHED
+        bne     @Cooperate
+        jsr     PrelaunchedRenderCurrent
+        bcs     @Cooperate
+        ; A menu or map transition still needs the existing stream drain.
+        FX3_JOB_JOIN
+        bra     @Requests
+@Cooperate:
+.endif
         jsr     QuakeCJoinRenderer
+.ifdef X3_SELECTOR_YIELD_ARMED
+@Requests:
+.endif
         RW_forced a16i16
 .ifdef PLAYABLE_WORLD_COORDINATE_STREAM
 @CheckRequests:
@@ -237,7 +329,6 @@ SpriteStreamJoinRenderer:
 .ifdef PLAYABLE_SPRITE_STREAM
         jsr     SpriteStreamResumeRequest
         bcc     @Done
-        bra     @Resume
 .else
         bra     @Done
 .endif
@@ -252,7 +343,11 @@ SpriteStreamJoinRenderer:
 .ifdef PLAYABLE_WORLD_COORDINATE_STREAM
         lda     active_render_scale
         cmp     #2
+  .ifdef PLAYABLE_E1M1_DUE_REFILL_WAIT
+        bne     @TryX3Flat
+  .else
         bne     @JoinAgain
+  .endif
         ; Give short contour runs a chance to reach their next refill
         ; before entering a full gameplay step. Longer raster runs still
         ; overlap the usual queued simulation.
@@ -278,7 +373,15 @@ SpriteStreamJoinRenderer:
 @CheckDue:
         lda     f:QC_INPUT_TICK
         cmp     f:quakec_last_tick
+    .ifdef PLAYABLE_COORDINATE_YIELD_DP
+        bne     @UseDueBudget
+        cpy     #PLAYABLE_E1M1_DUE_REFILL_WAIT
+        bcc     @PollRefill
+        jmp     @PollRefillWhileIdle
+    .else
         beq     @PollRefill
+    .endif
+@UseDueBudget:
         ldy     #PLAYABLE_E1M1_DUE_REFILL_WAIT
   .endif
 @PollRefill:
@@ -295,6 +398,16 @@ SpriteStreamJoinRenderer:
         cmp     #RUNTIME_MENU_TECHNIQUE_FACE_COLORS
         beq     @CheckDue
         bra     @PollRefill
+@TryX3Flat:
+        cmp     #3
+        bne     @JoinAgain
+        ; Use the due refill budget for Flat X3 too so overdue gameplay steps
+        ; do not stall behind long idle waits while still chaining short refills.
+        lda     render_camera+10
+        and     #$00FF
+        cmp     #RUNTIME_MENU_TECHNIQUE_FACE_COLORS
+        beq     @CheckDue
+        bra     @JoinAgain
   .endif
 .else
         bra     @Wait
@@ -305,6 +418,37 @@ SpriteStreamJoinRenderer:
         pla
         plp
         rts
+
+.if .defined(PLAYABLE_E1M1_DUE_REFILL_WAIT) && .defined(PLAYABLE_COORDINATE_YIELD_DP)
+.assert PLAYABLE_E1M1_DUE_REFILL_WAIT .mod 256 = 0, error, "Due refill budget must be a multiple of the polling interval"
+; The original X2 refill budgets are whole 256-poll batches. Once input
+; becomes due, use the ordinary due budget if it is shorter than the time
+; left. Keep the same STOP path, and never extend the original wait.
+@PollRefillWhileIdle:
+        tya
+        xba
+        and     #$00FF
+        tay
+@IdleBatch:
+        lda     #256
+@IdlePoll:
+        ldx     FX3_R15
+        bne     :+
+        jmp     @CheckRequests
+:
+        dec
+        bne     @IdlePoll
+        dey
+        beq     @IdleBudgetExpired
+        lda     f:QC_INPUT_TICK
+        cmp     f:quakec_last_tick
+        beq     @IdleBatch
+        cpy     #(PLAYABLE_E1M1_DUE_REFILL_WAIT / 256)
+        bcc     @IdleBatch
+        jmp     @UseDueBudget
+@IdleBudgetExpired:
+        jmp     @Wait
+.endif
 
 .ifdef PLAYABLE_SWITCHED_LIGHTS
 ; Both the ordinary join and an in-service yield resume the active image.
@@ -348,18 +492,20 @@ SpriteStreamResumeRequest:
         beq     @Resume
         cmp     #.loword(F3_AliasSpriteStreamResume)
         beq     @Resume
-        jmp     SpriteStreamInvalidRequest
+        bra     SpriteStreamBadRequest
 @Resume:
         sec
         rts
 @NoRequest:
         clc
         rts
+SpriteStreamBadRequest:
+        jmp     SpriteStreamInvalidRequest
 
 ; A committed request names a raw offset in one virtual 32KiB QBA pixel bank.
 ; All descriptors remain immutable; only the selected exact sprite is loaded.
 ; No CPU facing/animation calculation and no conventional ROM fallback exist.
-.if PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID
+.if (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID)
 .macro SPRITE_STREAM_COPY_CHECKED_BYTE bad_pair, absolute_store
         lda     z:$01                   ; Direct page is temporarily at $2000.
   .if absolute_store
@@ -379,47 +525,33 @@ SpriteStreamFillRequest:
         phk
         plb
         lda     f:SpriteStreamRequestReady
-        beq     :+
-        jmp     SpriteStreamInvalidRequest
-:
+        bne     SpriteStreamBadRequest
         lda     f:SpriteStreamRequestBank
         sec
         sbc     #$0080
-        bne     :+
-        jmp     SpriteStreamInvalidRequest
-:
+        beq     SpriteStreamBadRequest
         cmp     #SPRITE_STREAM_BANK_COUNT
-        bcc     :+
-        jmp     SpriteStreamInvalidRequest
-:
+        bcs     SpriteStreamBadRequest
         asl
         asl
         tax
         lda     f:SpriteStreamRequestBytes
-        bne     :+
-        jmp     SpriteStreamInvalidRequest
-:
+        beq     SpriteStreamBadRequest
         cmp     #SPRITE_STREAM_CACHE_BYTES+1
-        bcc     :+
-        jmp     SpriteStreamInvalidRequest
-:
+        bcs     SpriteStreamBadRequest
         sta     SpriteStreamCopyBytes
         lda     f:SpriteStreamRequestAddress
-        bpl     :+
-        jmp     SpriteStreamInvalidRequest
-:
+        bmi     SpriteStreamBadRequest
         clc
         adc     SpriteStreamCopyBytes
         cmp     #$8001
-        bcc     :+
-        jmp     SpriteStreamInvalidRequest
-:
+        bcs     SpriteStreamBadRequest
         lda     f:SpriteStreamRequestAddress
         asl                             ; The archive stores byte/complement pairs.
         clc
-        adc     f:SpriteStreamBankTable,x
+        adc     SpriteStreamBankTable,x
         sta     playable_archive_seek
-        lda     f:SpriteStreamBankTable+2,x
+        lda     SpriteStreamBankTable+2,x
         adc     #0
         sta     playable_archive_seek+2
 .ifdef PLAYABLE_SPRITE_WRAM_CACHE
@@ -438,7 +570,7 @@ SpriteStreamFillRequest:
         jsr     PlayableEnsureArchive
         jsr     PlayableSeekArchive
         ldx     #0
-.if PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID
+.if (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID)
         phy
         phd
         pea     $2000
@@ -508,13 +640,15 @@ SpriteStreamFillRequest:
         jsr     SpriteStreamRememberWram
 @Upload:
 .endif
-        lda     #1
-        sta     SpriteStreamColormapDirty
-        lda     SpriteStreamUploads
-        inc
-        sta     SpriteStreamUploads
+        inc     SpriteStreamUploads
         lda     f:SpriteStreamRequestBytes
         sta     f:SpriteStreamCacheBytes
+        ; Checked MSU and WRAM fills both start at the first colormap byte.
+        ; A shorter subsequent sprite must not hide an earlier overwrite.
+        cmp     SpriteStreamColormapDirty
+        bcc     :+
+        sta     SpriteStreamColormapDirty
+:
         lda     f:SpriteStreamRequestAddress
         sta     f:SpriteStreamCacheAddress
         lda     f:SpriteStreamRequestBank
@@ -535,13 +669,13 @@ SpriteStreamRestoreWram:
         bcs     @Miss
         ldx     #0
 @Find:
-        lda     f:SpriteStreamWramTags,x
+        lda     SpriteStreamWramTags,x
         cmp     SpriteStreamCopyBytes
         bne     @Next
-        lda     f:SpriteStreamWramTags+2,x
+        lda     SpriteStreamWramTags+2,x
         cmp     playable_archive_seek
         bne     @Next
-        lda     f:SpriteStreamWramTags+4,x
+        lda     SpriteStreamWramTags+4,x
         cmp     playable_archive_seek+2
         beq     @Hit
 @Next:
@@ -577,11 +711,11 @@ SpriteStreamRememberWram:
         jsr     PlayableCopyCheckedCache7e
         ldx     SpriteStreamWramNext
         lda     playable_archive_seek
-        sta     f:SpriteStreamWramTags+2,x
+        sta     SpriteStreamWramTags+2,x
         lda     playable_archive_seek+2
-        sta     f:SpriteStreamWramTags+4,x
+        sta     SpriteStreamWramTags+4,x
         lda     SpriteStreamCopyBytes
-        sta     f:SpriteStreamWramTags,x
+        sta     SpriteStreamWramTags,x
         txa
         clc
         adc     #8
@@ -594,17 +728,29 @@ SpriteStreamRememberWram:
         rts
 
 SpriteStreamWramAddress:
-        ; X is the eight-byte tag offset. Multiply it by 96 to obtain
-        ; the matching 768-byte raster offset without a ROM table.
-        .assert SPRITE_WRAM_SLOT_BYTES = 8 * 3 * 32, error, "Sprite raster stride changed"
+        ; X is the eight-byte tag offset. Compute the raster offset without a ROM table.
         .assert SPRITE_WRAM_SLOTS * SPRITE_WRAM_SLOT_BYTES <= $8000, error, "Sprite raster offset carries"
         phx
         txa
+.if SPRITE_WRAM_SLOT_BYTES = $0300
+        .assert SPRITE_WRAM_SLOT_BYTES = 8 * 3 * 32, error, "Sprite raster stride changed"
         asl
         adc     1,s
         .repeat 5
         asl
         .endrepeat
+.elseif SPRITE_WRAM_SLOT_BYTES = $0480
+        .assert SPRITE_WRAM_SLOT_BYTES = 8 * 9 * 16, error, "Sprite raster stride changed"
+        asl
+        asl
+        asl
+        adc     1,s
+        .repeat 4
+        asl
+        .endrepeat
+.else
+        .error "Unsupported SPRITE_WRAM_SLOT_BYTES stride"
+.endif
         adc     #.loword(SpriteStreamWramData)
         tax
         pla

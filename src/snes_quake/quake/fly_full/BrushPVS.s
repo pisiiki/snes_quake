@@ -2,7 +2,7 @@
 ; S-CPU dispatch runs while the GSU is stopped. Demo/general restoration uses
 ; the same four sites, so no renderer pays a per-brush feature-state branch.
 .import BrushReplayGeometryCall, BrushStaticGeometryCall, BrushExternalGeometryCall
-.import BrushBucketPainterCall, BrushBuildGeometryLinks, BrushMarkPainterAncestors
+.import BrushBucketPainterCall, BrushBuildGeometryLinks, BrushMarkPainterAncestorsKeepCache
 .import FlyBrushBuildGeometryLinks, FlyBrushMarkVisiblePainter
 
 EnsureFlyBrushPVSCode:
@@ -26,7 +26,7 @@ EnsureFlyBrushPVSCode:
 RestoreBrushPVSCode:
         RW_assume a16i16
         lda     #.loword(BrushBuildGeometryLinks)
-        ldx     #.loword(BrushMarkPainterAncestors)
+        ldx     #.loword(BrushMarkPainterAncestorsKeepCache)
 SetBrushPVSCode:
         sta     f:BrushReplayGeometryCall+2
         sta     f:BrushStaticGeometryCall+2

@@ -1331,8 +1331,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         owner_paths = configured_profile_paths(
             args.profile, profile_dir, PROFILE_PATTERN
         )
-        if not owner_paths:
-            raise CacheGenerationError("no composed-cache owner profiles were found")
         configured_profile, selected_profile_path, available_profile_assets = (
             select_owner_profile(owner_paths, assets)
         )
@@ -1355,7 +1353,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             source = {
                 "mapVariant": map_entry,
                 "selection": (
-                    "disabled; checked-in E1M3 owner profiles do not apply"
+                    "disabled because no owner profile is bundled"
+                    if not owner_paths
+                    else "disabled; checked-in E1M3 owner profiles do not apply"
                     if map_entry != "maps/e1m3.bsp"
                     else "disabled; checked-in owner profiles belong to a different BSP asset identity"
                 ),

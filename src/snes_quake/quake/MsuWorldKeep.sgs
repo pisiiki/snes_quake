@@ -18,6 +18,7 @@ MsuWorldGateROM:
         bra     MsuWorldGateTail
         nop
 MsuWorldGateMixed:
+        lm      R3, (BRUSH_CURRENT_TOKEN)
         iwt     R8, #BrushTryRenderComposedWorldFace
 MsuWorldGateTail:
         lm      R11, (MSU_WORLD_KEEP_RETURN)
@@ -31,7 +32,6 @@ MsuWorldGateSkip:
         bne     MsuWorldGateSkipped
         nop
         lm      R0, (BRUSH_WORLD_FACE_POINTER)
-        with    R0
         add     #BSP_FACE_RECORD_BYTES
         sm      (BRUSH_WORLD_FACE_POINTER), R0
 MsuWorldGateSkipped:
@@ -50,7 +50,6 @@ MsuWorldKeepNext:
         nop
         lm      R0, (MSU_WORLD_KEEP_COUNT)
         lm      R1, (GSU_TELEMETRY_PACKET_FACE_COUNT)
-        with    R0
         cmp     R1
         bne     MsuWorldKeepInvalidate
         nop
@@ -83,7 +82,6 @@ MsuWorldKeepShift:
         nop
 MsuWorldKeepBit:
         moveb   R0, (R10)
-        with    R0
         and     R3
         ret
         nop

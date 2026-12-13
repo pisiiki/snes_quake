@@ -3,6 +3,7 @@
 ; the 256-byte stack limit and skipped empty frames.
 .assert PLAYABLE_E1M1_LOCAL_COPY_END = 1, error, "Frame copies require the checked end offset"
 .assert QuakeCGlobals + QC_GLOBAL_BYTES <= QCStack || QCStack + 256 <= QuakeCGlobals, lderror, "VM globals and stack overlap"
+QuakeCInvokeEmpty0 = @InvokeEmptyFrame
 
 .macro QC_LOCAL_WORD offset, restore
   .if restore

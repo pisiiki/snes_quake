@@ -84,8 +84,8 @@ ExploboxStage:
         lda     a:qce+QC_EXPLOBOX+QC_FIELD_FRAME
         asl
         asl
-        clc
-        adc     #(QC_EXPLOSION_ROW << 8)
+        xba
+        ora     #$fe00
         sta     f:GSU_LIVE_POSE_ADDRESS,x
         .repeat 3, Axis
         lda     a:qce+QC_EXPLOBOX+QC_FIELD_ORIGIN+2*Axis
@@ -111,18 +111,22 @@ ExploboxStage:
         clc
         adc     #(QC_EXPLOSION_PHASES*2+1)
         lsr
-        asl
         phx
         tax
         lda     f:ExploboxCloudRows,x
+        tay
+        and     #$00ff
+        ora     #$fe00
         sta     a:gr_trial
-        lda     f:ExploboxCloudRows+2,x
+        tya
+        xba
+        and     #$00ff
+        ora     #$fe00
         sta     a:gr_sum_lo
         plx
 @Tile:  cpx     #(GSU_ALIAS_LIVE_COUNT*GSU_GRUNT_POSE_BYTES)
         bcs     @Done
         lda     a:gr_trial
-        xba
         sta     f:GSU_LIVE_POSE_ADDRESS,x
         .repeat 3, Axis
         lda     a:qce+QC_EXPLOBOX+QC_EXPLOSION_EMITTER+2*Axis
@@ -140,9 +144,9 @@ ExploboxStage:
 
 ExploboxCloudRows:
         .repeat QC_EXPLOSION_PHASES, I
-        .word .ident(.sprintf("QC_EXPLOSION_FIRST_%d", I))
+        .byte (.ident(.sprintf("QC_EXPLOSION_FIRST_%d", I)) - QC_EXPLOSION_ROW)
         .endrepeat
-        .word .ident(.sprintf("QC_EXPLOSION_END_%d", QC_EXPLOSION_PHASES-1))
+        .byte (.ident(.sprintf("QC_EXPLOSION_END_%d", QC_EXPLOSION_PHASES-1)) - QC_EXPLOSION_ROW)
 
 ; WinQuake treats a count of 255 in svc_particle as R_ParticleExplosion.
 ExploboxParticles:

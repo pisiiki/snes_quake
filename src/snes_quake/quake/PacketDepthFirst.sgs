@@ -1,23 +1,70 @@
-; R1/R2/R3 are the original signed Q2 deltas. The depth entry preserves them.
+.include "quake/ViewDotArithmetic.i"
+; Inline the Q2 depth dot directly inside PacketLoadProjectedWorldVertex's
+; active cache window. Preserves R1/R2/R3/R11/R13 and avoids both the uncached
+; jump to ClipTransformQ2DepthOnly ($EDDD) and the unused CLIP_DEPTH RAM store.
 PacketProjectDepthFirst:
-        move    R9, R11
-        link    #4
-        GSU_ABSOLUTE_GOTO ClipTransformQ2DepthOnly, shared_delay
-        nop
-        move    R11, R9
-        sm      (PACKET_VIEW_DEPTH), R12
+        BSP_VIEW_DOT_PRODUCT R1, GSU_VIEW_MATRIX_DX
+        BSP_VIEW_DOT_SAVE
+        BSP_VIEW_DOT_PRODUCT R2, GSU_VIEW_MATRIX_DY
+        BSP_VIEW_DOT_ACCUM
+        BSP_VIEW_DOT_PRODUCT R3, GSU_VIEW_MATRIX_DZ
+        BSP_VIEW_DOT_ADD
+PacketProjectDepthRound:
+        lob
+        to      R5
+        swap
+        from    R4
+        swap
+        bpl     PacketProjectDepthNoRound
+        lob
+        inc     R0
+PacketProjectDepthNoRound:
+        add     R5
+        ; The right and up dots preserve R8 through the in-range entry.
+        move    R8, R0
         ; Match both actual projector predicates, including wrapped near SUB.
         move    R7, #(BSP_NEAR_DEPTH << BSP_VIEW_FRACTION_BITS)
-        from    R12
         sub     R7
+.ifdef PLAYABLE_MAP_ID
+  .if PACKET_SELECTOR_FAN_CACHE
+        bmi     PacketProjectDepthBehindNear
+        nop
+PacketProjectDepthNearOk:
+        iwt     R7, #((256 - BSP_NEAR_DEPTH) << BSP_VIEW_FRACTION_BITS)
+        sub     R7
+        bcs     PacketProjectDepthTooFar
+        nop
+  .else
+        bmi     PacketProjectDepthBehindNear
+        nop
+        iwt     R7, #((256 - BSP_NEAR_DEPTH) << BSP_VIEW_FRACTION_BITS)
+        cmp     R7
+    .ifdef PACKET_DEPTH_INLINE_RIGHT
+        bcs     PacketProjectDepthTooFar
+        nop
+    .else
+        bcs     PacketProjectDepthTooFar
+        nop
+        GSU_ABSOLUTE_GOTO PacketProjectDepthRight
+PacketProjectDepthTooFar:
+        GSU_ABSOLUTE_GOTO PacketProjectTooFar
+PacketProjectDepthBehindNear:
+        GSU_ABSOLUTE_GOTO PacketProjectBehindNear
+    .endif
+  .endif
+.else
         bmi     PacketProjectDepthRejected
         nop
         iwt     R7, #(256 << BSP_VIEW_FRACTION_BITS)
-        from    R12
+        from    R8
         cmp     R7
         bcs     PacketProjectDepthRejected
         nop
         GSU_ABSOLUTE_GOTO PacketProjectDepthRight
-        ; The replaced X2 post-decode wrapper occupied exactly 32 bytes.
-.assert * - PacketProjectDepthFirst <= 32, error, "Depth-first selector exceeds the original post-decode slot"
-        .res 32 - (* - PacketProjectDepthFirst), $01
+PacketProjectDepthRejected:
+        ; R8 already holds depth for the shared class and marker logic.
+        GSU_ABSOLUTE_GOTO PacketProjectClassifyDepth
+.endif
+.if PACKET_SELECTOR_FAN_CACHE
+.assert * - PacketLoadProjectedWorldVertex <= GSU_CACHE_BYTES, error, "Inlined depth dot escaped PacketLoadProjectedWorldVertex cache"
+.endif

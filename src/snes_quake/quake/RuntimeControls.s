@@ -82,6 +82,7 @@ RUNTIME_MENU_SKILL_OAM    = (RuntimeMenuTextSkill - RuntimeMenuText) * RUNTIME_M
 RUNTIME_MENU_ALWAYS_RUN_OAM = (RuntimeMenuTextAlwaysRun - RuntimeMenuText) * RUNTIME_MENU_ENTRY_BYTES
 .endif
 RUNTIME_MENU_OBJ_ATTR     = $3F ; name bit 8, palette 7, priority 3
+RUNTIME_MENU_HIGHLIGHT_OBJ_ATTR = $3D ; name bit 8, palette 6, priority 3
 .ifndef PLAYABLE_MAP_ID
 RUNTIME_MENU_BLACK_BACKDROP = CG_BACK_ON | CG_MODE_SUB
 .endif
@@ -339,16 +340,7 @@ UpdateRuntimeMenu:
         bne     RuntimeMenuHandleOpen
 .ifdef PLAYABLE_WEAPON_OBJ
         lda     weapon_obj_menu_pending
-        beq     :+
-        lda     SFX_inidisp
-        and     #$0080
-        ora     weapon_obj_presented_mask
-        beq     @Ready
-        rts
-@Ready:
-        stz     weapon_obj_menu_pending
-        bra     @Show
-:
+        bne     @TryOpen
 .endif
 .ifdef QC_QUEUED_INPUT
         lda     qc_input_replay
@@ -368,15 +360,30 @@ UpdateRuntimeMenu:
 .endif
 @Open:
 .ifdef PLAYABLE_WEAPON_OBJ
+@TryOpen:
         lda     SFX_inidisp
         and     #$0080
         ora     weapon_obj_presented_mask
-        beq     @Show
+        bne     @DeferMenu
+        RW      a8
+        ldx     #236                    ; Keep OAM DMA and CGRAM save/load in VBlank.
+.ifdef PLAYABLE_MAP_ID
+        jsl     WeaponObjCheckScanline
+.else
+        jsr     WeaponObjCheckScanline
+.endif
+        RW      a16
+        bcc     @Show
+@DeferMenu:
+        lda     weapon_obj_menu_pending
+        bne     @DeferDone
         lda     #1
         sta     weapon_obj_menu_pending
         jsr     InvalidateScheduledFrameIdentity
+@DeferDone:
         bra     RuntimeMenuUpdateDone
 @Show:
+        stz     weapon_obj_menu_pending
 .endif
         jsr     OpenRuntimeMenu
         bra     RuntimeMenuUpdateDone
@@ -451,6 +458,26 @@ RuntimeMenuUpdateDone:
 
 OpenRuntimeMenu:
         RW_assume a16i16
+.ifdef PLAYABLE_WEAPON_OBJ
+        RW      a8
+        lda     weapon_obj_menu_shadow_dirty
+        beq     @ShadowClean
+        ; Rebuilding RuntimeMenuOAM takes ~70 scanlines in WRAM. Keep the
+        ; world/HUD valid for this frame and open the menu on the next VBlank.
+        stz     weapon_obj_menu_shadow_dirty
+        stz     RuntimeMenuBuildRow+1
+        lda     #1
+        sta     weapon_obj_menu_pending
+        stz     weapon_obj_menu_pending+1
+  .ifdef PLAYABLE_MAP_ID
+        jsr     StatusHudVBlank
+  .endif
+        jsr     BuildRuntimeMenuOAM
+        RW_forced a16i16
+        rts
+@ShadowClean:
+        RW_forced a16i16
+.endif
         stz     fly_mouse_dx
         stz     fly_mouse_dy
         jsr     InvalidateScheduledFrameIdentity
@@ -465,40 +492,15 @@ OpenRuntimeMenu:
         RW      a8
         lda     #objsel(VRAM_RUNTIME_MENU_OBJ_BASE, OBJ_8x8_16x16, 0)
         sta     OBJSEL
-        lda     weapon_obj_menu_shadow_dirty
-        beq     :+
-        stz     weapon_obj_menu_shadow_dirty
-        stz     RuntimeMenuBuildRow+1
-        jsr     BuildRuntimeMenuOAM
-:
         RW      a16
 .endif
         jsr     RefreshRuntimeMenuOAM
         RW      a8
 .ifdef PLAYABLE_MAP_ID
-        lda     SFX_inidisp
-        sta     runtime_menu_saved_inidisp
-        lda     #inidisp(ON, DISP_BRIGHTNESS_MAX)
-        sta     SFX_inidisp
-        stz     CGADD
-        lda     CGDATAREAD
-        sta     runtime_menu_saved_backdrop
-        lda     CGDATAREAD
-        and     #$7f
-        sta     runtime_menu_saved_backdrop+1
-        stz     HDMAEN
-        stz     TMW
-.endif
+        jsl     RuntimeMenuOpenPPU
+.else
         lda     #tm(OFF, OFF, OFF, OFF, ON)
         sta     TM
-.ifdef PLAYABLE_MAP_ID
-        stz     CGADSUB
-        lda     #RUNTIME_MENU_COLOR_WINDOW_CLOSED
-        sta     CGSWSEL
-        stz     CGADD
-        stz     CGDATA
-        stz     CGDATA
-.else
         ; Pending demo uploads may still change CGRAM. Subtract white from
         ; the backdrop only so those writes cannot color the menu background.
         lda     #inidisp(ON, DISP_BRIGHTNESS_MAX)
@@ -525,13 +527,7 @@ CloseRuntimeMenu:
         lda     #RUNTIME_MENU_COLOR_WINDOW_CLOSED
         sta     CGSWSEL
 .ifdef PLAYABLE_MAP_ID
-        lda     runtime_menu_saved_inidisp
-        sta     SFX_inidisp
-        stz     CGADD
-        lda     runtime_menu_saved_backdrop
-        sta     CGDATA
-        lda     runtime_menu_saved_backdrop+1
-        sta     CGDATA
+        jsl     RuntimeMenuClosePPU
 .else
         lda     #CDAT_RED | CDAT_GREEN | CDAT_BLUE
         sta     COLDATA

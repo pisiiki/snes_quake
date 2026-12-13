@@ -7,6 +7,8 @@ TEXTURE_BAKED_COLOR = LIGHTMAP_ROM_ADDRESS
 ; X2 presents each full eight-pixel block as a permutation of itself.
 .if .defined(PLAYABLE_WEAPON_OBJ) && (BSP_RENDER_SCALE = 2)
 BAKED_TILE_SPANS = 1
+.elseif .defined(PLAYABLE_MAP_ID) && (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) && (BSP_RENDER_SCALE = 3)
+BAKED_TILE_SPANS = 1
 .elseif (PLAYABLE_MAP_ID <> PLAYABLE_E1M1_MAP_ID) && ((PLAYABLE_MAP_ID <> PLAYABLE_E1M2_MAP_ID) || (BSP_RENDER_SCALE = 2))
 BAKED_TILE_SPANS = 1
 .endif
@@ -27,57 +29,134 @@ BAKED_TILE_SPANS = 1
   .endif
 .endmacro
 
+.if (.defined(BAKED_FACE_CLIP_OUTCODES) && .defined(PLAYABLE_FLAT_MONOTONE_RASTER) && ((PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID))) || (.defined(PLAYABLE_E1M1_X3_WORLD_CLIP) && (BSP_RENDER_SCALE = 3))
+BAKED_FLAT_WORLD_REG_PASS = 1
+.endif
+
 BakedRenderWorldFace:
         BakedTestTechnique
         bne     BakedRenderTexturedWorldFace
         nop
 BakedRenderFlatWorldFace:
-        lm      R0, (PACKET_SOURCE_INDEX)
-        add     R0
-        move    R1, R0
+.ifdef BAKED_FLAT_WORLD_REG_PASS
+        GSU_ABSOLUTE_GOTO BakedRenderFlatWorldFaceNonMixed
+.else
+        lm      R3, (PACKET_SOURCE_INDEX)
+.endif
+BakedRenderFlatWorldFaceR3:
+        move    R0, #WORLD_FACES_ROM_BANK
+        romb
+        from    R3
+        add     R3
+        to      R1
         add     R0
         add     R1
         iwt     R4, #WORLD_FACES_ROM_ADDRESS+4
-        with    R4
-        add     R0
-        move    R0, #WORLD_FACES_ROM_BANK
-        romb
-        GSU_SET_ROM_BUFFER_ADDRESS R4
-        to      R0
-        getb
+        to      R14                     ; gsu-lint: allow-r14-rom-buffer
+        add     R4
   .ifdef PLAYABLE_SWITCHED_LIGHTS
-        lm      R1, (PACKET_SOURCE_INDEX)
-        iwt     R4, #2048
-        from    R1
-        cmp     R4
         iwt     R1, #GSU_LIGHTMAP_CACHE_OFFSET
+    .if BSP_WORLD_FACE_COUNT > 2048
+        from    R3
+        hib
+        sub     #8
         bcc     @WorldPage
-        nop
+        getb
         iwt     R1, #GSU_LIGHTMAP_CACHE_OFFSET+256
 @WorldPage:
-        iwt     R4, #BakedTransformWorldFace
+    .else
+        getb
+    .endif
+    .ifdef BAKED_FLAT_WORLD_REG_PASS
+        BakedResolveColor
+        sm      (TEXTURE_BAKED_COLOR), R0
+      .ifdef PLAYABLE_WORLD_SCREEN_CACHE
+        .if BSP_RENDER_SCALE = 3
+        GSU_ABSOLUTE_GOTO FlatX3WorldScreenAndRaster
+        .else
+        GSU_ABSOLUTE_GOTO FlatX2WorldScreenHeader
+        .endif
+      .else
+        iwt     R1, #BakedFaceSampler
+        sm      (TEXTURE_SAMPLE_ROUTINE), R1
+        .if .defined(BAKED_FACE_CLIP_OUTCODES) && .defined(PLAYABLE_FLAT_MONOTONE_RASTER) && ((PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID))
+        GSU_ABSOLUTE_GOTO BakedLoadE1M1FlatContourRegs
+        .else
+        GSU_ABSOLUTE_GOTO BakedLoadE1M1X3FlatContourRegs
+        .endif
+      .endif
+    .else
+        iwt     R10, #BakedTransformWorldFace
 BakedSetSwitchedColor:
-  .endif
         BakedResolveColor
         sm      (TEXTURE_BAKED_COLOR), R0
         iwt     R1, #BakedFaceSampler
         sm      (TEXTURE_SAMPLE_ROUTINE), R1
-  .ifdef PLAYABLE_SWITCHED_LIGHTS
-        move    R15, R4
+        jmp     R10
         nop
+    .endif
   .else
+    .ifdef BAKED_FLAT_WORLD_REG_PASS
+      .ifdef PLAYABLE_WORLD_SCREEN_CACHE
+        getb
+        BakedResolveColor
+        sm      (TEXTURE_BAKED_COLOR), R0
+        .if BSP_RENDER_SCALE = 3
+        GSU_ABSOLUTE_GOTO FlatX3WorldScreenAndRaster
+        .else
+        GSU_ABSOLUTE_GOTO FlatX2WorldScreenHeader
+        .endif
+      .else
+        iwt     R1, #BakedFaceSampler
+        getb
+        BakedResolveColor
+        sm      (TEXTURE_BAKED_COLOR), R0
+        sm      (TEXTURE_SAMPLE_ROUTINE), R1
+        .if .defined(BAKED_FACE_CLIP_OUTCODES) && .defined(PLAYABLE_FLAT_MONOTONE_RASTER) && ((PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID))
+        GSU_ABSOLUTE_GOTO BakedLoadE1M1FlatContourRegs
+        .else
+        GSU_ABSOLUTE_GOTO BakedLoadE1M1X3FlatContourRegs
+        .endif
+      .endif
+    .else
+        iwt     R1, #BakedFaceSampler
+        getb
+        BakedResolveColor
+        sm      (TEXTURE_BAKED_COLOR), R0
+        sm      (TEXTURE_SAMPLE_ROUTINE), R1
         GSU_ABSOLUTE_GOTO BakedTransformWorldFace
+    .endif
   .endif
 BakedRenderTexturedWorldFace:
         GSU_ABSOLUTE_GOTO TextureRenderConvexFace
+  .ifdef PLAYABLE_SWITCHED_LIGHTS
+        .res $4A - (* - BakedRenderWorldFace), $01
+  .else
+        .res $32 - (* - BakedRenderWorldFace), $01
+  .endif
 
 ; Coverage uses the same view records and clipper. Baked spans need no UVs.
 BakedTransformWorldFace:
 .ifdef BAKED_FACE_CLIP_OUTCODES
         sm      (TEXTURE_FACE_RETURN), R11
-  .if .defined(PLAYABLE_FLAT_MONOTONE_RASTER) && (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID)
+  .if .defined(PLAYABLE_FLAT_MONOTONE_RASTER) && ((PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID))
         GSU_ABSOLUTE_GOTO BakedLoadE1M1FlatContour
-  .elseif .defined(PLAYABLE_FLAT_MONOTONE_RASTER) && (BSP_RENDER_SCALE = 2) && (PLAYABLE_MAP_ID <> PLAYABLE_E1M1_MAP_ID)
+BakedRenderFlatWorldFaceNonMixed:
+        lm      R3, (PACKET_SOURCE_INDEX)
+        lm      R10, (CONVEX_INDEX_PTR)
+        lm      R12, (CONVEX_FACE_VERTICES)
+        bra     BakedRenderFlatWorldFaceR3
+        nop
+    .ifdef PLAYABLE_SWITCHED_LIGHTS
+BakedSetSwitchedColor:
+        BakedResolveColor
+        sm      (TEXTURE_BAKED_COLOR), R0
+        iwt     R1, #BakedFaceSampler
+        sm      (TEXTURE_SAMPLE_ROUTINE), R1
+        jmp     R10
+        nop
+    .endif
+  .elseif .defined(PLAYABLE_FLAT_MONOTONE_RASTER) && (BSP_RENDER_SCALE = 2) && (PLAYABLE_MAP_ID <> PLAYABLE_E1M1_MAP_ID) && (PLAYABLE_MAP_ID <> PLAYABLE_START_MAP_ID)
         GSU_ABSOLUTE_GOTO BakedLoadFlatContour
 ; The compact clipper and texture projector use the same Q6 geometry.
 BakedClipFlatContour:
@@ -122,40 +201,40 @@ BakedClipFlatContour:
         GSU_ABSOLUTE_GOTO BakedClipFaceBegin
   .endif
 .elseif .defined(PLAYABLE_E1M1_X3_WORLD_CLIP) && (BSP_RENDER_SCALE = 3)
-        .assert PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID, error, "Flat X3 clip scope is E1M1"
-        ; The packet view cache already holds the clipper's exact Q6 outcodes.
-        ; Keep the world entry and following brush code at their linked offsets.
+        .assert PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID || PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID, error, "Flat X3 clip scope is E1M1 or START"
         sm      (TEXTURE_FACE_RETURN), R11
-        iwt     R0, #TEXTURE_VIEW_A
-        sm      (CONVEX_OUTPUT_CURSOR), R0
-        sm      (CONVEX_INPUT_PTR), R0
-        move    R7, #0
-        sm      (CONVEX_OUTPUT_COUNT), R7
-        sm      (TEXTURE_CUR_S), R7
-        sm      (TEXTURE_CUR_T), R7
-        lm      R6, (CONVEX_INDEX_PTR)
-        lm      R8, (CONVEX_FACE_VERTICES)
-        sm      (CONVEX_COUNT), R8
-@Vertex:
-        movew   R0, (R6)
-        inc     R6
-        sm      (CLIP_VERTEX_INDEX), R0
-        jal     LoadPacketViewVertex
-        inc     R6
-        with    R7
-        or      R2
-        dec     R8
-        bne     @Vertex
+        GSU_ABSOLUTE_GOTO BakedLoadE1M1X3FlatContour
+BakedRenderFlatWorldFaceNonMixed:
+        lm      R3, (PACKET_SOURCE_INDEX)
+        lm      R10, (CONVEX_INDEX_PTR)
+        lm      R12, (CONVEX_FACE_VERTICES)
+        bra     BakedRenderFlatWorldFaceR3
         nop
-        sm      (CONVEX_INDEX_PTR), R6
-        GSU_ABSOLUTE_GOTO BakedClipX3StaticWorld
-        .res $39-(*-BakedTransformWorldFace), $01
+    .ifdef PLAYABLE_SWITCHED_LIGHTS
+BakedSetSwitchedColor:
+        BakedResolveColor
+        sm      (TEXTURE_BAKED_COLOR), R0
+        iwt     R1, #BakedFaceSampler
+        sm      (TEXTURE_SAMPLE_ROUTINE), R1
+        jmp     R10
+        nop
+    .endif
 .else
         TextureTransformWorldFace 0
         GSU_ABSOLUTE_GOTO TextureClipFaceReady
 .endif
 .ifdef BAKED_FACE_CLIP_OUTCODES
+  .if (BSP_RENDER_SCALE = 2) && (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID)
+    .ifdef PLAYABLE_WORLD_SCREEN_CACHE
+        ; Reclaim padding so FlatX2PrimeCache + BakedIntersectEdge share one cache line.
+        .res $26-(*-BakedTransformWorldFace), $01
+    .else
+        ; Reclaim eight bytes of unused padding so BakedDrawSpanCached stays within $3600.
+        .res $31-(*-BakedTransformWorldFace), $01
+    .endif
+  .else
         .res $39-(*-BakedTransformWorldFace), $01
+  .endif
 .endif
 
 BakedRenderBrushFace:
@@ -167,6 +246,9 @@ BakedRenderBrushFace:
         jal     BakedLoadBrushColor
         nop
         move    R11, R8
+  .if .defined(PLAYABLE_MAP_ID) && (BSP_RENDER_SCALE = 3) && ((PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID))
+        GSU_ABSOLUTE_GOTO FlatX3MonotoneRaster
+  .endif
 @Render:
         GSU_ABSOLUTE_GOTO TextureRasterPolygon
 
@@ -195,11 +277,10 @@ BakedLoadBrushColor:
         move    R0, #BSP_BRUSH_FRAGMENT_FACES_BANK
         romb
         GSU_SET_ROM_BUFFER_ADDRESS R4
-        to      R0
         getb
   .ifdef PLAYABLE_SWITCHED_LIGHTS
         iwt     R1, #GSU_LIGHTMAP_CACHE_OFFSET+256
-        move    R4, R11
+        move    R10, R11
         GSU_ABSOLUTE_GOTO BakedSetSwitchedColor
   .else
         sm      (TEXTURE_BAKED_COLOR), R0
@@ -211,7 +292,7 @@ BakedLoadBrushColor:
 
 BakedFaceSampler:
         lm      R0, (TEXTURE_BAKED_COLOR)
-.if .defined(PLAYABLE_FLAT_BRUSH_MATERIAL) && (BSP_RENDER_SCALE = 2)
+.if .defined(PLAYABLE_FLAT_BRUSH_MATERIAL) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_E1M1_X3_WORLD_CLIP))
         .export BakedReturn
 .endif
 BakedReturn:
@@ -250,13 +331,29 @@ BakedOrTexturedSpan:
         nop
 .endmacro
 
+.if .defined(PLAYABLE_MAP_ID) && (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) && (BSP_RENDER_SCALE = 3) && !.defined(PLAYABLE_WORLD_SCREEN_CACHE)
+FlatX3MonotoneRaster:
+        cache
+        sm      (TEXTURE_RASTER_RETURN), R11
+  .ifdef BAKED_TILE_SPANS
+        lm      R0, (TEXTURE_BAKED_COLOR)
+        color
+  .endif
+        GSU_ABSOLUTE_GOTO FlatX3MonotoneRowLoop
+.endif
 BakedDrawSpan:
 .if .defined(PLAYABLE_WEAPON_OBJ) && (BSP_RENDER_SCALE = 2)
         BakedCheckWeaponCoverage BakedDrawVisibleSpan, BakedReturn
 BakedDrawVisibleSpan:
 .endif
 .ifdef BAKED_TILE_SPANS
+  .ifdef PLAYABLE_WORLD_SCREEN_CACHE
+        lm      R0, (TEXTURE_BAKED_COLOR)
+        color
+        GSU_ABSOLUTE_GOTO BakedDrawTileSpanColored
+  .else
         GSU_ABSOLUTE_GOTO BakedDrawTileSpan
+  .endif
   .if .defined(PLAYABLE_WEAPON_OBJ) && (BSP_RENDER_SCALE = 2)
     ; The weapon guard occupies the baseline dispatch padding.
   .elseif !.defined(BAKED_X_ONLY_ROWS)
@@ -268,8 +365,13 @@ BakedDrawVisibleSpan:
         sub     R1
         inc     R12
         iwt     R10, #GSU_TEXTURE_COORD_MAP_OFFSET
+  .if (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) && (BSP_RENDER_SCALE = 3)
+        to      R8
+        from    R10
+  .else
         move    R8, R10
         with    R8
+  .endif
         add     R2
         moveb   R2, (R8)
         with    R10
@@ -302,15 +404,19 @@ entry:
         GSU_ABSOLUTE_GOTO TextureIntersectActiveEdgeProjective
 :
         iwt     R11, #baked_return
+  .if .defined(PLAYABLE_WORLD_SCREEN_CACHE) && (BSP_RENDER_SCALE = 3)
+        GSU_ABSOLUTE_GOTO BakedIntersectEdge
+  .else
         bra     BakedIntersectEdge
         nop
+  .endif
 .endmacro
+.macro BAKED_X_ONLY_ROW_RETURNS
 BakedForwardEdgeDone:
         sm      (CONVEX_MIN_X), R0
         GSU_ABSOLUTE_GOTO TextureRasterReverseBegin
 BakedReverseEdgeDone:
         lm      R1, (CONVEX_MIN_X)
-        with    R0
         cmp     R1
         bpl     BakedRightEdgeOrdered
         nop
@@ -319,6 +425,10 @@ BakedReverseEdgeDone:
 BakedRightEdgeOrdered:
         sm      (CONVEX_MAX_X), R0
         GSU_ABSOLUTE_GOTO TextureRasterXOrderReady
+.endmacro
+  .if (BSP_RENDER_SCALE <> 3) || (!.defined(PLAYABLE_E1M1_X3_WORLD_CLIP)) || (FLY_MASK_BATCH_WORLD_CLAIMS = 0)
+        BAKED_X_ONLY_ROW_RETURNS
+  .endif
 
 BakedRasterEdge BakedForwardEdge, BakedForwardEdgeDone
 BakedReverseEdge:
@@ -330,6 +440,17 @@ BakedReverseEdge:
         GSU_ABSOLUTE_GOTO TextureIntersectActiveEdgeProjective
 :
         iwt     R11, #BakedReverseEdgeDone
+  .if .defined(PLAYABLE_MAP_ID) && (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) && (BSP_RENDER_SCALE = 3)
+    .ifdef PLAYABLE_WORLD_SCREEN_CACHE
+        GSU_ABSOLUTE_GOTO BakedIntersectEdge
+    .else
+        bra     BakedIntersectEdge
+        nop
+    .endif
+  .elseif .defined(PLAYABLE_WORLD_SCREEN_CACHE) && .defined(PLAYABLE_MAP_ID) && (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) && (BSP_RENDER_SCALE = 2)
+        bra     BakedIntersectEdge
+        nop
+  .endif
 .else
 BakedOrProjectiveEdge:
         lm      R0, (TEXTURE_SAMPLE_ROUTINE)
@@ -339,11 +460,37 @@ BakedOrProjectiveEdge:
         nop
         GSU_ABSOLUTE_GOTO TextureIntersectActiveEdgeProjective
 .endif
+.endif
+.if .defined(BAKED_MONOTONE_EDGES) || (.defined(PLAYABLE_MAP_ID) && (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) && (BSP_RENDER_SCALE = 3))
 .if BSP_RENDER_SCALE = 2
 .macro BakedEdgeFractionX2
         ; The projected Y clamp bounds the signed denominator to 24576.
         ; Monotone edge selection ensures 0 <= sample-upper < lower-upper.
         ; The two low bits of the exact Q12 quotient are below Q10 precision.
+  .if .defined(PLAYABLE_FLAT_MONOTONE_RASTER) && ((PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID))
+        ; Direct jump to FlatEdgeDivideQ12 keeps R11 live without RAM spill on fast path.
+    .ifdef PLAYABLE_WORLD_SCREEN_CACHE
+        move    R0, R3
+        dec     R0
+    .else
+        lm      R0, (CONVEX_SAMPLE_Y)
+    .endif
+        to      R8
+        sub     R5
+        move    R5, R4
+        to      R7
+        from    R6
+        sub     R4
+        with    R2
+        add     R8
+        GSU_ABSOLUTE_GOTO FlatEdgeDivideQ12
+  .ifndef PLAYABLE_WORLD_SCREEN_CACHE
+BakedSlopedEdgeFinish:
+        ibt     R1, #$FC
+        with    R3
+        and     R1
+  .endif
+  .else
         sm      (TEXTURE_EDGE_RETURN), R11
         lm      R0, (CONVEX_SAMPLE_Y)
         sub     R5
@@ -359,21 +506,54 @@ BakedOrProjectiveEdge:
         with    R3
         and     R1
         lm      R11, (TEXTURE_EDGE_RETURN)
+  .endif
 .endmacro
 .endif
+.if .defined(PLAYABLE_WORLD_SCREEN_CACHE) && (BSP_RENDER_SCALE = 3)
+; Fused X3 Flat world-screen loader + monotone rasterizer + edge divider + tile spans
+; live in one 512-byte CACHE window below (emitted at FlatX3MonotoneRaster).
+.else
 .if .defined(BAKED_X_ONLY_ROWS) || (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID)
   .if .defined(PLAYABLE_FLAT_MONOTONE_RASTER) && (BSP_RENDER_SCALE = 2) && (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID)
         ; Start the shared cache at $3530 so it also covers the row walker.
         .res $130-(*-BakedRenderWorldFace), $01
   .endif
+.if .defined(PLAYABLE_MAP_ID) && (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) && (BSP_RENDER_SCALE = 3)
+FlatX3MonotoneRaster:
+        cache
+        sm      (TEXTURE_RASTER_RETURN), R11
+  .ifdef BAKED_TILE_SPANS
+        lm      R0, (TEXTURE_BAKED_COLOR)
+        color
+  .endif
+        GSU_ABSOLUTE_GOTO FlatX3MonotoneRowLoop
+.endif
+.if .defined(PLAYABLE_WORLD_SCREEN_CACHE) && .defined(PLAYABLE_FLAT_MONOTONE_RASTER) && (BSP_RENDER_SCALE = 2) && (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID)
+        ; Shift the 512B cache window to $3550..$374F so FlatEdgeDivideQ12Miss ($3730..$374A)
+        ; stays 100% cache-resident alongside BakedIntersectEdge and FlatX2WorldScreenLoop.
+        .res $150-(*-BakedRenderWorldFace), $01
+FlatX2PrimeCache:
+        .assert FlatX2PrimeCache-BakedRenderWorldFace = $150, error, "START Flat edge cache moved"
+        cache
+        GSU_ABSOLUTE_GOTO FlatX2WorldScreenLoop
+.endif
 BakedIntersectEdge:
   .if .defined(PLAYABLE_FLAT_MONOTONE_RASTER) && (BSP_RENDER_SCALE = 2)
+    .if .defined(PLAYABLE_WORLD_SCREEN_CACHE) && (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID)
+        lm      R3, (CONVEX_SAMPLE_Y)
+        inc     R3
+BakedIntersectEdgeMonotone:
+        .assert (.loword(BakedIntersectEdgeMonotone) & $FFF0) = (.loword(FlatX2PrimeCache) & $FFF0), lderror, "START Flat edge cache split across lines"
         cache
+        move    R12, R3
+    .else
+        cache
+    .endif
   .endif
         movew   R4, (R10)
         movew   R6, (R9)
-        with    R4
-        cmp     R6
+        from    R4
+        sub     R6
         bne     BakedSlopedEdge
         nop
         move    R0, R4
@@ -385,6 +565,29 @@ BakedSlopedEdge:
         movew   R5, (R10)
   .if (BSP_RENDER_SCALE = 2) && ((PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M3_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M4_MAP_ID))
         BakedEdgeFractionX2
+  .elseif .defined(PLAYABLE_MAP_ID) && (BSP_RENDER_SCALE = 3) && ((PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID))
+        inc     R9
+        inc     R9
+        movew   R7, (R9)
+        ; X3 screen Ys are multiples of 4 (<= 16384); dividing by 4 fits 100% in the RAM mirror.
+        ; Direct jump to FlatX3EdgeDivideQ12 keeps R11 live without RAM spill on fast path.
+        lm      R0, (CONVEX_SAMPLE_Y)
+        sub     R5
+        lsr
+        lsr
+        move    R8, R0
+        to      R2
+        from    R7
+        sub     R5
+        move    R5, R4
+        to      R7
+        from    R6
+        sub     R4
+        GSU_ABSOLUTE_GOTO FlatX3EdgeDivideQ12
+BakedSlopedEdgeFinish:
+        ibt     R1, #$FC
+        with    R3
+        and     R1
   .else
         inc     R9
         inc     R9
@@ -399,15 +602,16 @@ BakedSlopedEdge:
   .endif
         ; The ten quotient bits scaled by four are at most 4092.
         ; Scale by eight for signed FMULT, then recover the Q12 floor.
-        move    R6, R3
-  .repeat 3
-        with    R6
-        add     R6
-  .endrepeat
+  .if !(.defined(PLAYABLE_WORLD_SCREEN_CACHE) && .defined(PLAYABLE_FLAT_MONOTONE_RASTER) && (BSP_RENDER_SCALE = 2) && (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID))
+        from    R3
+        add     R3
+        add     R0
+        to      R6
+        add     R0
         BSP_SIGNED_MUL_SCALED8_SHIFT12 R7
+        jmp     R11
         add     R5
-        ret
-        nop
+  .endif
   .if PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID
         ; Preserve the tile entry and the E1M2 overlay copy size.
     .if .defined(PLAYABLE_FLAT_MONOTONE_RASTER) && (BSP_RENDER_SCALE = 2)
@@ -415,25 +619,49 @@ BakedSlopedEdge:
     .else
         .res    $65-(*-BakedIntersectEdge), $01
     .endif
-  .elseif (BSP_RENDER_SCALE = 2) && ((PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M3_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M4_MAP_ID))
+  .elseif (BSP_RENDER_SCALE = 2) && (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID)
+    .if .defined(PLAYABLE_FLAT_MONOTONE_RASTER) && .defined(PLAYABLE_WEAPON_OBJ)
+        ; Keep the weapon guard inside the Flat monotone CACHE window.
+BakedDrawSpanCached:
+        BakedCheckWeaponCoverage BakedDrawTileSpanColored, BakedTileSpanDone
+    .endif
+  .elseif (BSP_RENDER_SCALE = 2) && ((PLAYABLE_MAP_ID = PLAYABLE_E1M3_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M4_MAP_ID))
         ; Preserve the baked tile-span entry within the resident overlay.
         .res    $55-(*-BakedIntersectEdge), $01
   .endif
 .else
   .if .defined(PLAYABLE_FLAT_MONOTONE_RASTER) && (BSP_RENDER_SCALE = 2) && (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID)
-        ; Align the edge entry with the end of the shared row cache.
+    .ifdef PLAYABLE_WORLD_SCREEN_CACHE
+        ; Shift the 512B cache window to $3550..$374F so FlatEdgeDivideQ12Miss ($3730..$374A)
+        ; stays 100% cache-resident alongside BakedIntersectEdge and FlatX2WorldScreenLoop.
+        .res    $150-(*-BakedRenderWorldFace), $01
+FlatX2PrimeCache:
+        .assert FlatX2PrimeCache-BakedRenderWorldFace = $150, error, "E1M1 Flat edge cache moved"
+        cache
+        GSU_ABSOLUTE_GOTO FlatX2WorldScreenLoop
+    .else
         .res    $130-(*-BakedRenderWorldFace), $01
+    .endif
   .endif
 BakedIntersectEdge:
   .if .defined(PLAYABLE_FLAT_MONOTONE_RASTER) && (BSP_RENDER_SCALE = 2) && (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID)
+    .ifdef PLAYABLE_WORLD_SCREEN_CACHE
+        lm      R3, (CONVEX_SAMPLE_Y)
+        inc     R3
+BakedIntersectEdgeMonotone:
+        .assert (.loword(BakedIntersectEdgeMonotone) & $FFF0) = (.loword(FlatX2PrimeCache) & $FFF0), lderror, "E1M1 Flat edge cache split across lines"
+        cache
+        move    R12, R3
+    .else
         .assert BakedIntersectEdge-BakedRenderWorldFace = $130, error, "E1M1 Flat edge cache moved"
         cache
+    .endif
   .endif
         movew   R4, (R10)
 .ifdef PLAYABLE_FX3_PLANE_DISTANCE
         movew   R6, (R9)
-        with    R4
-        cmp     R6
+        from    R4
+        sub     R6
         bne     BakedSlopedEdge
         nop
         move    R0, R4
@@ -449,6 +677,11 @@ BakedSlopedEdge:
 .endif
   .if (BSP_RENDER_SCALE = 2) && (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID)
         BakedEdgeFractionX2
+    .ifndef PLAYABLE_WORLD_SCREEN_CACHE
+        TextureAlbedoEdgeX
+        ret
+        nop
+    .endif
   .else
         inc     R9
         inc     R9
@@ -456,59 +689,55 @@ BakedSlopedEdge:
         TextureAlbedoEdgeFraction
         lm      R5, (CONVEX_BASE_RIGHT)
         lm      R7, (CONVEX_DELTA_RIGHT)
-  .endif
         TextureAlbedoEdgeX
         ret
         nop
+  .endif
   .if (BSP_RENDER_SCALE = 2) && (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID)
         ; Keep the Flat span templates at their existing addresses.
     .if .defined(PLAYABLE_FLAT_MONOTONE_RASTER) && .defined(PLAYABLE_WEAPON_OBJ)
-        ; Reuse the alignment padding so Flat rows stay in their CACHE window.
-        .res    $53-(*-BakedIntersectEdge), $01
+        ; Keep the weapon guard immediately before BakedDrawTileSpan inside CACHE.
 BakedDrawSpanCached:
-        BakedCheckWeaponCoverage BakedDrawTileSpan, BakedTileSpanDone
-        .assert *-BakedIntersectEdge = $70, error, "E1M1 cached guard moved the tile span"
+        BakedCheckWeaponCoverage BakedDrawTileSpanColored, BakedTileSpanDone
     .else
         .res    $70-(*-BakedIntersectEdge), $01
     .endif
   .endif
 .endif
 .endif
+.endif
 .ifdef BAKED_TILE_SPANS
+.if !(.defined(PLAYABLE_WORLD_SCREEN_CACHE) && (BSP_RENDER_SCALE = 3))
 ; Both presentation maps permute pixels within each eight-pixel block.
 ; Draw complete constant-color blocks in physical order. Partial ends still
 ; map each logical X so they touch exactly the original pixels.
+.ifndef PLAYABLE_WORLD_SCREEN_CACHE
 BakedDrawTileSpan:
   .if .defined(PLAYABLE_FLAT_MONOTONE_RASTER) && (BSP_RENDER_SCALE = 2) && (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID)
         .assert BakedDrawTileSpan - BakedRenderWorldFace = $17B, error, "E1M2 baked tile entry moved"
   .endif
-        iwt     R8, #GSU_TEXTURE_COORD_MAP_OFFSET
-        to      R10
-        from    R8
-        add     R2
-        moveb   R2, (R10)
         lm      R0, (TEXTURE_BAKED_COLOR)
         color
+.endif
+BakedDrawTileSpanColored:
+        iwt     R8, #GSU_TEXTURE_COORD_MAP_OFFSET
+        from    R8
+        add     R2
+        moveb   R2, (R0)
         inc     R3                      ; exclusive end
-  .if .defined(PLAYABLE_WEAPON_OBJ) && (BSP_RENDER_SCALE = 2)
         ibt     R4, #$F8                ; sign-extended block alignment mask
-  .else
-        iwt     R4, #$FFF8
-  .endif
-        to      R6
         from    R1
         add     #7
-        with    R6
+        to      R6
         and     R4                      ; first complete block
         to      R7
         from    R3
         and     R4                      ; end of complete blocks
         from    R7
         sub     R6
+        dec     R0
         bmi     BakedOnlyPartial
-        nop
-        beq     BakedOnlyPartial
-        nop
+        inc     R0
         lsr
         lsr
         to      R5
@@ -519,27 +748,26 @@ BakedDrawTileSpan:
         sub     R1
         beq     BakedPlotFullBlocks
         nop
-        to      R10
         from    R8
         add     R1
         iwt     R13, #BakedPlotLeading
 BakedPlotLeading:
-        moveb   R1, (R10)
+        moveb   R1, (R0)
         plot
         loop
-        inc     R10
+        inc     R0
 
 BakedPlotFullBlocks:
         move    R1, R6
         move    R12, R5
         iwt     R13, #BakedPlotBlock
 BakedPlotBlock:
-  .repeat 8
+  .repeat 7
         plot
   .endrepeat
         loop
-        nop
-  .if .defined(PLAYABLE_WEAPON_OBJ) && (BSP_RENDER_SCALE = 2)
+        plot
+  .if (.defined(PLAYABLE_WEAPON_OBJ) && (BSP_RENDER_SCALE = 2)) || (.defined(PLAYABLE_MAP_ID) && (BSP_RENDER_SCALE = 3) && ((PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID)))
         ; The physical block stream advances R1 to R7 exactly.
 BakedOnlyPartial:
         move    R7, R1
@@ -555,36 +783,768 @@ BakedPlotTrailing:
         sub     R7
         beq     BakedTileSpanDone
         nop
-        to      R10
         from    R8
         add     R7
         iwt     R13, #BakedPlotPartial
 BakedPlotPartial:
-        moveb   R1, (R10)
+        moveb   R1, (R0)
         plot
         loop
-        inc     R10
+        inc     R0
 BakedTileSpanDone:
         ret
         nop
 .endif
-.if .defined(PLAYABLE_FLAT_BRUSH_DEPTH) && (BSP_RENDER_SCALE = 2) && (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID)
-  .ifdef PLAYABLE_SWITCHED_LIGHTS
+.endif
+.if .defined(PLAYABLE_FLAT_BRUSH_DEPTH) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_E1M1_X3_WORLD_CLIP)) && ((PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID))
+  .if BSP_RENDER_SCALE = 3
+        .pushseg
+        .segment "GSU_TEXTURE_GENERAL_ROM_CODE"
+        .include "FlatBrushSpanPatch.sgs"
+        .popseg
+  .else
+    .if .defined(PLAYABLE_SWITCHED_LIGHTS) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID)
         ; The S-CPU copies these replacement instructions into brush code. The
         ; source bytes never execute here and need no space in the Flat RAM overlay.
         .pushseg
         .segment "GSU_PAIRED_WORLD_ROM_CODE"
-  .endif
+    .endif
         .include "FlatBrushSpanPatch.sgs"
-  .ifdef PLAYABLE_SWITCHED_LIGHTS
+    .if .defined(PLAYABLE_SWITCHED_LIGHTS) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID)
         .popseg
+    .endif
+  .endif
+.endif
+.if .defined(PLAYABLE_MAP_ID) && (BSP_RENDER_SCALE = 3) && ((PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID))
+.ifdef PLAYABLE_WORLD_SCREEN_CACHE
+; Cold stubs placed immediately before the 16-byte aligned 512B X3 Flat CACHE window
+; with zero padding gap (6 + 4 + 6 = 16) so in-window branches reach them in 2 bytes.
+        .align  GSU_CACHE_LINE_BYTES, $01
+        .res    6, $01
+FlatX3WorldScreenClippedStub:
+        GSU_ABSOLUTE_GOTO FlatX3WorldScreenClipped
+FlatX3WorldScreenReject:
+        lm      R11, (TEXTURE_RASTER_RETURN)
+        ret
+        nop
+; Single 512-byte CACHE window for X3 Flat:
+;   FlatX3MonotoneRaster (cache @ +0) + FlatX3WorldScreenAndRaster (cache @ +12, same 16B line!)
+;   + FlatX3MonotoneRowLoop..Done + BakedIntersectEdge (with inlined FlatX3EdgeDivideQ12)
+;   + BakedDrawTileSpanColored..Done.
+FlatX3MonotoneRaster:
+        .assert (.loword(FlatX3MonotoneRaster) & $000F) = 0, lderror, "Flat X3 monotone cache not 16-byte aligned"
+        cache
+        sm      (TEXTURE_RASTER_RETURN), R11
+        lm      R0, (TEXTURE_BAKED_COLOR)
+        color
+        GSU_ABSOLUTE_GOTO FlatX3MonotoneRowLoop
+; Entry: R0=resolved baked color, R10=CONVEX_INDEX_PTR, R12=CONVEX_FACE_VERTICES, R11=return.
+FlatX3WorldScreenAndRaster:
+        .assert (.loword(FlatX3WorldScreenAndRaster) & $FFF0) = (.loword(FlatX3MonotoneRaster) & $FFF0), lderror, "Flat X3 world-screen cache split across lines"
+        cache
+        color
+        sm      (TEXTURE_RASTER_RETURN), R11
+        move    R11, R10
+        iwt     R5, #TEXTURE_SCREEN
+        iwt     R2, #24576
+        sm      (CONVEX_SCREEN_COUNT), R12
+        iwt     R3, #-8192
+        iwt     R13, #GSU_WORLD_SCREEN_CACHE_OFFSET
+@Loop:
+        movew   R0, (R10)
+        add     R0
+        add     R0
+        to      R4
+        add     R13
+        sub     R0
+        ramb
+        movew   R6, (R4)
+        inc     R4
+        inc     R4
+        movew   R1, (R4)
+        inc     R0
+        ramb
+        ; X3 valid unclipped screen_x is in [-3072..+13312]; only $8000 overflows on doubling.
+        from    R6
+        add     R6
+        bvs     FlatX3WorldScreenClippedStub
+        inc     R10
+        movew   (R5), R6
+        from    R1
+        sub     R2
+        bpl     @MinReady
+        inc     R10
+        move    R2, R1
+        move    R9, R5
+@MinReady:
+        inc     R5
+        inc     R5
+        movew   (R5), R1
+        from    R3
+        sub     R1
+        bpl     @MaxReady
+        inc     R5
+        move    R3, R1
+@MaxReady:
+        with    R5
+        add     #7
+        dec     R12
+        bne     @Loop
+        nop
+        sm      (CONVEX_SCREEN_END_PTR), R5
+        ibt     R0, #63
+        add     R2
+        bpl     @FirstYPos
+        add     R0
+        sub     R0
+@FirstYPos:
+        hib
+        move    R2, R0
+        sm      (CONVEX_FORWARD_PTR), R9
+        ibt     R1, #BSP_VIEW_HEIGHT
+        sub     R1
+        bcs     FlatX3WorldScreenReject
+        dec     R1
+        sm      (CONVEX_REVERSE_PTR), R9
+        from    R3
+        sub     R1
+        inc     R0
+@RejectChain:
+        bmi     FlatX3WorldScreenReject
+        add     R0
+        hib
+  .ifdef START_X3_BAKED_GENERAL
+        sm      (CONVEX_RASTER_Y), R2
+  .endif
+        cmp     R1
+        bcc     @LastYReady
+        nop
+        move    R0, R1
+@LastYReady:
+        cmp     R2
+        bmi     @RejectChain
+        nop
+  .ifdef START_X3_BAKED_GENERAL
+        sm      (CONVEX_TOP_PTR), R0
+        GSU_ABSOLUTE_GOTO FlatX3WorldScreenCheckY
+  .else
+        swap
+        lsr
+        ibt     R4, #65
+        add     R4
+        sm      (CONVEX_TOP_PTR), R0
+        move    R0, R2
+        swap
+        lsr
+        add     R4
+  .endif
+FlatX3MonotoneRowLoopCurrentY:
+        ; Caller provides R0 = sample_y + 1 = (y << 7) + 65 and CONVEX_TOP_PTR = (last_y << 7) + 65.
+        ; Keep sample_y + 1 in R3 across edge advance and in R12 across BakedIntersectEdgeMonotone.
+        lm      R10, (CONVEX_FORWARD_PTR)
+        move    R3, R0
+        ibt     R12, #CONVEX_VERTEX_CAPACITY
+FlatX3ForwardAdvance:
+        to      R9
+        from    R10
+        add     #TEXTURE_SHADE_SCREEN_RECORD_BYTES
+        lm      R0, (CONVEX_SCREEN_END_PTR)
+        sub     R9
+        bne     FlatX3ForwardNextReady
+        nop
+        iwt     R9, #TEXTURE_SCREEN
+FlatX3ForwardNextReady:
+        to      R8
+        from    R9
+        add     #2
+        movew   R7, (R8)
+        from    R7
+        sub     R3
+        bmi     FlatX3ForwardStep
+        nop
+        jal     BakedIntersectEdgeMonotone
+FlatX3ReverseBegin:
+        ; Keep min_x live in R1 and restore sample_y + 1 from R12 across reverse walk.
+        move    R3, R12
+        lm      R10, (CONVEX_REVERSE_PTR)
+        move    R1, R0
+        ibt     R12, #CONVEX_VERTEX_CAPACITY
+FlatX3ReverseAdvance:
+        move    R9, R10
+        iwt     R0, #TEXTURE_SCREEN
+        sub     R10
+        bne     FlatX3ReverseNoWrap
+        nop
+        lm      R9, (CONVEX_SCREEN_END_PTR)
+FlatX3ReverseNoWrap:
+        with    R9
+        sub     #TEXTURE_SHADE_SCREEN_RECORD_BYTES
+        to      R8
+        from    R9
+        add     #2
+        movew   R7, (R8)
+        from    R7
+        sub     R3
+        bpl     FlatX3ReverseIntersect
+        nop
+FlatX3ReverseStep:
+        sm      (CONVEX_REVERSE_PTR), R9
+        move    R10, R9
+        dec     R12
+        bne     FlatX3ReverseAdvance
+        nop
+FlatX3MonotoneDone:
+        lm      R11, (TEXTURE_RASTER_RETURN)
+        ret
+        nop
+FlatX3ForwardStep:
+        sm      (CONVEX_FORWARD_PTR), R9
+        move    R10, R9
+        dec     R12
+        bne     FlatX3ForwardAdvance
+        nop
+        bra     FlatX3MonotoneDone
+        nop
+BakedIntersectEdgeMonotone:
+        move    R12, R3
+        movew   R4, (R10)
+        movew   R6, (R9)
+        move    R0, R4
+        cmp     R6
+        bne     BakedSlopedEdge
+        nop
+        ret
+        nop
+FlatX3ReverseIntersect:
+        link    #3
+        bra     BakedIntersectEdgeMonotone
+        nop
+        ; The tile writer consumes R12 and preserves R9. Empty spans
+        ; and drawn spans can now share the same row advance.
+        move    R9, R12
+        move    R3, R0
+        cmp     R1
+        bpl     FlatX3XOrderReady
+        nop
+        move    R3, R1
+        move    R1, R0
+FlatX3XOrderReady:
+        ibt     R0, #59
+        add     R1
+        bpl     :+
+        add     R0
+        sub     R0
+:
+        to      R1
+        hib
+        ibt     R0, #60
+        from    R3
+        sub     R0
+        bmi     FlatX3NextRow
+        add     R0
+        to      R3
+        hib
+        ibt     R0, #BSP_VIEW_WIDTH-1
+        cmp     R3
+        bpl     FlatX3LastReady
+        nop
+        move    R3, R0
+FlatX3LastReady:
+        from    R3
+        sub     R1
+        bmi     FlatX3NextRow
+        nop
+        from    R9
+        add     R9
+        to      R2
+        hib
+        link    #3
+        bra     BakedDrawTileSpanColored
+        nop
+FlatX3NextRow:
+        move    R0, R9
+        lm      R1, (CONVEX_TOP_PTR)
+        cmp     R1
+        beq     FlatX3MonotoneDone
+        nop
+        ibt     R1, #$80
+        GSU_ABSOLUTE_GOTO FlatX3MonotoneRowLoopCurrentY, shared_delay
+        sub     R1
+
+BakedSlopedEdge:
+        inc     R10
+        inc     R10
+        movew   R5, (R10)
+        ; X3 sample_y and y0 are both multiples of 4, so ((sample_y+1)-y0)>>2 == (sample_y-y0)>>2.
+        from    R3
+        sub     R5
+        lsr
+        to      R8
+        lsr
+        to      R2
+        from    R7
+        sub     R5
+        move    R5, R4
+        to      R7
+        from    R6
+        sub     R4
+FlatX3EdgeDivideQ12:
+        ; R2 = 4*d' (0 < d' <= 4096 <= HOT_MIRROR_SAFE_ENTRIES), so 4*(d'-1) = R2 - 4.
+        .assert GSU_DIVIDE_Q12_HOT_MIRROR_SAFE_ENTRIES >= 4096, error, "X3 reduced Y denominator exceeds hot mirror"
+        iwt     R4, #GSU_DIVIDE_Q12_HOT_MIRROR_OFFSET-GSU_DIVIDE_Q12_RECIPROCAL_ENTRY_BYTES
+        with    R4
+        add     R2
+        sub     R0
+        ramb
+        movew   R6, (R4)
+        inc     R4
+        inc     R4
+        movew   R13, (R4)
+        inc     R0
+        ramb
+FlatX3EdgeDivideQ12Loaded:
+        from    R8
+        lmult
+        move    R3, R4
+        move    R6, R13
+        from    R8
+        lmult
+        with    R4
+        add     R4
+        rol
+        with    R3
+        add     R0
+        from    R3
+        and     #3
+        bne     @MaskQ10
+        nop
+        from    R4
+        lsr
+        sub     R8
+        bcc     FlatX3EdgeDivideQ12Slow
+        nop
+        sub     R0
+@MaskQ10:
+        from    R3
+        sub     R0
+BakedSlopedEdgeFinish:
+        ; R0 holds Q10-masked quotient (R3 & $FFFC <= 4092); scale by 8 for signed FMULT.
+        add     R0
+        add     R0
+        to      R6
+        add     R0
+        BSP_SIGNED_MUL_SCALED8_SHIFT12 R7
+        jmp     R11
+        add     R5
+
+BakedDrawTileSpanColored:
+        iwt     R8, #GSU_TEXTURE_COORD_MAP_OFFSET
+        from    R8
+        add     R2
+        moveb   R2, (R0)
+        inc     R3
+        ibt     R4, #$F8
+        from    R1
+        add     #7
+        to      R6
+        and     R4
+        to      R7
+        from    R3
+        and     R4
+        from    R7
+        sub     R6
+        dec     R0
+        bmi     BakedOnlyPartial
+        inc     R0
+        lsr
+        lsr
+        to      R5
+        lsr
+        to      R12
+        from    R6
+        sub     R1
+        beq     BakedPlotFullBlocks
+        nop
+        from    R8
+        add     R1
+        iwt     R13, #BakedPlotLeading
+BakedPlotLeading:
+        moveb   R1, (R0)
+        plot
+        loop
+        inc     R0
+BakedPlotFullBlocks:
+        move    R1, R6
+        move    R12, R5
+        iwt     R13, #BakedPlotBlock
+BakedPlotBlock:
+  .repeat 7
+        plot
+  .endrepeat
+        loop
+        plot
+BakedOnlyPartial:
+        move    R7, R1
+BakedPlotTrailing:
+        to      R12
+        from    R3
+        sub     R7
+        beq     BakedTileSpanDone
+        nop
+        from    R8
+        add     R7
+        iwt     R13, #BakedPlotPartial
+BakedPlotPartial:
+        moveb   R1, (R0)
+        plot
+        loop
+        inc     R0
+BakedTileSpanDone:
+        ret
+        nop
+FlatX3EdgeDivideQ12HotEnd:
+.assert .loword(FlatX3EdgeDivideQ12HotEnd) <= ((.loword(FlatX3MonotoneRaster) & $FFF0) + $0200), lderror, "Flat X3 fused world-screen/monotone/edge/span exceeds one CACHE window"
+
+FlatX3EdgeDivideQ12Slow:
+        sm      (TEXTURE_EDGE_RETURN), R11
+        ; Correction uses R12 for the low product. R13's reciprocal
+        ; has been consumed and the playable correction preserves it.
+        move    R13, R12
+        from    R2
+        lsr
+        to      R9
+        lsr
+        jal     TextureDivideQ12CorrectionCold
+        lm      R11, (TEXTURE_EDGE_RETURN)
+        move    R12, R13
+        ibt     R0, #$FC
+        GSU_ABSOLUTE_GOTO BakedSlopedEdgeFinish, shared_delay
+        and     R3
+FlatX3MonotoneRowLoop:
+        lm      R0, (CONVEX_RASTER_Y)
+        GSU_ABSOLUTE_GOTO FlatX3MonotoneRowLoopInit
+.pushseg
+.segment "GSU_TEXTURE_TAIL_CODE"
+FlatX3MonotoneRowLoopInit:
+        lm      R1, (CONVEX_TOP_PTR)
+        ibt     R4, #65
+        with    R1
+        swap
+        with    R1
+        lsr
+        with    R1
+        add     R4
+        sm      (CONVEX_TOP_PTR), R1
+        swap
+        lsr
+        GSU_ABSOLUTE_GOTO FlatX3MonotoneRowLoopCurrentY, shared_delay
+        add     R4
+.popseg
+.else
+; Cache-resident X3 Flat monotone rasterizer + Q12 edge divider.
+; Shares one 512-byte CACHE window with BakedIntersectEdge and BakedDrawSpan/TileSpan.
+FlatX3MonotoneRowLoop:
+        lm      R0, (CONVEX_RASTER_Y)
+FlatX3MonotoneRowLoopCurrentY:
+        swap
+        lsr
+        ibt     R1, #64
+        add     R1
+        lm      R10, (CONVEX_FORWARD_PTR)
+        lm      R12, (CONVEX_SCREEN_COUNT)
+        sm      (CONVEX_SAMPLE_Y), R0
+        move    R3, R0
+        inc     R3
+FlatX3ForwardAdvance:
+        to      R9
+        from    R10
+        add     #TEXTURE_SHADE_SCREEN_RECORD_BYTES
+        lm      R0, (CONVEX_SCREEN_END_PTR)
+        sub     R9
+        bne     FlatX3ForwardNextReady
+        nop
+        iwt     R9, #TEXTURE_SCREEN
+FlatX3ForwardNextReady:
+        move    R8, R9
+        inc     R8
+        inc     R8
+        movew   R1, (R8)
+        to      R2
+        from    R1
+        sub     R3
+        bmi     FlatX3ForwardStep
+        inc     R2
+        jal     BakedIntersectEdge
+FlatX3ReverseBegin:
+        ; Preload reverse-walker state before storing CONVEX_MIN_X so the
+        ; 10-cycle RAM write drains across reverse edge setup without stalling.
+        lm      R3, (CONVEX_SAMPLE_Y)
+        lm      R10, (CONVEX_REVERSE_PTR)
+        lm      R12, (CONVEX_SCREEN_COUNT)
+        sm      (CONVEX_MIN_X), R0
+        inc     R3
+FlatX3ReverseAdvance:
+        move    R9, R10
+        iwt     R0, #TEXTURE_SCREEN
+        sub     R10
+        bne     FlatX3ReverseNoWrap
+        nop
+        lm      R9, (CONVEX_SCREEN_END_PTR)
+FlatX3ReverseNoWrap:
+        with    R9
+        sub     #TEXTURE_SHADE_SCREEN_RECORD_BYTES
+        move    R8, R9
+        inc     R8
+        inc     R8
+        movew   R1, (R8)
+        to      R2
+        from    R1
+        sub     R3
+        bpl     FlatX3ReverseIntersect
+        inc     R2
+FlatX3ReverseStep:
+        sm      (CONVEX_REVERSE_PTR), R9
+        move    R10, R9
+        dec     R12
+        bne     FlatX3ReverseAdvance
+        nop
+FlatX3ReverseDone:
+        bra     FlatX3MonotoneDone
+        nop
+FlatX3ForwardStep:
+        sm      (CONVEX_FORWARD_PTR), R9
+        move    R10, R9
+        dec     R12
+        bne     FlatX3ForwardAdvance
+        nop
+        bra     FlatX3ReverseDone
+        nop
+FlatX3ReverseIntersect:
+        jal     BakedIntersectEdge
+        lm      R1, (CONVEX_MIN_X)
+        move    R3, R0
+        cmp     R1
+        bpl     FlatX3XOrderReady
+        nop
+        move    R3, R1
+        move    R1, R0
+FlatX3XOrderReady:
+        ibt     R0, #59
+        from    R1
+        add     R0
+        bpl     :+
+        add     R0
+        sub     R0
+:
+        to      R1
+        hib
+        ibt     R0, #60
+        from    R3
+        sub     R0
+        bmi     FlatX3NextRow
+        add     R0
+        to      R3
+        hib
+        move    R0, #BSP_VIEW_WIDTH-1
+        to      R4
+        sub     R3
+        bpl     FlatX3LastReady
+        nop
+        move    R3, R0
+FlatX3LastReady:
+        from    R3
+        sub     R1
+        bmi     FlatX3NextRow
+        nop
+        lm      R2, (CONVEX_RASTER_Y)
+  .ifdef BAKED_TILE_SPANS
+        jal     BakedDrawTileSpanColored
+  .else
+        jal     BakedDrawSpan
+  .endif
+FlatX3NextRow:
+        lm      R0, (CONVEX_RASTER_Y)
+        lm      R1, (CONVEX_TOP_PTR)
+        cmp     R1
+        beq     FlatX3MonotoneDone
+        inc     R0
+        sm      (CONVEX_RASTER_Y), R0
+        GSU_ABSOLUTE_GOTO FlatX3MonotoneRowLoopCurrentY
+FlatX3MonotoneDone:
+        lm      R11, (TEXTURE_RASTER_RETURN)
+        ret
+
+FlatX3EdgeDivideQ12:
+        ; R2 = 4*d' (0 < d' <= 4096 <= HOT_MIRROR_SAFE_ENTRIES), so 4*(d'-1) = R2 - 4.
+        .assert GSU_DIVIDE_Q12_HOT_MIRROR_SAFE_ENTRIES >= 4096, error, "X3 reduced Y denominator exceeds hot mirror"
+        iwt     R4, #GSU_DIVIDE_Q12_HOT_MIRROR_OFFSET-GSU_DIVIDE_Q12_RECIPROCAL_ENTRY_BYTES
+        with    R4
+        add     R2
+        sub     R0
+        ramb
+        movew   R6, (R4)
+        inc     R4
+        inc     R4
+        movew   R13, (R4)
+        inc     R0
+        ramb
+FlatX3EdgeDivideQ12Loaded:
+        from    R8
+        lmult
+        move    R3, R4
+        move    R6, R13
+        from    R8
+        lmult
+        with    R4
+        add     R4
+        rol
+        with    R3
+        add     R0
+        from    R4
+        lsr
+        sub     R8
+        bcs     @FlatX3EdgeDivDone
+        nop
+        ; Caller masks to Q10 (and #$FFFC); subtracting 1 only changes Q10 when R3 & 3 == 0.
+        from    R3
+        and     #3
+        beq     FlatX3EdgeDivideQ12Slow
+        nop
+@FlatX3EdgeDivDone:
+        GSU_ABSOLUTE_GOTO BakedSlopedEdgeFinish
+FlatX3EdgeDivideQ12HotEnd:
+.assert .loword(FlatX3EdgeDivideQ12HotEnd) <= ((.loword(FlatX3MonotoneRaster) & $FFF0) + $0200), lderror, "Flat X3 monotone/divide exceeds one CACHE window"
+
+FlatX3EdgeDivideQ12Slow:
+        sm      (TEXTURE_EDGE_RETURN), R11
+        from    R2
+        lsr
+        to      R9
+        lsr
+        jal     TextureDivideQ12CorrectionCold
+        lm      R11, (TEXTURE_EDGE_RETURN)
+        lm      R12, (CONVEX_SAMPLE_Y)
+        GSU_ABSOLUTE_GOTO BakedSlopedEdgeFinish, shared_delay
+        inc     R12
+.endif
+
+  .if PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID
+FlatX3WorldRaster:
+        lm      R0, (TEXTURE_SAMPLE_ROUTINE)
+        iwt     R1, #BakedFaceSampler
+        cmp     R1
+        bne     :+
+        nop
+        GSU_ABSOLUTE_GOTO FlatX3MonotoneRaster
+:       GSU_ABSOLUTE_GOTO TextureRasterPolygon
   .endif
 .endif
 .ifdef BAKED_BRUSH_X3_EDGE
         DEFINE_FLAT_BRUSH_PROJECTIVE_EDGE baked_x3
-.assert .loword(*) <= $3600, lderror, "X3 baked brush edge overlaps adjacent GSU code"
 .endif
 .if .defined(PLAYABLE_WEAPON_OBJ) && (BSP_RENDER_SCALE = 2)
 .assert .loword(*) <= $3600, lderror, "Baked raster overlaps paired world code"
+.endif
+.if FLY_MASK_BATCH_WORLD_CLAIMS && (BSP_RENDER_SCALE = 3)
+        ; The X3 scale copy owns the adjacent X2 paired/flat window until
+        ; the stopped frame loader restores X2. Full and Flat share the tail.
+  .ifdef PLAYABLE_E1M1_X3_WORLD_CLIP
+BakedClipX3PackedContour:
+        lm      R0, (CONVEX_PLANE)
+        sub     #3
+        bcc     :+
+        nop
+        GSU_ABSOLUTE_GOTO TexturePlaneLoop
+:       lm      R12, (CONVEX_COUNT)
+        iwt     R10, #TEXTURE_VIEW_A
+        move    R8, R10
+        iwt     R13, #BakedPackX3FlatVertex
+        bra     BakedPackX3FlatVertexCache
+        nop
+        .align  GSU_CACHE_LINE_BYTES, $01
+BakedPackX3FlatVertexCache:
+        cache
+BakedPackX3FlatVertex:
+        ; The compact write cursor trails the source after the first vertex.
+    .repeat 3
+        ldw     (R10)
+        stw     (R8)
+        inc     R10
+        inc     R10
+        inc     R8
+        inc     R8
+    .endrepeat
+        inc     R10
+        inc     R10
+        inc     R10
+        loop
+        inc     R10
+        BAKED_CLIP_FLAT_CONTOUR BakedClipX3FlatPlane, BakedExpandX3FlatContour, BakedExpandX3FlatVertex
+    .if .defined(BAKED_X_ONLY_ROWS) && .defined(BAKED_MONOTONE_EDGES)
+        BAKED_X_ONLY_ROW_RETURNS
+    .endif
+  .endif
+  .if !.defined(PLAYABLE_EMPTY_COMPOSED)
+        .res $0200 + FLY_MASK_CLAIM_BYTES_OFFSET - (*-BakedRenderWorldFace), $01
+    .if .defined(PLAYABLE_PAIRED_WORLD_CODE) && .defined(PLAYABLE_E1M1_SHADED_PROJECTOR)
+FlatX3FlyWorldMaskClaimBytes:
+        FLY_WORLD_MASK_CLAIM_BYTES
+        .assert .loword(FlatX3FlyWorldMaskClaimBytes) = .loword(FlyWorldMaskClaimBytes), lderror, "Flat and Full X3 alias claim addresses differ"
+        .assert .loword(FlatX3FlyWorldMaskClaimBytes) = GSU_PAIRED_WORLD_OFFSET + FLY_MASK_CLAIM_BYTES_OFFSET, lderror, "X3 alias claim address changed"
+    .else
+FlyWorldMaskClaimBytes:
+        FLY_WORLD_MASK_CLAIM_BYTES
+        .assert .loword(FlyWorldMaskClaimBytes) = GSU_PAIRED_WORLD_OFFSET + FLY_MASK_CLAIM_BYTES_OFFSET, lderror, "X3 alias claim address changed"
+    .endif
+  .endif
+        .assert .loword(*) <= GSU_TEXTURE_TAIL_CODE_OFFSET, lderror, "X3 alias claim overlaps the texture tail"
+.endif
+.ifdef START_X3_BAKED_GENERAL
+; Only the ordinary Flat world face entry uses the general polygon walker.
+TextureRasterBakedWorld:
+        lm      R0, (TEXTURE_SAMPLE_ROUTINE)
+        iwt     R1, #BakedFaceSampler
+        cmp     R1
+        beq     TextureFinalizeProjectedY
+        nop
+        GSU_ABSOLUTE_GOTO TextureRasterPolygon
+.include "quake/TextureYTracker.sgs"
+.include "quake/TextureGeneralReturn.sgs"
+.endif
+.if .defined(PLAYABLE_FLAT_MONOTONE_RASTER) && ((PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || ((BSP_RENDER_SCALE = 3) && (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID)))
+.pushseg
+.segment "GSUCODE"
+.if (BSP_RENDER_SCALE = 3) && .defined(PLAYABLE_WORLD_SCREEN_CACHE)
+; General fallback entry (BakedForwardEdge/BakedReverseEdge) loads R3/R7 before jumping in.
+BakedIntersectEdge:
+        lm      R3, (CONVEX_SAMPLE_Y)
+        inc     R3
+        move    R8, R9
+        inc     R8
+        inc     R8
+        movew   R7, (R8)
+        GSU_ABSOLUTE_GOTO BakedIntersectEdgeMonotone
+.endif
+.export FlatMixedWorldFace
+FlatMixedWorldFace:
+        ; Preserve R11 across inline packet-face decode; R3 already holds the world token.
+        ; Pass R12 = CONVEX_FACE_VERTICES and R10 = CONVEX_INDEX_PTR directly to contour load.
+        lm      R10, (BRUSH_WORLD_FACE_POINTER)
+        moveb   R6, (R10)
+        inc     R10
+        moveb   R0, (R10)
+        swap
+        or      R6
+        inc     R10
+        moveb   R12, (R10)
+        with    R10
+        add     #(BSP_FACE_RECORD_BYTES - 2)
+        sm      (BRUSH_WORLD_FACE_POINTER), R10
+        add     R0
+        iwt     R1, #INDICES
+        to      R10
+        add     R1
+        GSU_ABSOLUTE_GOTO BakedRenderFlatWorldFaceR3
+.popseg
 .endif
 .popseg

@@ -165,14 +165,16 @@ def build_outputs(pak_path, config):
         models = tuple(iter_unpack("<9f7i", lump_data(bsp, lumps, LUMP_MODELS)))
         rows, gameplay_include, gameplay_meta, gameplay = build_gameplay(
             archive, bsp, entities, models, row, brushes, **builder_options)
-        if name in ("e1m2", "e1m3"):
+        if name in ("e1m2", "e1m3", "e1m4"):
             from snes_tooling.quake.quake_e1m2_machinery import e1m2_signon_brushes
             brushes = e1m2_signon_brushes(brushes, gameplay_meta["stockExitMachinery"])
         from snes_tooling.quake.quake_landing import landing_outputs
         origin = tuple((models[0][axis] + models[0][axis + 3]) * .5 for axis in range(3))
         gameplay.update(landing_outputs(archive, bsp, origin))
-        from snes_tooling.quake.quake_start_hub import EPISODE_EXITS, episode_exit_descriptor, hub_outputs
-        if name in EPISODE_EXITS:
+        from snes_tooling.quake.quake_start_hub import (
+            EPISODE_EXITS, TERMINAL_EPISODE_EXITS, episode_exit_descriptor, hub_outputs,
+        )
+        if name in EPISODE_EXITS or name in TERMINAL_EPISODE_EXITS:
             exit_table = episode_exit_descriptor(entities, models, name)
             gameplay_meta = {**gameplay_meta, "hub": exit_table}
             gameplay.update(hub_outputs(exit_table))
@@ -221,6 +223,7 @@ def build_outputs(pak_path, config):
                           for m in gameplay_meta.get("stockExitMachinery", {}).get("movers", [])
                           if "visualRows" in m} if gameplay else {},
         fragment_gameplay=bool(gameplay),
+        slipgate_animation=name == "start",
         independent_inline_entities=tuple(leaf["renderEntity"] for leaf in (
             *gameplay_meta.get("stockEntranceDoors", []),
             *gameplay_meta.get("stockExitMachinery", {}).get("movers", []),
@@ -259,8 +262,9 @@ def build_outputs(pak_path, config):
         outputs[Path("QuakeBSPAliasAssets.json")] = json_bytes(grunt_meta)
     elif gameplay and gameplay_meta.get("staticAmbientMdls"):
         from snes_tooling.quake.quake_start_ambient import ambient_alias_outputs
+        fireball = (dict(model="progs/lavaball.mdl", frame=0, views=1),) if "startHazards" in gameplay_meta else ()
         ambient_assets, ambient_meta = ambient_alias_outputs(
-            archive, bsp, config, fingerprint, gameplay_meta["staticAmbientMdls"])
+            archive, bsp, config, fingerprint, gameplay_meta["staticAmbientMdls"], extra_models=fireball)
         outputs.update(ambient_assets)
         outputs[Path("QuakeBSPAliasAssets.json")] = json_bytes(ambient_meta)
     else:

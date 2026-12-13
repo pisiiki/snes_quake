@@ -4,13 +4,28 @@ __PLAYABLE_SPRITE_STREAM_COMMON__ = 1
 .assert F3_SpriteStreamRequestBank = SpriteStreamRequestBank, lderror, "X2/F3 sprite stream state must share addresses"
 .assert F3_AliasSpriteStreamPause = AliasSpriteStreamPause, lderror, "X2/F3 sprite pause entry must share its RAM address"
 .assert F3_AliasSpriteStreamFinish = AliasSpriteStreamFinish, lderror, "X2/F3 sprite restore entry must share its RAM address"
-.ifdef PLAYABLE_E1M1_CULL_STREAMED_ALIAS
+.if .defined(PLAYABLE_E1M1_CULL_STREAMED_ALIAS) || .defined(PLAYABLE_START_CULL_STREAMED_ALIAS)
 .assert F3_AliasSpriteStreamVisibilityReturn = AliasSpriteStreamVisibilityReturn, lderror, "X2/F3 sprite visibility return must share its RAM address"
 .assert F3_AliasSpriteStreamOccluded = AliasSpriteStreamOccluded, lderror, "X2/F3 sprite cull entry must share its RAM address"
 .endif
 .pushseg
 .segment "GSU_TEXTURE_GENERAL_ROM_CODE"
 SpriteStreamResolveCommon:
+        move    R0, #0
+        sm      (AliasSpriteStreamPixelRam), R0
+        lm      R0, (ALIAS_PIXEL_BANK)
+        iwt     R8, #$0080
+        and     R8
+        bne     AliasSpriteStreamSaveRegs
+        nop
+        sm      (AliasSpriteStreamRegisters+22), R11
+        lm      R0, (AliasSpriteStreamRegisters+0)
+        move    R9, #$70
+        iwt     R8, #.loword(AliasSpriteStreamFinish)
+        from    R8
+        ljmp    R9
+        nop
+AliasSpriteStreamSaveRegs:
         sm      (AliasSpriteStreamRegisters+2), R1
         sm      (AliasSpriteStreamRegisters+4), R2
         sm      (AliasSpriteStreamRegisters+6), R3
@@ -23,26 +38,15 @@ SpriteStreamResolveCommon:
         sm      (AliasSpriteStreamRegisters+24), R12
         sm      (AliasSpriteStreamRegisters+26), R13
         sm      (AliasSpriteStreamRegisters+28), R14
-        move    R0, #0
-        sm      (AliasSpriteStreamPixelRam), R0
-        lm      R0, (ALIAS_PIXEL_BANK)
-        iwt     R1, #$0080
-        with    R0
-        and     R1
-        bne     AliasSpriteStreamTagged
-        nop
-        GSU_ABSOLUTE_GOTO AliasSpriteStreamReturnROM
 AliasSpriteStreamTagged:
         lm      R0, (ALIAS_PIXEL_BANK)
         iwt     R1, #$0081
-        with    R0
         cmp     R1
         bcs     AliasSpriteStreamTagAtLeastOne
         nop
         GSU_ABSOLUTE_GOTO AliasSpriteStreamInvalid
 AliasSpriteStreamTagAtLeastOne:
         iwt     R1, #$0080+SPRITE_STREAM_BANK_COUNT
-        with    R0
         cmp     R1
         bcc     AliasSpriteStreamTagInRange
         nop
@@ -58,23 +62,20 @@ AliasSpriteStreamTagInRange:
         nop
         lm      R0, (.loword(SpriteStreamCacheBank))
         lm      R1, (ALIAS_PIXEL_BANK)
-        with    R0
         cmp     R1
         bne     AliasSpriteStreamMiss
         nop
         lm      R0, (.loword(SpriteStreamCacheAddress))
         lm      R1, (ALIAS_PIXEL_ADDRESS)
-        with    R0
         cmp     R1
         bne     AliasSpriteStreamMiss
         nop
         lm      R0, (.loword(SpriteStreamCacheBytes))
-        with    R0
         cmp     R4
         beq     AliasSpriteStreamReady
         nop
 AliasSpriteStreamMiss:
-.ifdef PLAYABLE_E1M1_CULL_STREAMED_ALIAS
+.if .defined(PLAYABLE_E1M1_CULL_STREAMED_ALIAS) || .defined(PLAYABLE_START_CULL_STREAMED_ALIAS)
         GSU_ABSOLUTE_GOTO SpriteStreamPrecheckVisibility
 AliasSpriteStreamCommitMiss:
 .endif
@@ -93,19 +94,16 @@ SpriteStreamResumeCommon:
         nop
         lm      R0, (.loword(SpriteStreamCacheBank))
         lm      R1, (.loword(SpriteStreamRequestBank))
-        with    R0
         cmp     R1
         bne     AliasSpriteStreamInvalid
         nop
         lm      R0, (.loword(SpriteStreamCacheAddress))
         lm      R1, (.loword(SpriteStreamRequestAddress))
-        with    R0
         cmp     R1
         bne     AliasSpriteStreamInvalid
         nop
         lm      R0, (.loword(SpriteStreamCacheBytes))
         lm      R1, (.loword(SpriteStreamRequestBytes))
-        with    R0
         cmp     R1
         bne     AliasSpriteStreamInvalid
         nop
@@ -148,7 +146,7 @@ AliasSpriteStreamPauseROM:
         from    R8
         ljmp    R9
         nop
-.ifdef PLAYABLE_E1M1_CULL_STREAMED_ALIAS
+.if .defined(PLAYABLE_E1M1_CULL_STREAMED_ALIAS) || .defined(PLAYABLE_START_CULL_STREAMED_ALIAS)
 ; Build the ordinary Fly occlusion mask before committing a missing raster.
 ; Start at the clipped top row so every possibly sampled pixel is covered
 ; by the test. A partial rectangle keeps its exact mask for the raster loop.

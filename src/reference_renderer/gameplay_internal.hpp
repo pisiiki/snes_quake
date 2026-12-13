@@ -101,6 +101,7 @@ struct GameplayInputClock
 {
     bool sample_pending{}, respawn_release{};
     GameWord tick{}, waits{}, divider{}, actions{};
+    unsigned tape_samples{};
     int yaw_delta{}, pitch_delta{};
     bool cycle_weapon{};
     std::size_t used_queue_cells{};
@@ -131,6 +132,10 @@ class GameplaySession::Impl
     std::uint64_t services{};
     std::uint64_t sky_phase_q24{};
     std::uint32_t turbulence_phase_q24{}, alias_phase_q32{};
+    std::array<unsigned, 9> start_zombie_pose{}, start_zombie_wait{6, 6, 6, 6, 6, 6, 6, 6, 6};
+    std::uint16_t start_zombie_rng{0xace1};
+    bool start_zombie_initial{true};
+    unsigned start_torch_clock{};
     GameWord buttons{}, previous_buttons{}, contact{}, door_pose{}, button_pose{}, brush_row{}, shell_mask{};
     enum class PickupNotice : GameWord {
         shells = 1, nails, nailgun, armor, health15, health25, megahealth, quad, biosuit, backpack, super_shotgun
@@ -205,6 +210,17 @@ class GameplaySession::Impl
     std::vector<GameplaySwimZone> hub_swim_zones;
     std::vector<std::array<int, 6>> liquid_nodes;
     int liquid_root{}, liquid_ceiling{}, water_level{}, liquid_type{-1};
+    struct StartFireballEmitter { GamePoint origin{}; int speed{}, wait{}; };
+    struct StartFireball { GamePoint origin{}, velocity{}; int life{}; };
+    std::array<StartFireballEmitter, 3> start_fireball_emitters{};
+    std::array<StartFireball, 6> start_fireballs{};
+    std::vector<std::array<int, 6>> start_lava_nodes;
+    GamePoint start_lava_min{}, start_lava_max{};
+    int start_lava_root{}, start_lava_level{}, start_lava_wait{}, start_fireball_phase{};
+    GameWord start_fireball_rng{};
+    GameWord start_lava_damage_events{}, start_fireball_spawned{}, start_fireball_player_hits{};
+    GameWord start_fireball_world_hits{}, start_fireball_expired{};
+    bool start_lava_wet{};
     GameWord slime_damage_next{};
     bool in_water{};
     GameWord swim_sound_cooldown{};
@@ -315,7 +331,8 @@ class GameplaySession::Impl
         return assets().manifest.at("metadata").at("gameplay");
     }
     void reset(std::string_view map, unsigned skill);
-    void video_tick(const GameplayInput& input);
+    void video_tick(const GameplayInput& input, std::optional<std::span<const GameplayInput>> tape = std::nullopt);
+    void sample_controls(const GameplayInput& input, GameWord triggered, unsigned look_clock);
     bool service_tick();
     void queue_restart();
     void menu(const GameplayInput& input, GameWord triggered);
@@ -358,12 +375,23 @@ class GameplaySession::Impl
                                 int& offset, int next);
     void e1m2_machinery_tick();
     void e1m3_mover_tick(std::size_t index, const Json& mover, int age);
+    void e1m4_platforms_tick(const GamePoint& eye, const Json& movers);
+    bool e1m4_platform_blocked(const GamePoint& eye, const Json& mover, std::size_t index, int next);
     std::uint32_t exit_pose_word() const;
     void hub_init();
     bool hub_can_swim(const GamePoint& point) const;
     int liquid_contents(const GamePoint& eye, int height) const;
     void liquid_effects();
+    void start_hazards_init();
+    int start_lava_at(const GamePoint& eye) const;
+    bool start_lava_contains(const GamePoint& point) const;
+    void start_hazards_tick(int elapsed_units);
+    void start_lava_effects(int elapsed_units);
+    int start_fireball_random();
+    void start_fireball_step();
+    void start_fireball_spawn(std::size_t emitter_index);
     void hub_tick();
+    void start_zombie_tick(unsigned elapsed_units);
     bool intermission_service();
     GameWord intermission_phase{}, intermission_wait{}, intermission_video{}, intermission_subseconds{}, intermission_seconds{};
     GameWord intermission_camera{}, intermission_kills{}, intermission_monsters{};
@@ -385,7 +413,8 @@ class GameplaySession::Impl
     GameWord random(bool navigation = false);
     void make_vectors();
     void trace_shot();
-    void trace_actors(GameplayTrace& trace, const GamePoint& start, const GamePoint& end);
+    void trace_actors(GameplayTrace& trace, const GamePoint& start, const GamePoint& end,
+                      std::optional<GameWord> only_actor = std::nullopt);
     void player_aim();
     GameplayTrace trace(const GamePoint& from, const GamePoint& to, bool point = false, bool skin = true);
     bool point_solid(const GamePoint& point);

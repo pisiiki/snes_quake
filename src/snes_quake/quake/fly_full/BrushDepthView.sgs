@@ -4,48 +4,58 @@
 ; R13 retains the ROM bank and R9 the cursor across the shared RAM helpers.
 .segment "GSU_TEXTURE_TAIL_CODE"
 
-.if .defined(PLAYABLE_FLAT_BRUSH_MATERIAL) && (BSP_RENDER_SCALE = 2)
+.if .defined(PLAYABLE_FLAT_BRUSH_MATERIAL) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_E1M1_X3_WORLD_CLIP))
         .export FlyBrushBuildDepthView
 .endif
 FlyBrushBuildDepthView:
         sm      (BRUSH_VERTEX_RETURN), R11
+        lm      R3, (BRUSH_FRAGMENT_FIRST_VERTEX_LO)
+.ifdef BRUSH_SINGLE_BANK_STREAMS
+        .assert BSP_BRUSH_FRAGMENT_VERTICES_FIRST_BANK < 128, error, "Brush vertex first bank exceeds IBT range"
+        ibt     R0, #BSP_BRUSH_FRAGMENT_VERTICES_FIRST_BANK
+        romb
+        .assert BSP_BRUSH_FRAGMENT_VERTICES_ROM_ADDRESS = $8000, error, "Compact vertex ROM offset requires $8000 base"
+        from    R3
+        add     R3
+        add     R0
+        iwt     R4, #BSP_BRUSH_FRAGMENT_VERTICES_ROM_ADDRESS
+        to      R14                     ; gsu-lint: allow-r14-rom-buffer
+        or      R4
+        iwt     R9, #TEXTURE_VIEW_A
+        iwt     R8, #$0F00
+        lm      R13, (BRUSH_FRAGMENT_VERTEX_COUNT)
+        sm      (CONVEX_OUTPUT_COUNT), R13
+        GSU_ABSOLUTE_GOTO FlyBrushDepthVertexLoopCached
+FlyBrushDepthViewDone:
+.else
         ; Resolve the first occurrence's bank/address once. Subsequent records
         ; advance R14 sequentially until its exact zero wrap selects a new bank.
-        lm      R3, (BRUSH_FRAGMENT_FIRST_VERTEX_LO)
-        to      R1
         from    R3
         hib
-  .repeat 5
-        with    R1
+  .repeat 4
         lsr
   .endrepeat
+        to      R1
+        lsr
         lm      R0, (BRUSH_FRAGMENT_FIRST_VERTEX_HI)
-        with    R0
         and     #1
   .repeat 3
-        with    R0
         add     R0
   .endrepeat
-        with    R1
-        add     R0
-        iwt     R2, #BSP_BRUSH_FRAGMENT_VERTICES_FIRST_BANK
-        with    R1
+        add     R1
+        .assert BSP_BRUSH_FRAGMENT_VERTICES_FIRST_BANK < 128, error, "Brush vertex first bank exceeds IBT range"
+        ibt     R2, #BSP_BRUSH_FRAGMENT_VERTICES_FIRST_BANK
         add     R2
-        move    R13, R1
-        move    R0, R13
+        move    R13, R0
         romb
 
-        iwt     R5, #$1FFF
-        with    R3
-        and     R5
-        with    R3
+        .assert BSP_BRUSH_FRAGMENT_VERTICES_ROM_ADDRESS = $8000, error, "Compact vertex ROM offset requires $8000 base"
+        from    R3
         add     R3
-        with    R3
-        add     R3
+        add     R0
         iwt     R4, #BSP_BRUSH_FRAGMENT_VERTICES_ROM_ADDRESS
-        with    R4
-        add     R3
-        GSU_SET_ROM_BUFFER_ADDRESS R4
+        to      R14                     ; gsu-lint: allow-r14-rom-buffer
+        or      R4
 
         iwt     R9, #TEXTURE_VIEW_A
         iwt     R8, #$0F00
@@ -64,33 +74,46 @@ FlyBrushDepthVertexLoop:
         GSU_SET_ROM_BUFFER_ADDRESS R0
 FlyBrushDepthVertexAddressReady:
 .ifdef GSU_PLATFORM_HEIGHTS
-        jal     BrushResolvePlatformVertex
+        moves   R0, R7
+        bmi     FlyBrushDepthResolvePlatform
+        add     R0
+        bpl     FlyBrushDepthPlatformDone
         nop
+FlyBrushDepthResolvePlatform:
+        jal     BrushResolvePlatformVertex
+FlyBrushDepthPlatformDone:
 .endif
         ; The shared cache unpacks the words and applies exact Q2 residuals.
+        ; ClipTransformQ2Deltas returns CLIP_UP in R10 under PLAYABLE_MAP_ID, so
+        ; preserve the multi-bank countdown in CONVEX_EDGE_COUNT across the call.
+.ifdef PLAYABLE_MAP_ID
+        sm      (CONVEX_EDGE_COUNT), R10
+.endif
         jal     ClipTransformPackedQ2Registers
-        nop
         ; Reuse the transform's resident cache for classification and the
         ; identical ten-byte record, preserving R13/R14's stream state.
         jal     FlyBrushDepthClassifyStore
-        nop
-
+.ifdef PLAYABLE_MAP_ID
+        lm      R10, (CONVEX_EDGE_COUNT)
+.endif
         dec     R10
         bne     FlyBrushDepthVertexLoop
         nop
+.endif
+.ifdef BRUSH_SINGLE_BANK_STREAMS
+        sm      (CONVEX_EDGE_COUNT), R13
+.else
         sm      (CONVEX_EDGE_COUNT), R10
-        to      R0
+.endif
         from    R8
         lob
         sm      (TEXTURE_CLIP_OUTCODE), R0
-        to      R0
         from    R8
         hib
         sm      (TEXTURE_CLIP_AND_OUTCODE), R0
         sm      (CONVEX_OUTPUT_CURSOR), R9
         lm      R11, (BRUSH_VERTEX_RETURN)
         ret
-        nop
         ; Preserve the following tail-overlay PCs and segment size.
         .res $D0 - (* - FlyBrushBuildDepthView)
 

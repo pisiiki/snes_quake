@@ -167,7 +167,11 @@ BakedClipX3StaticWorld:
         bcc     @FindPlane
         inc     R0
         sm      (CONVEX_PLANE), R0
+  .if FLY_MASK_BATCH_WORLD_CLAIMS
+        GSU_ABSOLUTE_GOTO BakedClipX3PackedContour
+  .else
         GSU_ABSOLUTE_GOTO TexturePlaneLoop
+  .endif
 .assert * - FlyAliasTestVisibility <= GSU_ALIAS_FLY_CODE_CAPACITY, error, "Flat world clip dispatch exceeds the deferred overlay"
 .popseg
 .endif

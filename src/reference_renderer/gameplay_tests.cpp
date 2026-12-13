@@ -204,6 +204,10 @@ bool run_gameplay_self_test()
         host.camera = {60, 40, 2};
         host.yaw = 48;
         host.damage_flash = 4;
+        const auto dead = respawn.render_snapshot(false);
+        require(dead.death_view && dead.eye_q4 == GamePoint{60, 40, -478} && dead.weapon_frame == 0 &&
+                    host.camera == GamePoint{60, 40, 2},
+                "death lowers only the render eye and hides the weapon");
         respawn.video_tick(fire);
         require(!host.restart_pending && !host.respawn_armed, "fire held through death cannot respawn");
         respawn.video_tick({});
@@ -216,6 +220,9 @@ bool run_gameplay_self_test()
                     host.player("HEALTH") == 100 * 64 && host.player("AMMO_SHELLS") == 25 * 64 &&
                     host.release_gate && !host.respawn_armed,
                 "normal restart restores the selected skill and the initial player state");
+        const auto revived = respawn.render_snapshot(false);
+        require(!revived.death_view && revived.eye_q4 == host.camera && revived.weapon_frame != 0,
+                "respawn restores upright live view and weapon");
         respawn.video_tick(fire);
         require(host.release_gate && !host.restart_pending, "respawn fire stays gated until release");
         respawn.video_tick({});
@@ -582,6 +589,32 @@ bool run_gameplay_self_test()
         "the negative-Y wall appears on screen-right when looking along positive X"
     );
     GameplaySession atomic({assets}, "e1m3"), resumed({assets}, "e1m3");
+    {
+        GameplaySession probe({assets}, "e1m3");
+        Json steps = Json::array({Json{{"op", "video"}}});
+        probe.video_tick({});
+        auto phase = probe.begin_service();
+        while (phase != "done")
+        {
+            steps.push_back({{"op", "servicePhase"}, {"phase", std::string(phase)}});
+            if (phase == "walk.input")
+            {
+                steps.push_back({{"op", "video"}});
+                probe.video_tick({});
+            }
+            phase = probe.resume_service();
+        }
+        Json script{{"schema", "quake-gameplay-script-v1"}, {"initialMap", "e1m3"}, {"steps", steps},
+                    {"pickupStorePhases", true}, {"intermissionClockPhases", true}, {"intermissionPresentationPhases", true}};
+        auto full = run_gameplay_script(probe, script);
+        script["compactServicePhases"] = true;
+        const auto compact = run_gameplay_script(probe, script);
+        unsigned omitted = 0;
+        for (auto& row : full.at("states"))
+            if (row.at("op") == "servicePhase" && row.at("servicePhase") != "service.end")
+                omitted += static_cast<unsigned>(row.erase("state"));
+        require(omitted > 1 && compact == full, "compact service reports retain every compared observation");
+    }
     atomic.step(GameplayInput{0x40});
     resumed.video_tick(GameplayInput{0x40});
     require(resumed.begin_service() == "service.begin", "continuation starts before walk");
@@ -1109,6 +1142,64 @@ bool run_gameplay_self_test()
         GameplaySession hub_session({destination, assets, hub_assets});
         auto& host = *hub_session.impl_;
         require(hub_session.state()["map"] == "start", "start is the default playable map");
+        auto hazard_assets = hub_assets;
+        hazard_assets.constants["QC_FIELD_SOLID"] = 30;
+        hazard_assets.constants["QC_FIELD_MINS"] = 32;
+        hazard_assets.constants["QC_FIELD_MAXS"] = 38;
+        hazard_assets.constants["QC_FIELD_RADSUIT_FINISHED"] = 44;
+        hazard_assets.constants["QC_GLOBAL_TRACE_ENT"] = 4;
+        hazard_assets.manifest["metadata"]["gameplay"]["startHazards"] = {
+            {"lava", {{"root", 0}, {"nodes", {{1, 0, 0, 0, -1, -5}}},
+                      {"minQ4", {-2000, -2000, -2000}}, {"maxQ4", {2000, 2000, 2000}}}},
+            {"emitters", {{{"originQ4", {0, -250, 700}}, {"speed", 600}},
+                          {{"originQ4", {120, -250, 850}}, {"speed", 600}},
+                          {{"originQ4", {250, -250, 950}}, {"speed", 600}}}}
+        };
+        GameplaySession hazard_session({hazard_assets, destination});
+        auto& hazard = *hazard_session.impl_;
+        hazard.collect_sound = true;
+        hazard.camera = {-10, 0, 0};
+        require(hazard_session.render_snapshot(false).eye_contents == -5,
+                "the view tint follows lava at the eye");
+        hazard.start_lava_effects(3);
+        require(hazard.player("HEALTH") == 70 * 64 && hazard.start_lava_level == 3 &&
+                    hazard.start_lava_wait == 0 && hazard.pending_sounds.back().name == "player/inlava.wav",
+                "lava entry applies depth damage and clears the deadline after playing the stock cue");
+        hazard.start_lava_effects(3);
+        hazard.start_lava_effects(12);
+        require(hazard.player("HEALTH") == 40 * 64 && hazard.start_lava_wait == 0,
+                "lava cannot damage again after twelve elapsed Q6 units");
+        hazard.start_lava_effects(1);
+        hazard.camera[0] = 0;
+        hazard.start_lava_effects(3);
+        require(hazard.player("HEALTH") == 10 * 64 && !hazard.start_lava_wet &&
+                    hazard.pending_sounds.back().name == "misc/outwater.wav" &&
+                    hazard_session.render_snapshot(false).eye_contents == -1,
+                "lava hurts at thirteen elapsed Q6 units and clears the tint on surfacing");
+        for (auto& emitter : hazard.start_fireball_emitters)
+            emitter.wait = 1;
+        hazard.start_fireball_step();
+        const auto fireball_actors = hazard_session.render_snapshot(false).actors;
+        require(hazard.start_fireball_spawned == 3 && fireball_actors.size() == 3 &&
+                    fireball_actors[0].entity == 0x7100 && fireball_actors[2].entity == 0x7104,
+                "all three emitters give a live stock-model render pose with distinct ownership");
+        hazard.start_fireballs = {};
+        hazard.field(512, "HEALTH") = 100 * 64;
+        hazard.field(512, "SOLID") = 3 * 64;
+        hazard.field(512, "ORIGIN", 2) = 208;
+        for (unsigned axis = 0; axis < 3; ++axis)
+        {
+            hazard.field(512, "MINS", axis) = gw(-16);
+            hazard.field(512, "MAXS", axis) = 16;
+        }
+        hazard.start_fireballs[0] = {{0, 0, 64}, {0, 0, 32}, 2};
+        hazard.start_fireballs[1] = {{0, 0, -700}, {0, 0, -32}, 2};
+        hazard.start_fireballs[2].life = 1;
+        hazard.start_fireball_step();
+        require(hazard.player("HEALTH") == 80 * 64 && hazard.start_fireball_player_hits == 1 &&
+                    hazard.start_fireball_world_hits == 1 && hazard.start_fireball_expired == 1 &&
+                    hazard_session.render_snapshot(false).actors.empty(),
+                "player impact, solid impact and timeout all retire fireball ownership");
         host.camera = {9000, 0, 0};
         host.hub_tick();
         require(host.hub_warning_gate == 1 && host.hub_warning_events == 1 && host.sounds == 1 &&

@@ -227,4 +227,6 @@ WalkWaterSqrt:
         jsr     WalkSquaredMagnitude
         rtl
 
+.ifndef QC_E1M4_LIFTS
 .include "quake/WaterPalette.s"
+.endif

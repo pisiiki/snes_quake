@@ -26,7 +26,24 @@ def verified_actor_roster(gameplay, aliases, coverage):
     """Validate distinct live-grunt and fixed ambient catalogs without fake actors."""
     roster = gameplay.get("stockGrunts", [])
     ambient = gameplay.get("staticAmbientMdls", [])
-    if aliases.get("mode") == "static-level-ambient":
+    if aliases.get("mode") == "animated-level-ambient":
+        if roster or not ambient:
+            raise ValueError("START animated aliases require their authored roster")
+        model_names = aliases["instrumentation"]["modelNames"]
+        families = {family["model"]: family for family in aliases["frameFamilies"]}
+        if list(families) != model_names:
+            raise ValueError("START ambient models disagree with their frame families")
+        for actor in ambient:
+            family = families[actor["model"]]
+            if (family["frames"] != actor["animationFrames"] or family["views"] != actor["views"]
+                    or actor["frame"] != family["frames"][0]):
+                raise ValueError("START ambient actor disagrees with its frame family")
+        expected = [(index, frame) if len(families) > 1 else frame
+                    for index, family in enumerate(families.values()) for frame in family["frames"]]
+        if list(coverage) != expected:
+            raise ValueError("START animated ambient frame coverage changed")
+        roster = ambient
+    elif aliases.get("mode") == "static-level-ambient":
         if roster or not ambient:
             raise ValueError("static ambient aliases require a distinct nonempty ambient roster")
         roster = ambient
@@ -272,7 +289,7 @@ def closure_records(closure, path):
     return {row["relative"]: row for row in tree["manifest"]}
 
 
-def recover(package, output, input_closure=None):
+def recover(package, output, input_closure=None, *, requested_maps=None):
     started = monotonic()
     package = Path(package).resolve()
     root = package.parent
@@ -282,10 +299,20 @@ def recover(package, output, input_closure=None):
         raise ValueError(
             "--snes-package requires a passing quake-playable-build.json report"
         )
-    if not build.get("maps") or len({row["map"] for row in build["maps"]}) != len(
-        build["maps"]
-    ):
+    map_entries = build.get("maps") or []
+    available_maps = {row["map"] for row in map_entries}
+    if not available_maps or len(available_maps) != len(map_entries):
         raise ValueError("playable build report contains duplicate or missing maps")
+    selected_maps = available_maps
+    if requested_maps is not None:
+        requested_maps = tuple(requested_maps)
+        selected_maps = set(requested_maps)
+        if not selected_maps or len(selected_maps) != len(requested_maps):
+            raise ValueError("production recovery requires a nonempty selection of unique maps")
+        if unknown := selected_maps - available_maps:
+            raise ValueError(
+                "playable package does not contain requested maps: " + ", ".join(sorted(unknown))
+            )
     rom_name = Path(build["rom"].replace("\\", "/")).name
     msu_name = Path(build["sidecar"].replace("\\", "/")).name
     stem = Path(rom_name).stem
@@ -315,10 +342,12 @@ def recover(package, output, input_closure=None):
         palette_inverse = weapon_palette_inverse(rom, weapon_obj[0])
     outputs, maps, evidence = {}, [], []
     recovered_chunks = 0
-    for module, map_entry in enumerate(build["maps"]):
+    for module, map_entry in enumerate(map_entries):
         name = map_entry["map"]
         if not re.fullmatch(r"[a-z0-9_-]+", name):
             raise ValueError("invalid playable map name")
+        if name not in selected_maps:
+            continue
         source_data = Path(map_entry["sourceData"])
         source_data = source_data if source_data.is_absolute() else root / source_data
         if not source_data.is_dir():
@@ -390,6 +419,10 @@ def recover(package, output, input_closure=None):
             chunks[0] += tail
         else:
             chunks = restore_empty_alias_extent(source_data, chunks)
+        if aliases.get("mode") == "animated-level-ambient":
+            if regions[0]["storage"] != "gsu":
+                raise ValueError("START ambient sprite control bank must be resident")
+            chunks = [payload.ljust(HALFBANK, b"\xff") for payload in chunks]
         restored = restore_pointers(
             chunks, regions, aliases["format"]["storagePhysicalHalfbanks"], tail_bytes=len(tail)
         )
@@ -496,10 +529,17 @@ def recover(package, output, input_closure=None):
             coverage.setdefault(key, []).append(row[8])
         mdl_density = verified_mdl_density(aliases, sprites)
         from snes_tooling.quake.quake_combat_particles import MODEL as impact_model
+        from snes_tooling.quake.quake_explosion_particles import MODEL as explosion_model
         from snes_tooling.quake.quake_teleport_particles import MODEL as teleport_model
-        single_view = [model for model in model_names if model in (teleport_model, impact_model)]
+        single_view = [
+            model for model in model_names
+            if model in ("progs/s_explod.spr", explosion_model, teleport_model, impact_model)
+        ]
+        if aliases.get("mode") == "animated-level-ambient":
+            single_view.extend(family["model"] for family in aliases["frameFamilies"] if family["views"] == 1)
         for key, views in coverage.items():
-            direct = len(model_names) > 1 and model_names[key[0]] in single_view
+            model = model_names[key[0]] if len(model_names) > 1 else model_names[0]
+            direct = model in single_view
             if sorted(views) != ([0] if direct else list(range(8))):
                 raise ValueError("production alias frame lacks its declared sprite views")
         roster = verified_actor_roster(gameplay, aliases, coverage)
@@ -514,6 +554,7 @@ def recover(package, output, input_closure=None):
                 spriteCount=header[4],
                 frames=[frame for _, frame in coverage] if len(model_names) > 1 else sorted(coverage),
                 cameraPositionUnits=labels.get(b"BSP_PLAYABLE_CAMERA_POSITION_UNITS", 16),
+                **({"allWeaponsObj": True} if labels.get(b"PLAYABLE_ALL_WEAPONS_OBJ") == 1 else {}),
                 packedWorld=packed_contract,
                 viewsPerFrame=8 if coverage else 0,
                 **({"singleViewModels": single_view} if single_view else {}),
@@ -577,10 +618,13 @@ def main(argv=None):
                         help="path to quake-playable-build.json inside the playable package")
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--input-closure", type=Path)
+    parser.add_argument("--maps", nargs="+", metavar="MAP",
+                        help="recover only the named maps from the package (default: all maps)")
     arguments = parser.parse_args(argv)
     try:
         report = recover(
-            arguments.snes_package, arguments.output, arguments.input_closure
+            arguments.snes_package, arguments.output, arguments.input_closure,
+            requested_maps=arguments.maps,
         )
     except (OSError, ValueError, KeyError, struct.error) as error:
         print(

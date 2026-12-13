@@ -20,24 +20,10 @@ from snes_tooling.quake.quake_rom_config import (
 
 SOLDIER_FRAMES = (*range(29), *range(40, 90))
 E1M1_SOLDIER_FRAMES = (*SOLDIER_FRAMES, *range(90, 114))
-# Keep directional density and all stock animation phases within the
-# source ROM's remaining sprite banks. The VM still runs every stock frame.
-DOG_FRAME_GROUPS = (
-    (range(0, 8), (0, 3, 7)),
-    (range(8, 17), (8, 16)),
-    (range(17, 26), (17, 25)),
-    (range(26, 32), (26,)),
-    (range(32, 48), (38,)),
-    (range(48, 60), (48, 50, 53, 56)),
-    (range(60, 69), (60, 64, 68)),
-    (range(69, 78), (69,)),
-    (range(78, 86), (78,)),
-)
-DOG_FRAMES = tuple(frame for _, retained in DOG_FRAME_GROUPS for frame in retained)
-DOG_FRAME_ROWS = bytes(
-    len(E1M1_SOLDIER_FRAMES) + DOG_FRAMES.index(min(retained, key=lambda candidate: abs(frame - candidate)))
-    for group, retained in DOG_FRAME_GROUPS for frame in group
-)
+# Retain every stock dog animation frame (attack, death, deathb, pain, painb,
+# run, leap, stand, walk) through the shared directional MDL billboard pipeline.
+DOG_FRAMES = tuple(range(86))
+DOG_FRAME_ROWS = bytes(len(E1M1_SOLDIER_FRAMES) + frame for frame in DOG_FRAMES)
 
 # Keep each stock animation family distinct. The cartridge executes every
 # 20 Hz QuakeC frame while several consecutive frames can reuse one billboard.
@@ -94,8 +80,6 @@ def grunt_alias_outputs(archive, bsp, config, camera_hash, grunt, *, include_dog
         from snes_tooling.quake.quakec_gibs import MODELS
         names += MODELS
         frame_sets += ((0,),) * len(MODELS)
-        names += ("progs/s_explod.spr", explosion.MODEL)
-        frame_sets += (tuple(range(6)), tuple(range(sum(map(len, explosion.tile_frames())))))
     origin = tuple(grunt["origin"])
     spatial = billboard._parse_spatial_bsp(bsp)
     leaf = billboard._locate_leaf(origin, spatial)
@@ -104,7 +88,9 @@ def grunt_alias_outputs(archive, bsp, config, camera_hash, grunt, *, include_dog
         grunt["entityNumber"], 0, 0, billboard._origin_q2(origin, spatial.world_origin),
         origin, leaf, directional_base_sprite=0, yaw_sin_q6=-128, yaw_cos_q6=0,
     )
-    payloads = {name: archive.read(name) for name in names if name != explosion.MODEL}
+    payloads = {name: archive.read(name) for name in names}
+    if powerups:
+        payloads["progs/s_explod.spr"] = archive.read("progs/s_explod.spr")
     models = {name: parse_mdl(payload) for name, payload in payloads.items() if name.endswith(".mdl")}
     density = configured_alias_mdl_world_units_per_texel(config)
     context = MdlBakeContext.from_palette(archive.read('gfx/palette.lmp'))
@@ -112,15 +98,6 @@ def grunt_alias_outputs(archive, bsp, config, camera_hash, grunt, *, include_dog
     sprites = []
     for model, (name, frames) in enumerate(zip(names, frame_sets, strict=True)):
         requests = tuple((frame, view) for frame in frames for view in range(8))
-        if name == explosion.MODEL:
-            sprites.extend(explosion.particle_sprites(model, density))
-            continue
-        if name.endswith(".spr"):
-            source = parse_spr(payloads[name])
-            for frame in frames:
-                sprite = rasterize_spr_billboard(source, frame_index=frame, model_id=model)
-                sprites.extend(replace(sprite, view=view) for view in range(8))
-            continue
         source = models[name]
         if enemy_models <= model < enemy_models + len(armor):
             skin = armor[model - enemy_models]["skin"]
@@ -130,18 +107,28 @@ def grunt_alias_outputs(archive, bsp, config, camera_hash, grunt, *, include_dog
             raise ValueError("gameplay enemy animation sprites are out of order")
         sprites.extend(baked)
     if powerups:
-        from snes_tooling.quake.quake_teleport_particles import MODEL, teleport_sprites
         first_single_view = len(sprites)
+        explod_model = len(names)
+        source = parse_spr(payloads["progs/s_explod.spr"])
+        for frame in range(6):
+            sprite = rasterize_spr_billboard(source, frame_index=frame, model_id=explod_model)
+            sprites.append(replace(sprite, view=0))
+        names += ("progs/s_explod.spr",)
+        sprites.extend(explosion.particle_sprites(len(names), density))
+        names += (explosion.MODEL,)
+        from snes_tooling.quake.quake_teleport_particles import MODEL, teleport_sprites
         sprites.extend(teleport_sprites(len(names), density))
         names += (MODEL,)
         from snes_tooling.quake.quake_combat_particles import MODEL as impact_model, impact_sprites
         sprites.extend(impact_sprites(len(names), density))
         names += (impact_model,)
     if grunt["model"] == KNIGHT_MODEL or armor:
-        # Live poses address the sprite directory directly. Its row index
-        # still selects the native render mode, but the immutable seed can
-        # share one record across all rows.
-        live_rows = first_single_view // 8 + len(sprites) - first_single_view if powerups else len(sprites) // 8
+        # Live poses address the sprite directory directly. Only actor 0's
+        # row index (0..len(frame_sets[0])-1) selects the seed row, so the
+        # directory only needs that many rows instead of one per sprite family.
+        live_rows = len(frame_sets[0]) if include_dogs and powerups else (
+            first_single_view // 8 + len(sprites) - first_single_view if powerups else len(sprites) // 8
+        )
         rows = (billboard.AliasRow((state,), (group,)),) * live_rows
     else:
         rows = tuple(billboard.AliasRow(

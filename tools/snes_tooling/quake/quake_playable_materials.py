@@ -171,6 +171,18 @@ def source_pixel_ranges(world, brush):
     return result
 
 
+def rewrite_pooled_world_material_entry(source):
+    """Replace the authored world texture banks with the pooled material include."""
+    text = source.decode("utf-8")
+    begin = text.index('.segment "BSP_WORLD_TEXTURE_0"')
+    end = text.index('.segment "BSP_WORLD_LIGHTMAP_DIRECTORY"', begin)
+    text = text[:begin] + '.include "Data/QuakeBSPSharedMaterials.s"\n' + text[end:]
+    text, count = re.subn(r'^\.assert __BSP_WORLD_TEXTURE_\d+_LOAD__[^\n]*\n', '', text, flags=re.M)
+    if count != 6:
+        raise ValueError("expected six replaced world texture load contracts")
+    return text.encode("utf-8")
+
+
 def derived_material_files(example, layout, plan, files):
     """Replace only raw source-bank emission with checked material/PVS segments."""
     example = Path(example)
@@ -201,14 +213,7 @@ def derived_material_files(example, layout, plan, files):
         assembly.append(f'.include "Data/{span.name}.s"')
         names.append(span.name)
     output["Data/QuakeBSPSharedMaterials.s"] = ("\n".join(assembly) + "\n").encode("ascii")
-    text = files.get("quake.s", (example / "quake.s").read_bytes()).decode("utf-8")
-    begin = text.index('.segment "BSP_WORLD_TEXTURE_0"')
-    end = text.index('.segment "BSP_WORLD_LIGHTMAP_DIRECTORY"', begin)
-    text = text[:begin] + '.include "Data/QuakeBSPSharedMaterials.s"\n' + text[end:]
-    text, count = re.subn(r'^\.assert __BSP_WORLD_TEXTURE_\d+_LOAD__[^\n]*\n', '', text, flags=re.M)
-    if count != 6:
-        raise ValueError("expected six replaced world texture load contracts")
-    output["quake.s"] = text.encode("utf-8")
+    output["quake.s"] = rewrite_pooled_world_material_entry(files.get("quake.s", (example / "quake.s").read_bytes()))
     relative = "quake/DynamicBrushAssets.s"
     text = files.get(relative, (example / relative).read_bytes()).decode("utf-8")
     begin = text.index('.segment "BSP_BRUSH_TEXTURE_0"')

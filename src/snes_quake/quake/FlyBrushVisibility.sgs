@@ -16,19 +16,15 @@
 .endmacro
 
 .macro FLY_MASK_COPY source, destination, words
+        .assert (words & 1) = 0, error, "Fly mask copy requires an even word count"
         iwt     R4, #source
         iwt     R6, #destination
-        iwt     R12, #words
-        iwt     R13, #.loword(:+)
-:
-        movew   R0, (R4)
-        movew   (R6), R0
-        inc     R4
-        inc     R4
-        inc     R6
-        inc     R6
-        loop
-        nop
+  .if (words / 2) <= 127
+        move    R12, #(words / 2)
+  .else
+        iwt     R12, #(words / 2)
+  .endif
+        jal     FlyMaskCopyWords
 .endmacro
 
 FlyBrushResetMaskROM:
@@ -41,7 +37,6 @@ FlyBrushMaskEnabled:
         lm      R0, (BRUSH_CURRENT_TOKEN)
         lm      R1, (FLY_MASK_TOKEN)
 .if !(.defined(PLAYABLE_E1M1_CULL_STREAMED_ALIAS) && .defined(PLAYABLE_MAP_ID) && (BSP_RENDER_SCALE = 2))
-        with    R0
         cmp     R1
         bne     FlyBrushMaskBuild
         nop
@@ -55,14 +50,10 @@ FlyBrushMaskBuild:
         cmp     R0
         bne     FlyWorldBoundsReady
         nop
+        .assert (FLY_MASK_BOUNDS_BYTES & 3) = 0, error, "Fly world bounds clear requires 4-byte alignment"
         iwt     R10, #FLY_MASK_BOUNDS
-        iwt     R12, #FLY_MASK_BOUNDS_BYTES/2
-        iwt     R13, #.loword(FlyWorldBoundsClear)
-FlyWorldBoundsClear:
-        movew   (R10), R0
-        inc     R10
-        inc     R10
-        loop
+        iwt     R12, #FLY_MASK_BOUNDS_BYTES/4
+        jal     FlyMaskFillWords
         nop
         sm      (FLY_MASK_CEILING), R0
 FlyWorldBoundsReady:
@@ -75,7 +66,6 @@ FlyMaskLeftClamped:
         sm      (FLY_MASK_RECT_FIRST_X), R0
         lm      R0, (ALIAS_LAST_X)
         iwt     R1, #BSP_VIEW_WIDTH-1
-        with    R0
         cmp     R1
         bcc     FlyMaskRightClamped
         nop
@@ -84,7 +74,6 @@ FlyMaskRightClamped:
         sm      (FLY_MASK_RECT_LAST_X), R0
         lm      R0, (ALIAS_LAST_Y)
         iwt     R1, #BSP_VIEW_HEIGHT-1
-        with    R0
         cmp     R1
         bcc     FlyMaskBottomClamped
         nop
@@ -101,41 +90,32 @@ FlyMaskBottomClamped:
         inc     R1
         lm      R0, (FLY_MASK_RECT_LAST_X)
         lm      R2, (FLY_MASK_RECT_FIRST_X)
-        with    R0
         sub     R2
         inc     R0
-        with    R0
         umult   R1
         sm      (FLY_MASK_REMAINING), R0
         sm      (FLY_MASK_WORLD_REMAINING), R0
-        ; Preserve texture/convex/visibility state and mixed-token cursors. The
-        ; brush slot table and alias state lie beyond the second copy.
-        FLY_MASK_COPY 0, FLY_MASK_BACKUP, $100
-        FLY_MASK_COPY BRUSH_STATE, FLY_MASK_BACKUP+$200, $80
+        ; Delay the state backup until FlyWorldMaskStart so cached-mask reuse
+        ; hits skip both 768-byte RAM copies completely.
         lm      R0, (FLY_MASK_DEPTH)
         lm      R1, (FLY_MASK_CEILING)
-        with    R0
         cmp     R1
         bcc     FlyBrushMaskClearStart
         nop
         GSU_ABSOLUTE_GOTO .loword(FlyBrushMaskReuse)
 FlyBrushMaskClearStart:
+        .assert (FLY_MASK_BYTES & 3) = 0, error, "Fly mask clear requires 4-byte alignment"
         move    R0, #0
         sm      (FLY_MASK_CEILING), R0
         iwt     R10, #FLY_MASK_BITS
-        iwt     R12, #FLY_MASK_BYTES/2
-        iwt     R13, #.loword(FlyBrushMaskClear)
-FlyBrushMaskClear:
-        movew   (R10), R0
-        inc     R10
-        inc     R10
-        loop
+        iwt     R12, #FLY_MASK_BYTES/4
+        jal     FlyMaskFillWords
         nop
         GSU_ABSOLUTE_GOTO .loword(FlyWorldMaskStart)
 
 ; Only retain bits while every recorded occluder is in front of the new alias.
 ; Depth and geometry are unchanged throughout the alias suffix of this frame.
-.if .defined(PLAYABLE_E1M1_CULL_STREAMED_ALIAS) && .defined(PLAYABLE_MAP_ID) && (BSP_RENDER_SCALE = 2)
+.if .defined(PLAYABLE_E1M1_CULL_STREAMED_ALIAS) && .defined(PLAYABLE_MAP_ID) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_BRUSH_PROJECTED_X_BOUNDS))
 FlyBrushMaskReuse:
         ; The cached plane cannot change during this rectangle count.
         ; Clip the first and last byte, including single-byte rectangles.
@@ -224,7 +204,7 @@ FlyBrushMaskReuseAdvance:
         moves   R5, R5
         bne     FlyWorldMaskStart
         nop
-        GSU_ABSOLUTE_GOTO .loword(FlyBrushMaskFinish)
+        GSU_ABSOLUTE_GOTO .loword(FlyBrushMaskRead)
 .else
 FlyBrushMaskReuse:
         lm      R4, (FLY_MASK_FIRST_Y)
@@ -239,14 +219,13 @@ FlyBrushMaskReusePixel:
         FLY_MASK_BIT
         move    R0, #0
         moveb   R0, (R10)
-        with    R0
         and     R1
         beq     FlyBrushMaskReuseNextPixel
         nop
         dec     R5
         bne     FlyBrushMaskReuseNextPixel
         nop
-        GSU_ABSOLUTE_GOTO .loword(FlyBrushMaskFinish)
+        GSU_ABSOLUTE_GOTO .loword(FlyBrushMaskRead)
 FlyBrushMaskReuseNextPixel:
         with    R6
         cmp     R7
@@ -268,8 +247,9 @@ FlyBrushMaskReuseReady:
         GSU_ABSOLUTE_GOTO .loword(FlyWorldMaskStart)
 .endif
 
+FLY_MASK_ROM_BRUSH_SCAN = (.defined(PLAYABLE_E1M1_CULL_STREAMED_ALIAS) && .defined(PLAYABLE_MAP_ID) && (BSP_RENDER_SCALE = 2)) || (.defined(PLAYABLE_E1M1_X3_WORLD_CLIP) && (BSP_RENDER_SCALE = 3))
 FlyBrushMaskLink:
-.if .defined(PLAYABLE_E1M1_CULL_STREAMED_ALIAS) && .defined(PLAYABLE_MAP_ID) && (BSP_RENDER_SCALE = 2)
+.if FLY_MASK_ROM_BRUSH_SCAN
         ; FlyWorldMaskScan has finished. Walk the frozen brush links in order
         ; and publish the cursor only when a link needs the raster callback.
         cache
@@ -285,7 +265,9 @@ FlyBrushMaskLink:
         iwt     R7, #BRUSH_LINKS
         with    R7
         add     R0
+.if BSP_RENDER_SCALE = 2
         lm      R3, (FLY_MASK_DEPTH)
+.endif
         iwt     R13, #.loword(FlyBrushMaskScanBrush)
 FlyBrushMaskScanBrush:
         movew   R1, (R7)
@@ -293,11 +275,16 @@ FlyBrushMaskScanBrush:
         add     R1                      ; Sign is the old bit 14, carry bit 15.
         bpl     FlyBrushMaskAdmit
         nop
+.if BSP_RENDER_SCALE = 2
         bcs     FlyBrushMaskSkip
         nop
         moves   R3, R3
         bmi     FlyBrushMaskAdmit       ; Negative raw depth needs the callback.
         nop
+.else
+        ; The X3 loader already rejects tag 01 for every depth. Tag 11
+        ; would load the descriptor only to return zero from lazy facing.
+.endif
 FlyBrushMaskSkip:
         with    R7
         add     #4
@@ -317,7 +304,6 @@ FlyBrushMaskAdmit:
         GSU_ABSOLUTE_GOTO .loword(FlyWorldMaskLink)
 FlyBrushMaskBrushLink:
         lm      R1, (BRUSH_LINK_COUNT)
-        with    R0
         cmp     R1
         bne     FlyBrushMaskLinkPresent
         nop
@@ -336,7 +322,7 @@ FlyBrushMaskInline:
         GSU_ABSOLUTE_GOTO .loword(FlyBrushMaskFinish)
 FlyBrushMaskNextLink:
         lm      R0, (FLY_MASK_LINK)
-.if !(.defined(PLAYABLE_E1M1_CULL_STREAMED_ALIAS) && .defined(PLAYABLE_MAP_ID) && (BSP_RENDER_SCALE = 2))
+.if !FLY_MASK_ROM_BRUSH_SCAN
         moves   R0, R0
         bpl     FlyBrushMaskNextBrush
         nop
@@ -349,7 +335,7 @@ FlyBrushMaskNextBrush:
         sm      (FLY_MASK_LINK), R0
         GSU_ABSOLUTE_GOTO .loword(FlyBrushMaskLink)
 
-.if !(.defined(PLAYABLE_E1M1_CULL_STREAMED_ALIAS) && .defined(PLAYABLE_MAP_ID) && (BSP_RENDER_SCALE = 2))
+.if !FLY_MASK_ROM_BRUSH_SCAN
 FlyBrushMaskProjected:
         FLY_MASK_CALL FlyBrushMaskRasterize
         moves   R0, R0
@@ -358,6 +344,10 @@ FlyBrushMaskProjected:
         GSU_ABSOLUTE_GOTO .loword(FlyBrushMaskFinish)
 FlyBrushMaskRasterNext:
         GSU_ABSOLUTE_GOTO .loword(FlyBrushMaskNextLink)
+.elseif BSP_RENDER_SCALE = 3
+        ; Keep the following ROM mask entries at their linked addresses.
+        BRUSH_ALIAS_DEPTH_GATE_HELPER
+        .res $76 - (* - FlyBrushMaskLink), $01
 .endif
 
 ; A polygon's scanlines and depth samples stay in the deferred RAM overlay.
@@ -384,13 +374,11 @@ FlyWorldBoundsPolygon:
         iwt     R13, #FlyWorldBoundsVertex
 FlyWorldBoundsVertex:
         movew   R0, (R9)
-        with    R0
         cmp     R3
         FLY_SIGNED_BRANCH $06, FlyWorldBoundsMinReady
         nop
         move    R3, R0
 FlyWorldBoundsMinReady:
-        with    R0
         cmp     R4
         FLY_SIGNED_BRANCH $07, FlyWorldBoundsMaxReady
         nop
@@ -455,6 +443,8 @@ FlyBrushMaskPrepareRaster:
         sm      (FLY_MASK_DEPTH_RETURN), R11
 .if .defined(PLAYABLE_E1M1_CULL_STREAMED_ALIAS) && (BSP_RENDER_SCALE = 2)
         jal     FlyBrushMaskLoadFacing
+.elseif .defined(PLAYABLE_E1M1_X3_WORLD_CLIP) && (BSP_RENDER_SCALE = 3)
+        jal     FlyBrushMaskLoadX3Link
 .else
         jal     BrushLoadCurrentFragment
 .endif
@@ -467,7 +457,7 @@ FlyBrushMaskPrepareRaster:
         ; The mask uses geometry/depth; its S/T fields are deliberately zero.
         jal     FlyBrushBuildDepthView
         nop
-.if .defined(PLAYABLE_E1M1_CULL_STREAMED_ALIAS) && .defined(PLAYABLE_MAP_ID) && (BSP_RENDER_SCALE = 2)
+.if (.defined(PLAYABLE_E1M1_CULL_STREAMED_ALIAS) && .defined(PLAYABLE_MAP_ID) && (BSP_RENDER_SCALE = 2)) || (.defined(PLAYABLE_E1M1_X3_WORLD_CLIP) && (BSP_RENDER_SCALE = 3))
         GSU_ABSOLUTE_GOTO FlyBrushMaskProject
         .res 7, $01                     ; Keep the later alias overlay entries fixed.
 .else
@@ -489,7 +479,6 @@ FlyBrushMaskRasterize:
         sm      (FLY_VIS_RASTER_RETURN), R11
         lm      R0, (CONVEX_RASTER_Y)
         lm      R1, (FLY_MASK_FIRST_Y)
-        with    R0
         cmp     R1
         bcs     FlyBrushMaskFirstYReady
         nop
@@ -498,7 +487,6 @@ FlyBrushMaskFirstYReady:
         sm      (FLY_MASK_Y), R0
         lm      R0, (CONVEX_TOP_PTR)
         lm      R1, (FLY_MASK_RECT_LAST_Y)
-        with    R0
         cmp     R1
         bcc     FlyBrushMaskLastYReady
         nop
@@ -506,36 +494,25 @@ FlyBrushMaskFirstYReady:
 FlyBrushMaskLastYReady:
         sm      (FLY_MASK_LAST_Y), R0
         lm      R1, (FLY_MASK_Y)
-        with    R0
         sub     R1
         bpl     FlyBrushMaskRowsPresent
         nop
         GSU_ABSOLUTE_GOTO FlyBrushMaskNextPolygon
 FlyBrushMaskRowsPresent:
 .if .defined(PLAYABLE_E1M1_CULL_STREAMED_ALIAS) && .defined(PLAYABLE_MAP_ID) && (BSP_RENDER_SCALE = 2)
-        ; The span walker finishes this polygon before the next projection.
-        ; Its one metadata record can point directly at the projected vertices.
-        iwt     R10, #GSU_BRUSH_ARBITER_METADATA_OFFSET
-        sm      (BRUSH_ARB_CANDIDATE_CURSOR), R10
+        .assert CONVEX_VERTEX_CAPACITY < 64, error, "Mask count must match the packed brush count"
+        ; Set the screen base once. Both projected edge cursors stay live
+        ; until the mask finishes this polygon.
         iwt     R0, #TEXTURE_SCREEN
-        movew   (R10), R0               ; Screen start.
-        inc     R10
-        inc     R10
-        lm      R0, (CONVEX_SCREEN_END_PTR)
-        movew   (R10), R0               ; Exclusive end.
-        inc     R10
-        inc     R10
-        lm      R0, (CONVEX_FORWARD_PTR)
-        movew   (R10), R0               ; Both edge chains begin at the top.
-        inc     R10
-        inc     R10
-        movew   (R10), R0
-        lm      R0, (CONVEX_SCREEN_COUNT)
-        swap
-        add     R0
-        add     R0
-        ; The mask span reads only the upper six count bits of this word.
-        sm      (GSU_BRUSH_ARBITER_METADATA_OFFSET+BRUSH_ARB_META_LINK_COUNT), R0
+        sm      (TEXTURE_EDGE_WALK_SCREEN_START), R0
+        sub     R0
+        sm      (BRUSH_ARB_CANDIDATE_CURSOR), R0
+        bra     FlyBrushMaskRow
+        nop
+        .res $24 - (* - FlyBrushMaskRowsPresent), $01
+.elseif .defined(PLAYABLE_BRUSH_PROJECTED_X_BOUNDS)
+        GSU_ABSOLUTE_GOTO FlyBrushCheckProjectedBounds
+        .res $1D - (* - FlyBrushMaskRowsPresent), $01
 .else
         move    R0, #0
         sm      (BRUSH_ARB_METADATA_COUNT), R0
@@ -544,61 +521,74 @@ FlyBrushMaskRowsPresent:
         sm      (BRUSH_ARB_GROUP_MIN_Y), R0
         iwt     R0, #FLY_MASK_SCREEN
         sm      (BRUSH_ARB_SCREEN_CURSOR), R0
-  .ifdef PLAYABLE_BRUSH_PROJECTED_X_BOUNDS
-        jal     BrushStoreAliasProjectedBounds
-  .else
         jal     BrushArbiterStoreCurrent
-  .endif
         nop
 .endif
 
 FlyBrushMaskRow:
         lm      R0, (FLY_MASK_Y)
-        sm      (BRUSH_ARB_ROW), R0
         BSP_SCALE_LOGICAL_TO_Q7 R0
-        iwt     R1, #64
-        with    R0
+        ibt     R1, #64
         add     R1
         sm      (CONVEX_SAMPLE_Y), R0
-.if !(.defined(PLAYABLE_E1M1_CULL_STREAMED_ALIAS) && .defined(PLAYABLE_MAP_ID) && (BSP_RENDER_SCALE = 2))
-        iwt     R0, #GSU_BRUSH_ARBITER_METADATA_OFFSET
-        sm      (BRUSH_ARB_CANDIDATE_CURSOR), R0
-.endif
+.if .defined(PLAYABLE_E1M1_CULL_STREAMED_ALIAS) && .defined(PLAYABLE_MAP_ID) && (BSP_RENDER_SCALE = 2)
+        jal     BrushArbiterPrepareMaskSpan
+.elseif .defined(PLAYABLE_BRUSH_PROJECTED_X_BOUNDS)
+FlyBrushMaskSpanSetup:
+        jal     BrushArbiterPrepareMaskSpan
+        .res $0D - (* - FlyBrushMaskSpanSetup), $01
+.else
+        iwt     R10, #GSU_BRUSH_ARBITER_METADATA_OFFSET
+        sm      (BRUSH_ARB_CANDIDATE_CURSOR), R10
         jal     BrushArbiterPrepareCandidateSpan
-        nop
-        moves   R0, R0
+.endif
         bne     FlyBrushMaskSpanPresent
         nop
         GSU_ABSOLUTE_GOTO .loword(FlyBrushMaskNextRow)
 FlyBrushMaskSpanPresent:
-        lm      R0, (TEXTURE_SPAN_X)
-        lm      R1, (FLY_MASK_RECT_FIRST_X)
-        with    R0
-        cmp     R1
-        bcs     FlyBrushMaskFirstXReady
+        ; BrushArbiterPrepareCandidateSpan preserves R1=TEXTURE_SPAN_X and R3=TEXTURE_SPAN_END_X.
+        lm      R0, (FLY_MASK_RECT_FIRST_X)
+        from    R1
+        cmp     R0
+        bcc     FlyBrushMaskFirstXReady
         nop
         move    R0, R1
 FlyBrushMaskFirstXReady:
         sm      (FLY_MASK_X), R0
-        lm      R0, (TEXTURE_SPAN_END_X)
-        lm      R1, (FLY_MASK_RECT_LAST_X)
-        with    R0
-        cmp     R1
-        bcc     FlyBrushMaskLastXReady
+        move    R2, R0
+        lm      R0, (FLY_MASK_RECT_LAST_X)
+        from    R3
+        cmp     R0
+        bcs     FlyBrushMaskLastXReady
         nop
-        move    R0, R1
+        move    R0, R3
 FlyBrushMaskLastXReady:
         sm      (FLY_MASK_LAST_X), R0
-        lm      R1, (FLY_MASK_X)
-        with    R0
-        sub     R1
+        sub     R2
         bpl     FlyBrushMaskSpanReady
         nop
         GSU_ABSOLUTE_GOTO .loword(FlyBrushMaskNextRow)
 FlyBrushMaskSpanReady:
-.if FLY_MASK_BATCH_WORLD_CLAIMS
+.if FLY_MASK_BATCH_WORLD_CLAIMS && !.defined(PLAYABLE_EMPTY_COMPOSED)
         move    R8, R0
 .endif
+.if FLY_MASK_BATCH_WORLD_CLAIMS && .defined(PLAYABLE_EMPTY_COMPOSED)
+        ; Batch all three RAM reads before stores and reuse live R6/R7 (MIN_X/MAX_X).
+        lm      R5, (TEXTURE_LEFT_SHADE)
+        lm      R3, (TEXTURE_RIGHT_SHADE)
+        lm      R4, (FLY_MASK_LINK)
+        sm      (TEXTURE_BASE_DEPTH), R5
+        from    R3
+        sub     R5
+        sm      (TEXTURE_DELTA_DEPTH), R0
+        to      R2
+        from    R7
+        sub     R6
+        sm      (BRUSH_ARBITER_SCREEN_DEN), R2
+        moves   R4, R4
+        bpl     FlyBrushMaskPrepareBrushRow
+        nop
+.else
         lm      R0, (TEXTURE_LEFT_SHADE)
         sm      (TEXTURE_BASE_DEPTH), R0
         lm      R1, (TEXTURE_RIGHT_SHADE)
@@ -610,41 +600,73 @@ FlyBrushMaskSpanReady:
         with    R2
         sub     R1
         sm      (BRUSH_ARBITER_SCREEN_DEN), R2
-        move    R0, #0
-        sm      (FLY_MASK_WORLD_ROW_MODE), R0
         lm      R0, (FLY_MASK_LINK)
         moves   R0, R0
         bpl     FlyBrushMaskPrepareBrushRow
         nop
+.endif
+.if FLY_MASK_BATCH_WORLD_CLAIMS && .defined(PLAYABLE_EMPTY_COMPOSED)
+        moves   R2, R2
+        bne     FlyBrushMaskCallWorldDepth
+        nop
+        move    R5, #1
+        sm      (FLY_MASK_WORLD_ROW_MODE), R5
+        bra     FlyBrushMaskCursorStart
+        nop
+FlyBrushMaskCallWorldDepth:
+        jal     FlyWorldMaskPrepareRowDepthExt
+        bra     FlyBrushMaskCursorStart
+        nop
+FlyBrushMaskPrepareBrushRow:
+        moves   R2, R2
+        bne     FlyBrushMaskCallBrushDepth
+        nop
+        move    R5, #0
+        sm      (FLY_MASK_WORLD_ROW_MODE), R5
+        bra     FlyBrushMaskCursorStart
+        nop
+FlyBrushMaskCallBrushDepth:
+        jal     FlyBrushMaskPrepareRowDepthExt
+.else
         move    R0, #1
         sm      (FLY_MASK_WORLD_ROW_MODE), R0
         moves   R2, R2
         beq     FlyBrushMaskCursorStart
         nop
         jal     FlyWorldMaskPrepareRowDepth
+        bra     FlyBrushMaskCursorStart
         nop
-        GSU_ABSOLUTE_GOTO FlyBrushMaskCursorStart
 FlyBrushMaskPrepareBrushRow:
+        sub     R0
+        sm      (FLY_MASK_WORLD_ROW_MODE), R0
         moves   R2, R2
         beq     FlyBrushMaskCursorStart
         nop
         jal     FlyBrushMaskPrepareRowDepth
-        nop
+.endif
 FlyBrushMaskCursorStart:
         ; Both bitplanes share a row stride. Keep its byte offset and bit in
         ; R6/R1, saving them only around the depth helpers that clobber them.
         lm      R0, (FLY_MASK_Y)
         lm      R2, (FLY_MASK_X)
-        FLY_MASK_BIT
+        FLY_MASK_BIT , 1
         move    R6, R0
 .if FLY_MASK_BATCH_WORLD_CLAIMS
+  .ifdef PLAYABLE_EMPTY_COMPOSED
+        moves   R0, R5
+  .else
         lm      R0, (FLY_MASK_WORLD_ROW_MODE)
+        moves   R0, R0
+  .endif
+        beq     FlyBrushMaskDepthPixel
         lsr
-        beq     FlyBrushMaskPixel
+        beq     FlyBrushMaskWorldPixel
         nop
+  .ifndef PLAYABLE_EMPTY_COMPOSED
         moves   R8, R8
-        beq     FlyBrushMaskPixel
+        beq     FlyBrushMaskWorldPixel
         nop
+  .endif
         GSU_ABSOLUTE_GOTO FlyWorldMaskClaimBytes
 .endif
 FlyBrushMaskPixel:
@@ -652,18 +674,17 @@ FlyBrushMaskPixel:
         moves   R0, R0
         beq     FlyBrushMaskDepthPixel
         nop
+FlyBrushMaskWorldPixel:
         iwt     R10, #FLY_MASK_WORLD_BITS
         with    R10
         add     R6
         moveb   R0, (R10)
-        move    R3, R0
-        with    R3
+        to      R3
         and     R1
         beq     FlyWorldMaskPixelUnclaimed
         nop
         GSU_ABSOLUTE_GOTO FlyBrushMaskNextPixel
 FlyWorldMaskPixelUnclaimed:
-        with    R0
         or      R1
         moveb   (R10), R0
         lm      R0, (FLY_MASK_WORLD_REMAINING)
@@ -679,40 +700,33 @@ FlyBrushMaskDepthPixel:
         sm      (FLY_MASK_CURSOR_SAVED_BIT), R1
         lm      R0, (FLY_MASK_X)
         BSP_SCALE_LOGICAL_TO_Q7 R0
-        iwt     R1, #64
-        with    R0
+        ibt     R1, #64
         add     R1
         lm      R1, (CONVEX_MIN_X)
-        with    R0
         sub     R1
         bpl     FlyBrushMaskNumeratorPositive
         nop
-        move    R0, #0
+        sub     R0
 FlyBrushMaskNumeratorPositive:
         jal     FlyBrushMaskDepth
         nop
         lm      R6, (FLY_MASK_CURSOR_SAVED_OFFSET)
         lm      R1, (FLY_MASK_CURSOR_SAVED_BIT)
         lm      R0, (FLY_MASK_DEPTH)
-        with    R0
         sub     R5
         bmi     FlyBrushMaskNextPixel
         nop
         iwt     R10, #FLY_MASK_BITS
         with    R10
         add     R6
-        move    R0, #0
         moveb   R0, (R10)
-        move    R3, R0
-        with    R3
+        to      R3
         and     R1
         bne     FlyBrushMaskNextPixel
         nop
-        with    R0
         or      R1
         moveb   (R10), R0
         lm      R0, (FLY_MASK_CEILING)
-        with    R0
         cmp     R5
         bcs     FlyBrushMaskCeilingReady
         nop
@@ -727,10 +741,8 @@ FlyBrushMaskCeilingReady:
 FlyBrushMaskNextPixel:
         lm      R0, (FLY_MASK_X)
         lm      R2, (FLY_MASK_LAST_X)
-        with    R0
         cmp     R2
         beq     FlyBrushMaskNextRow
-        nop
         inc     R0
         sm      (FLY_MASK_X), R0
         with    R1
@@ -746,15 +758,13 @@ FlyBrushMaskCursorReady:
 FlyBrushMaskNextRow:
         lm      R0, (FLY_MASK_Y)
         lm      R1, (FLY_MASK_LAST_Y)
-        with    R0
         cmp     R1
         beq     FlyBrushMaskNextPolygon
-        nop
         inc     R0
         sm      (FLY_MASK_Y), R0
         GSU_ABSOLUTE_GOTO .loword(FlyBrushMaskRow)
 FlyBrushMaskNextPolygon:
-        move    R0, #0
+        sub     R0
 FlyBrushMaskRasterReturn:
         lm      R11, (FLY_VIS_RASTER_RETURN)
         ret
@@ -767,6 +777,9 @@ FlyBrushMaskRasterCovered:
 ; Behind-alias world spans still claim final painter ownership. Only their
 ; division is skipped; invalid endpoints retain the exact existing math.
 FlyWorldMaskPrepareRowDepth:
+.if FLY_MASK_BATCH_WORLD_CLAIMS && .defined(PLAYABLE_EMPTY_COMPOSED)
+        GSU_ABSOLUTE_GOTO FlyWorldMaskPrepareRowDepthExt
+.else
         moves   R2, R2
         bmi     @Prepare
         nop
@@ -791,16 +804,19 @@ FlyWorldMaskPrepareRowDepth:
         nop
 @Prepare:
         GSU_ABSOLUTE_GOTO TexturePrepareDivideQ12
+.endif
 
 .popseg
 
 FlyWorldMaskStart:
+        ; Preserve texture/convex/visibility state and mixed-token cursors only
+        ; when occluder rasterization is actually required.
+        jal     FlyMaskSaveState
         ; Claims are fresh after both mask clear and monotonic-depth reuse.
         ; Every access is clipped to this contiguous active-Y stripe.
         lm      R0, (FLY_MASK_FIRST_Y)
         move    R1, R0
   .repeat 4
-        with    R0
         add     R0
   .endrepeat
         iwt     R10, #FLY_MASK_WORLD_BITS
@@ -810,21 +826,15 @@ FlyWorldMaskStart:
         with    R12
         sub     R1
         inc     R12
-  .repeat 3
         with    R12
         add     R12
-  .endrepeat
+        with    R12
+        add     R12
         move    R0, #0
-        iwt     R13, #.loword(FlyWorldMaskClearClaims)
-FlyWorldMaskClearClaims:
-        movew   (R10), R0
-        inc     R10
-        inc     R10
-        loop
+        jal     FlyMaskFillWords
         nop
         lm      R0, (GSU_TELEMETRY_PACKET_FACE_COUNT)
         iwt     R1, #$8000
-        with    R0
         or      R1
         dec     R0
         sm      (FLY_MASK_LINK), R0
@@ -834,18 +844,19 @@ FlyWorldMaskLink:
         bne     FlyBrushMaskFinish
         nop
         lm      R0, (BRUSH_OVERLAY_FLAGS)
-        with    R0
         and     #BSP_OVERLAY_DYNAMIC_BRUSHES
         bne     FlyWorldMaskBrushes
         nop
         GSU_ABSOLUTE_GOTO .loword(FlyBrushMaskFinish)
 FlyWorldMaskBrushes:
-        move    R0, #0
-        sm      (FLY_MASK_LINK), R0
-        GSU_ABSOLUTE_GOTO .loword(FlyBrushMaskLink)
+        BRUSH_ALIAS_BEGIN_BRUSH_SCAN
 FlyBrushMaskFinish:
-        FLY_MASK_COPY FLY_MASK_BACKUP, 0, $100
-        FLY_MASK_COPY FLY_MASK_BACKUP+$200, BRUSH_STATE, $80
+        ; Only the alias pixel-loop save block in CLIP_V0_RIGHT..CLIP_B_RIGHT
+        ; (14 words / 28 bytes) is live across AliasRenderBillboard and
+        ; clobbered by FlyWorldMaskScan / FlyBrushMask.
+        .assert FLY_VIS_VISIBILITY_RETURN = CLIP_V0_RIGHT, error, "FlyMaskSaveState expects FLY_VIS_VISIBILITY_RETURN at CLIP_V0_RIGHT"
+        .assert FLY_VIS_SAVED_R13 + 2 <= CLIP_V0_RIGHT + 28, error, "FlyMaskSaveState save window omits FLY_VIS_SAVED_R13"
+        FLY_MASK_COPY FLY_MASK_BACKUP, CLIP_V0_RIGHT, 14
 FlyBrushMaskRead:
 .if .defined(PLAYABLE_E1M1_CULL_STREAMED_ALIAS) && .defined(PLAYABLE_MAP_ID) && (BSP_RENDER_SCALE = 2)
         lm      R0, (ALIAS_DEST_Y)
@@ -876,7 +887,6 @@ FlyBrushMaskRead:
         FLY_MASK_BIT
         move    R0, #0
         moveb   R0, (R10)
-        with    R0
         and     R1
 .endif
         beq     FlyBrushMaskVisible
@@ -892,3 +902,93 @@ FlyBrushMaskReturn:
         from    R8
         ljmp    R9
         nop
+
+; Fill R12 pairs of words at (R10) with R0 in a resident cache window.
+FlyMaskFillWords:
+        cache
+        iwt     R13, #.loword(FlyMaskFillPair)
+FlyMaskFillPair:
+        movew   (R10), R0
+        inc     R10
+        inc     R10
+        movew   (R10), R0
+        inc     R10
+        loop
+        inc     R10
+        ret
+        nop
+
+; Preserve the alias pixel-loop register save block (CLIP_V0_RIGHT..CLIP_B_RIGHT,
+; 14 words = 7 pairs) in FLY_MASK_BACKUP.
+FlyMaskSaveState:
+        iwt     R4, #CLIP_V0_RIGHT
+        iwt     R6, #FLY_MASK_BACKUP
+        move    R12, #7
+; Copy R12 pairs of words from (R4) to (R6) in a resident cache window.
+FlyMaskCopyWords:
+        cache
+        iwt     R13, #.loword(FlyMaskCopyPair)
+FlyMaskCopyPair:
+        movew   R0, (R4)
+        movew   (R6), R0
+        inc     R4
+        inc     R4
+        inc     R6
+        inc     R6
+        movew   R0, (R4)
+        movew   (R6), R0
+        inc     R4
+        inc     R4
+        inc     R6
+        loop
+        inc     R6
+        ret
+        nop
+
+.ifdef PLAYABLE_BRUSH_PROJECTED_X_BOUNDS
+; The mask consumes one polygon at a time. Scan only its X words and leave
+; the projector's records, two cursors and exclusive end in their live arena.
+FlyBrushCheckProjectedBoundsROM:
+        cache
+        iwt     R9, #TEXTURE_SCREEN
+        movew   R6, (R9)
+        move    R7, R6
+        lm      R12, (CONVEX_SCREEN_COUNT)
+        dec     R12
+        iwt     R13, #.loword(@Vertex)
+@Vertex:
+        with    R9
+        add     #TEXTURE_SHADE_SCREEN_RECORD_BYTES
+        movew   R0, (R9)
+        from    R0
+        cmp     R6
+        bpl     @MinReady
+        nop
+        move    R6, R0
+@MinReady:
+        from    R7
+        cmp     R0
+        bpl     @MaxReady
+        nop
+        move    R7, R0
+@MaxReady:
+        loop
+        nop
+        BRUSH_CHECK_PROJECTED_X @Admit, @Skip
+@Admit:
+        iwt     R0, #TEXTURE_SCREEN
+        sm      (TEXTURE_EDGE_WALK_SCREEN_START), R0
+        ; Zero marks the single-polygon mask path for cold edge-step persistence.
+        sub     R0
+        sm      (BRUSH_ARB_CANDIDATE_CURSOR), R0
+        iwt     R8, #.loword(FlyBrushMaskRow)
+        bra     @Return
+        nop
+@Skip:
+        iwt     R8, #.loword(FlyBrushMaskNextPolygon)
+@Return:
+        ibt     R9, #$70
+        from    R8
+        ljmp    R9
+        nop
+.endif

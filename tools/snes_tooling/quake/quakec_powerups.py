@@ -96,6 +96,7 @@ ARTIFACT_TRACKS = {
     22: "weapons/shotgn2.wav",
     23: "weapons/rocket1i.wav",
     24: "items/armor1.wav",
+    25: "player/inlava.wav",
 }
 
 

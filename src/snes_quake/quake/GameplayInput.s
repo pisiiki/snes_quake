@@ -42,6 +42,9 @@ qc_input_tail:      .res 2
 qc_input_tick:      .res 2
 qc_input_waits:     .res 2
 qc_input_divider:   .res 2
+.ifdef PLAYABLE_E1M1_PREFETCH_GAMEPLAY
+qc_live_input_overdue: .res 2
+.endif
 qc_input_buttons:   .res 2
 qc_input_yaw:       .res 2
 qc_input_pitch:     .res 2
@@ -88,6 +91,9 @@ GameplayInputReset:
         stz     qc_input_tick
         stz     qc_input_waits
         stz     qc_input_divider
+.ifdef PLAYABLE_E1M1_PREFETCH_GAMEPLAY
+        stz     qc_live_input_overdue
+.endif
         stz     qc_input_buttons
         stz     qc_input_yaw
         stz     qc_input_pitch
@@ -346,11 +352,18 @@ GameplayLatchLiveInput:
         bcc     @Done
         inc     qc_input_tick
         stz     qc_input_divider
+.ifdef PLAYABLE_E1M1_PREFETCH_GAMEPLAY
+        stz     qc_live_input_overdue
+.endif
 @Done:
         rts
 @ExpireActions:
         ; The ready step stays ready. Use current holds after its tap expires.
         stz     qc_sample_actions
+.ifdef PLAYABLE_E1M1_PREFETCH_GAMEPLAY
+        lda     #1
+        sta     qc_live_input_overdue
+.endif
         rts
 
 GameplayConsumeInput:
@@ -445,6 +458,7 @@ GameplayConsumeInput:
         ora     qc_input_pitch
         beq     @Done
         RW      a8
+        sei
         lda     SFX_nmitimen
         and     #$7F
         sta     NMITIMEN
@@ -479,6 +493,7 @@ GameplayConsumeInput:
         RW      a8
         lda     SFX_nmitimen
         sta     NMITIMEN
+        cli
         RW      a16
 @Done:
         plb
@@ -531,6 +546,7 @@ GameplayReadLiveInput:
         pha                             ; A holds the claimed tick, or zero.
 .endif
         RW      a8
+        sei
         lda     SFX_nmitimen
         and     #$7F
         sta     NMITIMEN
@@ -584,6 +600,7 @@ GameplayReadLiveInput:
         RW      a8
         lda     SFX_nmitimen
         sta     NMITIMEN
+        cli
         RW      a16
         lda     qc_input_buttons
         and     #(QC_INPUT_MENU | QC_INPUT_RELEASE)
@@ -711,6 +728,7 @@ GameplayPublishPose:
         lda     f:walk_pending
         beq     @Done
         RW      a8
+        sei
         lda     f:SFX_nmitimen
         and     #$7F
         sta     f:NMITIMEN
@@ -719,6 +737,7 @@ GameplayPublishPose:
         RW      a8
         lda     f:SFX_nmitimen
         sta     f:NMITIMEN
+        cli
         RW      a16
 @Done:
         rtl

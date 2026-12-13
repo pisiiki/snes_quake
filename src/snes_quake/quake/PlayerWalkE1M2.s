@@ -115,7 +115,7 @@ WalkE1M2MovingSide:
 
 ; X is the plane byte offset. Its first word names the mover, one based.
 WalkE1M2AxialDistance:
-.ifdef QC_E1M3_GOLD_KEY
+.if .defined(QC_E1M3_GOLD_KEY) || .defined(QC_TERMINAL_EPISODE_EXIT)
         lda     z:w_tag
         cmp     #3*WALK_TAG_STEP
         bcc     WalkE1M3BevelDistance
@@ -150,7 +150,7 @@ WalkE1M2AxialDistance:
         sta     z:w_dist_high
         rts
 
-.ifdef QC_E1M3_GOLD_KEY
+.if .defined(QC_E1M3_GOLD_KEY) || .defined(QC_TERMINAL_EPISODE_EXIT)
 WalkE1M3BevelDistance:
   .ifdef POINT_SHOT
         .define MOVING_BEVEL_PREFIX "SHOT"
@@ -162,10 +162,18 @@ WalkE1M3BevelDistance:
   .repeat LOCAL_MOVING_BEVEL_COUNT, index
         cpx     #::.ident(.sprintf("%s_MOVING_BEVEL_%d_OFFSET", MOVING_BEVEL_PREFIX, index))
         bne     :+
+    .ifdef QC_TERMINAL_EPISODE_EXIT
+      .ifdef POINT_SHOT
+        lda     a:qc_e1m2_mover_q3+2*::.ident(.sprintf("%s_MOVING_BEVEL_%d_MOVER", MOVING_BEVEL_PREFIX, index))
+      .else
+        lda     a:qc_e1m2_mover_q4+2*::.ident(.sprintf("%s_MOVING_BEVEL_%d_MOVER", MOVING_BEVEL_PREFIX, index))
+      .endif
+    .else
         lda     a:qc_e1m3_mover_offsets+2*::.ident(.sprintf("%s_MOVING_BEVEL_%d_MOVER", MOVING_BEVEL_PREFIX, index))
     .ifdef POINT_SHOT
         cmp     #$8000
         ror
+    .endif
     .endif
         ldx     #.loword(::.ident(.sprintf("%s_MOVING_BEVEL_%d_COEFFICIENT", MOVING_BEVEL_PREFIX, index)))
         jsr     WalkMultiply

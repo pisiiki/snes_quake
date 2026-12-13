@@ -6,11 +6,26 @@ PAIR_TEXTURE_ROW = TEXTURE_PROJECTIVE_RESULT_S
 PAIR_INLINE_GRID_LIMIT = GSU_LIGHTMAP_CACHE_BYTES / 3
 
 .ifdef PLAYABLE_PAIRED_EXPANDED_GRID
+.if BSP_START_LARGE_PACKET
+; START's compact row stage holds one tall chunk; place larger paired grids in
+; the idle tail of brush-row staging beyond FLY_MASK_BACKUP ($0300).
+PAIR_EXTENDED_GRID = GSU_BRUSH_ROW_STAGE_OFFSET + $0300
+.assert (PAIR_EXTENDED_GRID & 1) = 0, error, "Paired grid must stay word aligned"
+.assert PAIR_EXTENDED_GRID + GSU_LIGHTMAP_CACHE_BYTES <= GSU_BRUSH_ROW_STAGE_OFFSET + GSU_BRUSH_ROW_STAGE_BYTES, error, "Paired grid exceeds idle START brush row scratch"
+.elseif GSU_LIGHTMAP_ROW_STAGE_BYTES < GSU_LIGHTMAP_TALL_CHUNK_ROWS * 16 + GSU_LIGHTMAP_CACHE_BYTES
+; E1M1's compact row stage holds one tall chunk; place larger paired grids in
+; the idle tail of retired PROJECTION_CACHE above FLY_MASK_RECT_LAST_Y and
+; GSU_BRUSH_ARBITER_WINNER_ROW.
+PAIR_EXTENDED_GRID = GSU_PROJECTION_CACHE_GUARD_OFFSET - GSU_LIGHTMAP_CACHE_BYTES
+.assert (PAIR_EXTENDED_GRID & 1) = 0, error, "Paired grid must stay word aligned"
+.assert GSU_BRUSH_ARBITER_WINNER_ROW_OFFSET + GSU_BRUSH_ARBITER_WINNER_ROW_BYTES <= PAIR_EXTENDED_GRID, error, "Paired grid overlaps brush arbiter winner row"
+.else
 ; The fixed T4 raster rewrites only the first 23 records of this arena
 ; across chunks of one face. Larger pairs fit beyond those staged rows.
 PAIR_EXTENDED_GRID = GSU_LIGHTMAP_ROW_STAGE_OFFSET + GSU_LIGHTMAP_TALL_CHUNK_ROWS * 16
 .assert (PAIR_EXTENDED_GRID & 1) = 0, error, "Paired grid must stay word aligned"
 .assert PAIR_EXTENDED_GRID + GSU_LIGHTMAP_CACHE_BYTES <= GSU_LIGHTMAP_ROW_STAGE_OFFSET + GSU_LIGHTMAP_ROW_STAGE_BYTES, error, "Paired grid exceeds idle T4 row scratch"
+.endif
 .endif
 
 .ifndef PLAYABLE_PAIRED_MIN_SPAN_WIDTH
@@ -19,10 +34,21 @@ PLAYABLE_PAIRED_MIN_SPAN_WIDTH = 33
 
 .if .defined(PLAYABLE_PAIRED_CACHED_SHORT_SPANS) && .defined(PLAYABLE_PAIRED_TEXEL_REUSE) && (BSP_COMPOSED_CACHE_SELECTED_FACE_COUNT = 0)
 PAIR_LATE_COLD_SPAN_GUARD = 1
+  .if .defined(PLAYABLE_SHORT_LIGHTMAP_CARRY) && .defined(PLAYABLE_PAIRED_FAST_INTERPOLATION) && .defined(BSP_WORLD_LIGHTMAP_CLOSED_GRID_PROVEN) && (BSP_WORLD_LIGHTMAP_CLOSED_GRID_PROVEN <> 0)
+    .ifndef PAIR_CACHED_T4_LOOP
+PAIR_CACHED_T4_LOOP = 1
+    .endif
+  .endif
 .endif
 
-.if .defined(PLAYABLE_PAIRED_TEXEL_REUSE) && !.defined(PLAYABLE_PAIRED_NO_PIXEL_REPEAT)
-PAIR_PIXEL_REPEAT = 1
+.if .defined(PAIR_CACHED_T4_LOOP) && !.defined(PAIR_PIXEL_REPEAT)
+  .ifndef PAIR_R11_LIGHTMAP_BASE
+PAIR_R11_LIGHTMAP_BASE = 1
+  .endif
+.endif
+.ifdef PAIR_R11_LIGHTMAP_BASE
+.assert !.defined(PAIR_PIXEL_REPEAT), error, "PAIR_R11_LIGHTMAP_BASE conflicts with PAIR_PIXEL_REPEAT"
+.assert ((GSU_TEXTURE_BLOCK_COORDS_OFFSET + 32 + 8) & $FF) = 0, error, "Paired block sentinel requires +40 on 256-byte boundary"
 .endif
 
 .macro PAIR_GRID_SIZE reject
@@ -91,6 +117,12 @@ PAIR_PIXEL_REPEAT = 1
 
 .segment "GSU_PAIRED_WORLD_CODE"
 
+.ifdef PLAYABLE_PAIRED_CACHED_SHORT_SPANS
+.include "quake/t4/WorldEdgeLoopRAM.i"
+.else
+        .res GSU_CACHE_BYTES, $01
+.endif
+
 WorldPairedCache:
         cache
 .if !((BSP_COMPOSED_CACHE_SELECTED_FACE_COUNT = 0) && .defined(PLAYABLE_PAIRED_TEXEL_REUSE))
@@ -98,31 +130,135 @@ WorldPairedCache:
 .endif
         lm      R0, (TEXTURE_ROM_BANK)
         romb
-        jal     PairedReadEndpoint
+WorldPairedCacheRowContinue:
+.ifdef PAIR_CACHED_T4_LOOP
+        link    #3
+        bra     PairedReadEndpoint
         nop
+.else
+        jal     PairedReadEndpoint
+.endif
+        lm      R0, (TEXTURE_SPAN_X)
+        lm      R1, (TEXTURE_SPAN_END_X)
+.ifndef PAIR_R11_LIGHTMAP_BASE
         sm      (TEXTURE_SPAN_S), R5
         sm      (TEXTURE_SPAN_T), R6
-        lm      R0, (TEXTURE_SPAN_X)
+.endif
+.ifdef PAIR_CACHED_T4_LOOP
+        cmp     R1
+        bne     PairedBlockSetup
+        nop
+  .ifdef PAIR_R11_LIGHTMAP_BASE
+        iwt     R10, #GSU_TEXTURE_BLOCK_COORDS_OFFSET+32
+  .else
+        inc     R0
+        sm      (TEXTURE_SIGN_S), R0
+  .endif
+        GSU_ABSOLUTE_GOTO PairedPixelBegin
+PairedReadEndpoint:
+        lm      R10, (GSU_TEXTURE_ENDPOINT_READ_PTR_OFFSET)
+        movew   R5, (R10)
+        inc     R10
+        inc     R10
+        movew   R6, (R10)
+        inc     R10
+        inc     R10
+        sm      (GSU_TEXTURE_ENDPOINT_READ_PTR_OFFSET), R10
+        ret
+.endif
 PairedBlockSetup:
         to      R4
         add     #8
-        lm      R1, (TEXTURE_SPAN_END_X)
         from    R4
         cmp     R1
+.ifdef PAIR_R11_LIGHTMAP_BASE
+        bcc     PairedInteriorBlock
+        nop
+        beq     PairedFinalFullBlock
+        nop
+        ; Only the short-block helper needs a saved start in RAM.
+        sm      (TEXTURE_SPAN_S), R5
+        sm      (TEXTURE_SPAN_T), R6
+        to      R4
+        from    R1
+        sub     R0
+        link    #3
+        bra     PairedReadEndpoint
+        nop
+        GSU_ABSOLUTE_GOTO PairedFinalShortBlock
+PairedFinalFullBlock:
+        iwt     R4, #GSU_TEXTURE_BLOCK_COORDS_OFFSET
+        ibt     R12, #8
+        bra     PairedFullBlock
+        nop
+PairedInteriorBlock:
+        ; Interior blocks draw the initial texel and seven interpolants.
+        ; Their endpoint is already in the immutable endpoint stream.
+        iwt     R4, #GSU_TEXTURE_BLOCK_COORDS_OFFSET+4
+        ibt     R12, #7
+PairedFullBlock:
+        move    R1, R5
+        move    R2, R6
+        link    #3
+        bra     PairedReadEndpoint
+        nop
+        move    R11, R4
+.else
         bcc     PairedFullBlock
         nop
+  .ifdef PLAYABLE_SHORT_LIGHTMAP_CARRY
+        beq     PairedFullBlock
+        inc     R4
+    .ifdef PAIR_CACHED_T4_LOOP
+        to      R4
+        from    R1
+        sub     R0
+        inc     R1
+        sm      (TEXTURE_SIGN_S), R1
+        link    #3
+        bra     PairedReadEndpoint
+        nop
+        dec     R4
+        bne     PairedFinalShortBlockJump
+        nop
+        iwt     R10, #GSU_TEXTURE_BLOCK_COORDS_OFFSET+4
+        movew   (R10), R5
+        inc     R10
+        inc     R10
+        movew   (R10), R6
+      .ifdef PAIR_PIXEL_REPEAT
+        ibt     R11, #0
+      .endif
+        bra     PairedCoordinateDone
+        nop
+PairedFinalShortBlockJump:
+    .endif
+        GSU_ABSOLUTE_GOTO PairedFinalShortBlock
+  .else
         ; Reuse the original short/final coordinate builder. Its proven
         ; world continuation reloads this route without changing CBR.
         iwt     R1, #PairedPixelBegin
         sm      (TEXTURE_ERR_T), R1
         GSU_ABSOLUTE_GOTO TextureLightmapBlockSetupCurrentX
+  .endif
 PairedFullBlock:
         sm      (TEXTURE_SIGN_S), R4
-        jal     PairedReadEndpoint
+  .ifdef PAIR_CACHED_T4_LOOP
+        link    #3
+        bra     PairedReadEndpoint
         nop
+  .else
+        jal     PairedReadEndpoint
+  .endif
+.endif
         ; Exact ordinary eight-step register DDA, including the ninth endpoint.
-        iwt     R3, #$2000
+        ; Drain PairedReadEndpoint's 3-cycle RAM-write tail behind R6->R10 and R6=#$2000.
+        move    R10, R6
+        iwt     R6, #$2000
+.ifndef PAIR_R11_LIGHTMAP_BASE
         lm      R1, (TEXTURE_SPAN_S)
+        lm      R2, (TEXTURE_SPAN_T)
+.endif
         from    R5
         sub     R1
 .ifdef PAIR_PIXEL_REPEAT
@@ -138,25 +274,21 @@ PairedFullBlock:
         cmp     R7
         bcs     @OrdinaryStep
         nop
-        lm      R7, (TEXTURE_SPAN_T)
-        from    R6
-        xor     R7
+        from    R2
+        xor     R10
         ibt     R7, #16
         cmp     R7
         bcs     @OrdinaryStep
         nop
-        inc     R11
+        ibt     R11, #$80
 @OrdinaryStep:
         move    R0, R4
 .endif
         move    R5, R1
-        move    R10, R6
-        move    R6, R3
         to      R7
         lmult
         move    R9, R4
         move    R1, R7
-        lm      R2, (TEXTURE_SPAN_T)
         from    R10
         sub     R2
         to      R8
@@ -164,8 +296,18 @@ PairedFullBlock:
         move    R6, R2
         move    R3, R4
         move    R2, R8
+.ifndef PAIR_R11_LIGHTMAP_BASE
         move    R12, #8
+.endif
+PairedCoordinateLoopEnter:
+.ifdef PAIR_R11_LIGHTMAP_BASE
+        ; The DDA writes only explicit registers. Retain the block origin.
+        move    R4, R5
+        move    R0, R6
+        move    R10, R11
+.else
         iwt     R10, #GSU_TEXTURE_BLOCK_COORDS_OFFSET+4
+.endif
         iwt     R13, #PairedCoordinateLoop
         with    R1
 PairedCoordinateLoop:
@@ -184,9 +326,35 @@ PairedCoordinateLoop:
         inc     R10
         loop
         with    R1
+.ifdef PAIR_R11_LIGHTMAP_BASE
+        move    R10, R11
+        move    R5, R4
+        move    R6, R0
+.else
+PairedCoordinateDone:
+        iwt     R10, #GSU_TEXTURE_BLOCK_COORDS_OFFSET+4
         lm      R5, (TEXTURE_SPAN_S)
         lm      R6, (TEXTURE_SPAN_T)
-        iwt     R10, #GSU_TEXTURE_BLOCK_COORDS_OFFSET+4
+.endif
+.if .defined(PAIR_PIXEL_REPEAT) && .defined(PLAYABLE_SHORT_LIGHTMAP_CARRY) && .defined(PLAYABLE_PAIRED_FAST_INTERPOLATION)
+        bra     PairedPixelLoadY
+        nop
+PairedPixelBegin:
+        ibt     R11, #0
+PairedPixelLoadY:
+        ; Pack even PAIR_LIGHTMAP_STRIDE (<= 126, bit 7 = 0) into R2[14:8]
+        ; alongside repeat flag (R11=$00/$FF80) in R2[15] and PLOT Y in R2[7:0].
+        lm      R0, (PAIR_LIGHTMAP_STRIDE)
+        or      R11
+        lob
+        swap
+        lm      R2, (TEXTURE_PLOT_Y)
+        to      R2
+        or      R2
+        lm      PAIR_PLOT_X, (TEXTURE_SPAN_X)
+        lm      R11, (TEXTURE_SIGN_S)
+        PAIR_PLOT_POINTERS
+.else
 .ifdef PAIR_PIXEL_REPEAT
         moves   R11, R11
         bne     PairedRepeatBegin
@@ -199,7 +367,27 @@ PairedPixelBegin:
 .else
         lm      R7, (TEXTURE_PLOT_Y)
 .endif
+.ifdef PAIR_R11_LIGHTMAP_BASE
+        iwt     R0, #GSU_TEXTURE_COORD_MAP_OFFSET
+        with    PAIR_PLOT_X
+        add     R0
+        lm      R11, (PAIR_LIGHTMAP_BASE)
+.else
         lm      R11, (TEXTURE_SIGN_S)
+.ifdef PLAYABLE_SHORT_LIGHTMAP_CARRY
+  .ifdef PLAYABLE_PAIRED_FAST_INTERPOLATION
+        PAIR_PLOT_POINTERS
+    .ifdef PAIR_PIXEL_REPEAT
+        bra     PairedPixelInit
+        nop
+    .endif
+  .else
+    .ifdef PAIR_PIXEL_REPEAT
+        bra     PairedPixel
+        nop
+    .endif
+  .endif
+.else
         ibt     R1, #$FF                ; The stock final-block sentinel is $FFFF.
         from    R11
         cmp     R1
@@ -226,6 +414,8 @@ PairedPixelBegin:
         inc     R11
         sm      (TEXTURE_SIGN_S), R11
   .endif
+.endif
+.endif
 .endif
 .ifdef PAIR_PIXEL_REPEAT
 PairedRepeatBegin:
@@ -260,10 +450,25 @@ PairedRepeatRemember:
         or      R1
 .endif
 .endif
+.endif
 .ifdef PLAYABLE_PAIRED_FAST_INTERPOLATION
 PairedPixelInit:
+.ifndef PAIR_PIXEL_REPEAT
+  .ifndef PAIR_R11_LIGHTMAP_BASE
+        ; PLOT consumes only the low byte of R2; keep the even stride in R2's high byte.
+        lm      R0, (PAIR_LIGHTMAP_STRIDE)
+        swap
+        to      R2
+        or      R2
+  .endif
+.endif
+.ifdef PAIR_R11_LIGHTMAP_BASE
+        lm      R13, (TEXTURE_SPAN_SHADE_Q8)
+        lm      R12, (TEXTURE_ROM_ADDRESS)
+.else
         lm      R13, (PAIR_TEXTURE_ROW)
         ibt     R12, #$80
+.endif
 .endif
 PairedPixel:
 .ifndef PLAYABLE_PAIRED_FAST_INTERPOLATION
@@ -271,6 +476,39 @@ PairedPixel:
         move    R9, R6
 .endif
 PairedTextureSample:
+.ifdef PAIR_R11_LIGHTMAP_BASE
+  .ifdef PLAYABLE_PAIRED_FAST_INTERPOLATION
+        ; Keep the fraction mask until the zero-T test. AND writes R3
+        ; while R0 retains R5>>1 for the texture column.
+        ibt     R9, #$78
+        from    R5
+        lsr
+        to      R3
+        and     R9
+        lsr
+        lsr
+        lsr
+  .else
+        from    R5
+    .repeat 4
+        lsr
+    .endrepeat
+  .endif
+PairedPatchMaskS:
+        ibt     R1, #0
+        to      R8
+        and     R1
+        from    R6
+        and     R13
+PairedPatchRowShift:
+        nop
+        nop
+        nop
+PairedTextureRowReady:
+        add     R8
+        to      R14                      ; gsu-lint: allow-r14-rom-buffer
+        add     R12
+.else
         lm      R1, (TEXTURE_WRAP_MASK_S)
         from    R5
         and     R1
@@ -280,11 +518,9 @@ PairedTextureSample:
         .ifdef PLAYABLE_PAIRED_FAST_INTERPOLATION
         to      R8
         lsr
-        lm      R1, (TEXTURE_SPAN_SHADE_Q8)
-        from    R6
-        and     R1
+        lm      R0, (TEXTURE_SPAN_SHADE_Q8)
         jmp     R13
-        nop
+        and     R6
         .else
         to      R5
         lsr
@@ -320,18 +556,20 @@ PairedTextureRowReady:
 .ifdef PLAYABLE_PAIRED_FAST_INTERPOLATION
         add     R8
         lm      R4, (TEXTURE_ROM_ADDRESS)
-        with    R4
-        add     R0
+        to      R14                      ; gsu-lint: allow-r14-rom-buffer
+        add     R4
 .else
         add     R5
         lm      R4, (TEXTURE_ROM_ADDRESS)
         with    R4
         add     R6
-.endif
         GSU_SET_ROM_BUFFER_ADDRESS R4
+.endif
+.endif
 .ifdef PLAYABLE_PAIRED_FAST_INTERPOLATION
 PairedTexelReady:
 
+.ifndef PAIR_R11_LIGHTMAP_BASE
         ; Fractions are bits 7:4, shifted once for signed byte multiply.
         ibt     R1, #$78
         from    R5
@@ -342,52 +580,103 @@ PairedTexelReady:
         lsr
         to      R9
         and     R1
+.endif
         ; Keep the signed doubled S block in R8 while R0 combines both axes.
         from    R5
         hib
         sex
         to      R8
         add     R0
+.ifndef PAIR_PIXEL_REPEAT
+  .ifdef PAIR_R11_LIGHTMAP_BASE
+PairedPatchStride:
+        ibt     R1, #0
+  .else
+        to      R1
+        from    R2
+        hib
+  .endif
+        from    R6
+        hib
+.elseif .defined(PLAYABLE_SHORT_LIGHTMAP_CARRY) && .defined(PLAYABLE_PAIRED_FAST_INTERPOLATION)
+        ; Extract even PAIR_LIGHTMAP_STRIDE from R2[14:8] via constant R12=$0080.
+        from    R2
+        hib
+        to      R1
+        bic     R12
+        from    R6
+        hib
+.else
         from    R6
         hib
         lm      R1, (PAIR_LIGHTMAP_STRIDE)
+.endif
         mult    R1
         add     R8
+.ifdef PAIR_R11_LIGHTMAP_BASE
+        to      R4
+        add     R11
+.else
         lm      R4, (PAIR_LIGHTMAP_BASE)
         with    R4
         add     R0
+.endif
         movew   R8, (R4)
 PairedLightSamplesReady:
         ; Each word holds shade and signed horizontal delta. Only the low
         ; byte of either interpolation result reaches the palette lookup.
+.ifdef PAIR_R11_LIGHTMAP_BASE
+        with    R4
+        add     R1
+        ibt     R1, #$80                ; $FF80 = -128; sub R1 adds +128 (exact match for sub R12).
+.endif
         from    R8
         hib
         mult    R3
+.ifdef PAIR_R11_LIGHTMAP_BASE
+        sub     R1
+.else
         add     R0
         sub     R12
+.endif
         hib
         to      R8
         add     R8
+.ifdef PAIR_R11_LIGHTMAP_BASE
+        from    R6
+        lsr
+        to      R9
+        and     R9                     ; Z selects the single-row path.
+.else
         moves   R9, R9
+.endif
         beq     PairedPaletteShade
         from    R8
         ; The zero-T route needs only the top interpolation already in R8.
+.ifndef PAIR_R11_LIGHTMAP_BASE
         with    R4
         add     R1
+.endif
         movew   R6, (R4)
         from    R6
         hib
         mult    R3
+.ifdef PAIR_R11_LIGHTMAP_BASE
+        sub     R1
+.else
         add     R0
         sub     R12
+.endif
         hib
-        to      R6
         add     R6
-        from    R6
         sub     R8
         mult    R9
         add     R0
+.ifdef PAIR_R11_LIGHTMAP_BASE
+        sub     R1
+.else
         sub     R12
+.endif
         hib
         add     R8
 PairedPaletteShade:
@@ -395,7 +684,11 @@ PairedPaletteShade:
         swap
         to      R4
         getbl
+.ifdef PAIR_R11_LIGHTMAP_BASE
+        ldw     (R4)                   ; COLOR ignores the adjacent palette byte.
+.else
         moveb   R0, (R4)
+.endif
         color
 .else
         getb
@@ -477,7 +770,11 @@ PairedLightSamplesReady:
 PairedRepeatPlot:
 .endif
 .ifdef PLAYABLE_PAIRED_FAST_INTERPOLATION
+  .ifdef PAIR_R11_LIGHTMAP_BASE
+        movew   R1, (PAIR_PLOT_X)      ; PLOT uses the addressed low byte only.
+  .else
         moveb   R1, (PAIR_PLOT_X)
+  .endif
 .else
         iwt     R8, #GSU_TEXTURE_COORD_MAP_OFFSET
         with    R8
@@ -485,12 +782,17 @@ PairedRepeatPlot:
         moveb   R1, (R8)
         move    R2, R7
 .endif
-        plot
         inc     PAIR_PLOT_X
+.ifdef PAIR_R11_LIGHTMAP_BASE
+        from    R10
+        add     #8
+        lob
+.else
         from    PAIR_PLOT_X
-        cmp     R11
+        sub     R11
+.endif
         beq     PairedBoundary
-        nop
+        plot
 .if .defined(PAIR_PIXEL_REPEAT) && .defined(PLAYABLE_PAIRED_FAST_INTERPOLATION)
         ; R5 still holds the previous S even when its color was reused.
         move    R8, R5
@@ -500,34 +802,43 @@ PairedRepeatPlot:
         inc     R10
         movew   R6, (R10)
         inc     R10
+.if .defined(PLAYABLE_PAIRED_FAST_INTERPOLATION) && !.defined(PAIR_PIXEL_REPEAT)
+        bra     PairedPixel
         inc     R10
-.ifdef PAIR_PIXEL_REPEAT
-  .ifdef PLAYABLE_PAIRED_FAST_INTERPOLATION
+.else
+        inc     R10
+  .ifdef PAIR_PIXEL_REPEAT
+    .ifdef PLAYABLE_PAIRED_FAST_INTERPOLATION
         moves   R2, R2
-        bmi     PairedRepeatCheck
+        bpl     PairedPixelGoto
         from    R8
-  .else
-        moves   PAIR_REUSE_KEY, PAIR_REUSE_KEY
-        bmi     PairedRepeatCheck
-        from    PAIR_REUSE_KEY
-  .endif
-.endif
-        GSU_ABSOLUTE_GOTO PairedPixel
-.ifdef PAIR_PIXEL_REPEAT
 PairedRepeatCheck:
-.ifndef PLAYABLE_PAIRED_FAST_INTERPOLATION
-        hib
-.endif
         xor     R5
         ibt     R1, #$70
         and     R1
         beq     PairedRepeatPlot
         nop
-.ifdef PLAYABLE_PAIRED_FAST_INTERPOLATION
+PairedPixelGoto:
         GSU_ABSOLUTE_GOTO PairedPixel
-.else
+    .else
+        moves   PAIR_REUSE_KEY, PAIR_REUSE_KEY
+        bmi     PairedRepeatCheck
+        from    PAIR_REUSE_KEY
+PairedPixelGoto:
+        GSU_ABSOLUTE_GOTO PairedPixel
+PairedRepeatCheck:
+        hib
+        xor     R5
+        ibt     R1, #$70
+        and     R1
+        beq     PairedRepeatPlot
+        nop
         GSU_ABSOLUTE_GOTO PairedRepeatRemember
-.endif
+    .endif
+  .else
+PairedPixelGoto:
+        GSU_ABSOLUTE_GOTO PairedPixel
+  .endif
 .endif
 PairedBoundary:
 .ifdef PLAYABLE_PAIRED_FAST_INTERPOLATION
@@ -538,25 +849,54 @@ PairedBoundary:
 .endif
         lm      R1, (TEXTURE_SPAN_END_X)
         from    PAIR_PLOT_X
-        cmp     R1
+        sub     R1
         bcc     PairedNextBlock
         nop
+.ifndef PLAYABLE_SHORT_LIGHTMAP_CARRY
         iwt     R0, #TextureLightmapInteriorSpanLoop
         sm      (TEXTURE_ERR_T), R0
+.endif
         lm      R11, (TEXTURE_SPAN_RETURN)
-        ret
+.ifdef PAIR_CACHED_T4_LOOP
+        iwt     R0, #T4WorldPreparedSpanReturn
+        from    R11
+        sub     R0
+        beq     PairedT4NextRow
         nop
+.endif
+        ret
 PairedNextBlock:
+.ifdef PAIR_R11_LIGHTMAP_BASE
+        lm      R10, (GSU_TEXTURE_ENDPOINT_READ_PTR_OFFSET)
+        with    R10
+        sub     #4
         movew   R5, (R10)
         inc     R10
         inc     R10
         movew   R6, (R10)
-        sm      (TEXTURE_SPAN_X), PAIR_PLOT_X
-        sm      (TEXTURE_SPAN_S), R5
-        sm      (TEXTURE_SPAN_T), R6
         move    R0, PAIR_PLOT_X
+.else
+        movew   R0, (R10)
+        inc     R10
+        inc     R10
+        movew   R5, (R10)
+        sm      (TEXTURE_SPAN_S), R0
+        move    R0, PAIR_PLOT_X
+        sm      (TEXTURE_SPAN_T), R5
+.endif
+        sm      (TEXTURE_SPAN_X), R0
         GSU_ABSOLUTE_GOTO PairedBlockSetup
 
+.ifdef PAIR_R11_LIGHTMAP_BASE
+PairedCoordinateDone:
+        ; Two- and three-pixel tails bypass the DDA entirely.
+        move    R10, R11
+        lm      R5, (TEXTURE_SPAN_S)
+        lm      R6, (TEXTURE_SPAN_T)
+        GSU_ABSOLUTE_GOTO PairedPixelBegin
+.endif
+
+.ifndef PAIR_CACHED_T4_LOOP
 PairedReadEndpoint:
         lm      R10, (GSU_TEXTURE_ENDPOINT_READ_PTR_OFFSET)
         movew   R5, (R10)
@@ -567,8 +907,9 @@ PairedReadEndpoint:
         inc     R10
         sm      (GSU_TEXTURE_ENDPOINT_READ_PTR_OFFSET), R10
         ret
-        nop
+.endif
 
+.ifndef PAIR_R11_LIGHTMAP_BASE
 .ifdef PLAYABLE_PAIRED_FAST_INTERPOLATION
 .assert (PairedTextureRowShift2-PairedTextureRowShift3)*2 = TextureSamplePowerOfTwoRowShift2-TextureSamplePowerOfTwoRowShift3, error, "Paired texture row offsets differ"
 .assert (PairedTextureRowShift1-PairedTextureRowShift3)*2 = TextureSamplePowerOfTwoRowShift1-TextureSamplePowerOfTwoRowShift3, error, "Paired texture row offsets differ"
@@ -576,6 +917,7 @@ PairedReadEndpoint:
 .else
 .assert PairedTextureRowShift2-PairedTextureRowShift3 = TextureSamplePowerOfTwoRowShift2-TextureSamplePowerOfTwoRowShift3, error, "Paired texture row offsets differ"
 .assert PairedTextureRowReady-PairedTextureRowShift3 = TextureSamplePowerOfTwoRowReady-TextureSamplePowerOfTwoRowShift3, error, "Paired texture row offsets differ"
+.endif
 .endif
 
 .macro PAIR_REUSE_GRID reject, prepare
@@ -592,12 +934,130 @@ PairedReadEndpoint:
         GSU_ABSOLUTE_GOTO WorldPairedCache
 .endmacro
 
+.ifdef PAIR_CACHED_T4_LOOP
+; Loop buffered T4 rows of an already-paired face directly inside WorldPairedCache.
+; Handles all width >= 2 spans without returning to uncached T4ReplayBufferedRows,
+; TextureDrawSpanLightmappedPrepared, or WorldPairedSpanAdmit.
+PairedT4NextRow:
+        lm      R2, (CONVEX_RASTER_Y)
+        lm      R10, (CONVEX_FORWARD_PTR)
+        movew   R1, (R10)
+        inc     R10
+        inc     R10
+        movew   R3, (R10)
+        inc     R10
+        inc     R10
+        lm      R0, (TEXTURE_LIGHTMAP_FAST_ROUTINE)
+        inc     R2
+        sm      (CONVEX_RASTER_Y), R2
+        dec     R0
+        sm      (TEXTURE_LIGHTMAP_FAST_ROUTINE), R0
+        beq     PairedT4ChunkDone
+        nop
+        sm      (CONVEX_FORWARD_PTR), R10
+        from    R3
+        sub     R1
+        bmi     PairedT4NextRow
+        nop
+        iwt     R10, #GSU_TEXTURE_COORD_MAP_OFFSET
+        with    R10
+        add     R2
+        moveb   R0, (R10)
+        sm      (TEXTURE_SPAN_X), R1
+        sm      (TEXTURE_SPAN_END_X), R3
+        sm      (TEXTURE_PLOT_Y), R0
+        GSU_ABSOLUTE_GOTO WorldPairedCacheRowContinue
+PairedT4ChunkDone:
+        GSU_ABSOLUTE_GOTO T4TextureSkyRowsCompleted
+PairedShortCarryCached:
+        lm      R1, (TEXTURE_SPAN_S)
+        from    R5
+        sub     R1
+        link    #3
+        bra     PairedShortAxis
+        nop
+        move    R7, R2
+        move    R9, R3
+        move    R0, R8
+        move    R8, R4
+        lm      R1, (TEXTURE_SPAN_T)
+        link    #3
+        bra     PairedShortAxis
+        sub     R1
+        move    R1, R8
+        move    R8, R2
+        move    R2, R4
+        lm      R5, (TEXTURE_SPAN_S)
+        lm      R6, (TEXTURE_SPAN_T)
+.ifdef PAIR_R11_LIGHTMAP_BASE
+        from    R12
+        add     R12
+        add     R0
+        iwt     R11, #GSU_TEXTURE_BLOCK_COORDS_OFFSET+32
+        with    R11
+        sub     R0
+.elseif .defined(PAIR_PIXEL_REPEAT)
+        move    R11, #0
+.endif
+        GSU_ABSOLUTE_GOTO PairedCoordinateLoopEnter
+PairedShortAxis:
+        moves   R1, R0
+        bpl     PairedShortAxisMag
+        nop
+        not
+        inc     R0
+PairedShortAxisMag:
+        move    R5, R0
+        move    R6, R10
+        lmult
+        with    R4
+        add     R4
+        to      R2
+        adc     R0
+        move    R3, R4
+        move    R6, R12
+        from    R2
+        lmult
+        with    R5
+        sub     R4
+        bpl     PairedShortAxisExact
+        nop
+        dec     R2
+PairedShortAxisExact:
+        move    R6, R13
+        from    R2
+        lmult
+        with    R3
+        sub     R4
+        move    R4, #0
+        moves   R1, R1
+        bpl     PairedShortAxisRet
+        nop
+        with    R2
+        not
+        moves   R3, R3
+        bne     PairedShortAxisNeg
+        nop
+        jmp     R11
+        inc     R2
+PairedShortAxisNeg:
+        with    R3
+        not
+        inc     R3
+        dec     R4
+PairedShortAxisRet:
+        ret
+.else
 WorldPairedSpanAdmit:
         ; The prepared draw entry preserves the logical first and last X.
         from    R3
         sub     R1
 .ifdef PAIR_LATE_COLD_SPAN_GUARD
+  .if BSP_RENDER_SCALE = 3
+        ibt     R1, #6                   ; Reuse warm grids for seven or more X3 pixels.
+  .else
         ibt     R1, #8                   ; Reuse warm grids for nine or more pixels.
+  .endif
 .else
         ibt     R1, #(PLAYABLE_PAIRED_MIN_SPAN_WIDTH - 1)
 .endif
@@ -619,7 +1079,11 @@ WorldPairedSpanAdmit:
 @CheckMaterial:
   .ifdef PAIR_LATE_COLD_SPAN_GUARD
         ; Keep the original minimum when the grid still needs conversion.
+    .if BSP_RENDER_SCALE = 3
+        ibt     R1, #12
+    .else
         ibt     R1, #(PLAYABLE_PAIRED_MIN_SPAN_WIDTH - 1)
+    .endif
         from    R6
         cmp     R1
         bcc     @Ordinary
@@ -661,26 +1125,62 @@ WorldPairedSpanAdmit:
         ljmp    R9
         nop
 @Ordinary:
+.ifdef PLAYABLE_SHORT_LIGHTMAP_CARRY
+        GSU_ABSOLUTE_GOTO TextureDrawSpanLightmappedPrimeDenominator
+.else
         GSU_ABSOLUTE_GOTO TextureDrawSpanLightmappedDenominator
+.endif
+.endif
 
-.if FLY_MASK_BATCH_WORLD_CLAIMS
+.if FLY_MASK_BATCH_WORLD_CLAIMS && !.defined(PLAYABLE_EMPTY_COMPOSED)
         .res FLY_MASK_CLAIM_BYTES_OFFSET - (*-WorldPairedCache), $01
 FlyWorldMaskClaimBytes:
         FLY_WORLD_MASK_CLAIM_BYTES
 .endif
 
 .assert * - WorldPairedCache <= GSU_CACHE_BYTES, error, "Paired world code exceeds one cache"
+.ifdef PLAYABLE_PAIRED_CACHED_SHORT_SPANS
+        .res GSU_CACHE_BYTES - (* - WorldPairedCache), $01
+.endif
 .assert .loword(WorldPairedCache) = GSU_PAIRED_WORLD_OFFSET, lderror, "Paired world cache moved"
 
 .segment "GSU_PAIRED_WORLD_ROM_CODE"
 
 WorldPairedPrepareROM:
+.ifdef PAIR_CACHED_T4_LOOP
+        lm      R0, (TEXTURE_ERR_T)
+        iwt     R1, #TextureLightmapInteriorSpanLoop
+        cmp     R1
+        bne     @RejectGrid
+        nop
+        ibt     R1, #(BSP_WORLD_TEXTURE_FLAG_POWER_OF_TWO_AXES | BSP_WORLD_TEXTURE_FLAG_SINGLE_BANK)
+        lm      R0, (TEXTURE_WRAP_FLAGS)
+        xor     R1
+        lm      R1, (TEXTURE_COMPOSED_ALLOWED)
+        dec     R1
+        or      R1
+        bne     @RejectGrid
+        nop
+.ifdef PAIR_R11_LIGHTMAP_BASE
+        ; PairedPatchMaskS uses signed ibt for W-1, requiring W <= 128.
+        iwt     R1, #129
+        lm      R0, (TEXTURE_WIDTH)
+        cmp     R1
+        bcs     @RejectGrid
+        nop
+.endif
+.elseif .defined(PAIR_LATE_COLD_SPAN_GUARD) && .defined(PLAYABLE_PAIRED_FAST_INTERPOLATION)
+        ; Reserve source-stage ROM area for the relocated PAIR_CACHED_T4_LOOP
+        ; material admission check (PLAYABLE_SHORT_LIGHTMAP_CARRY is relocated-only).
+        .res 24, $01
+.endif
 .ifdef PLAYABLE_PAIRED_TEXEL_REUSE
         PAIR_GRID_SIZE @RejectGrid
         bra     @GridReady
         nop
 @RejectGrid:
-        ; The raw loader clears the stride on every new face.
+        ; The raw loader clears the stride on every new face. CBR is untouched
+        ; because cache runs only after grid acceptance.
         ibt     R0, #$FF
         sm      (PAIR_LIGHTMAP_STRIDE), R0
         move    R9, #$70
@@ -705,7 +1205,11 @@ WorldPairedPrepareROM:
 .endif
         from    R12
         add     #1
+.if .defined(PAIR_R11_LIGHTMAP_BASE) && .defined(PLAYABLE_PAIRED_FAST_INTERPOLATION)
+        ibt     R1, #$FE
+.else
         iwt     R1, #$FFFE
+.endif
         and     R1
         iwt     R8, #GSU_LIGHTMAP_CACHE_OFFSET
         with    R8
@@ -728,6 +1232,7 @@ WorldPairedPrepareROM:
         add     R0
         dec     R8
         dec     R8
+        cache
 @Row:
         move    R4, R5
         moveb   R9, (R10)
@@ -735,26 +1240,65 @@ WorldPairedPrepareROM:
         moveb   R7, (R10)
         from    R9
         sub     R7
-        moveb   (R8), R7
-        inc     R8
-        stb     (R8)
-        dec     R8
-        dec     R8
+.if .defined(PAIR_R11_LIGHTMAP_BASE) && .defined(PLAYABLE_PAIRED_FAST_INTERPOLATION)
+        ; Six-bit shades give a doubled delta in [-126,126]. Scale once
+        ; here so both signed horizontal products can use it directly.
+        add     R0
+.endif
+        lob
+        swap
+        or      R7
+        movew   (R8), R0
         dec     R8
         move    R9, R7
         dec     R10
         dec     R4
         bne     @Column
-        nop
+        dec     R8
         dec     R6
         bne     @Row
         nop
-.if (BSP_COMPOSED_CACHE_SELECTED_FACE_COUNT = 0) && .defined(PLAYABLE_PAIRED_TEXEL_REUSE)
+.if (BSP_COMPOSED_CACHE_SELECTED_FACE_COUNT = 0) && .defined(PLAYABLE_PAIRED_TEXEL_REUSE) && !.defined(PAIR_R11_LIGHTMAP_BASE)
         PAIR_PUBLISH_TEXTURE_ROW
 .endif
         from    R5
         add     R5
         sm      (PAIR_LIGHTMAP_STRIDE), R0
+.ifdef PAIR_R11_LIGHTMAP_BASE
+        ; Patch stride (<= 126), S wrap mask (W-1 <= 127), and the 3 row-shift
+        ; opcodes ($50 add R0 / $01 nop) in bank-$70 WorldPairedCache once per
+        ; face before LJMP/CACHE invalidates the instruction cache.
+        move    R1, R0
+        lm      R7, (TEXTURE_WIDTH)
+        move    R3, R7
+        dec     R3
+        sub     R0
+        ramb
+        iwt     R4, #.loword(PairedPatchStride + 1)
+        moveb   (R4), R1
+        iwt     R4, #.loword(PairedPatchMaskS + 1)
+        moveb   (R4), R3
+        ibt     R8, #$50                ; add R0
+        ibt     R9, #$01                ; nop
+        ibt     R10, #16
+        ibt     R12, #3
+        iwt     R4, #.loword(PairedPatchRowShift)
+        move    R13, R15
+@PatchRowShiftLoop:
+        move    R1, R8
+        with    R7
+        lsr
+        from    R7
+        cmp     R10
+        bcs     :+
+        nop
+        move    R1, R9
+:       moveb   (R4), R1
+        loop
+        inc     R4
+        inc     R0
+        ramb
+.endif
         move    R11, #$70
         iwt     R0, #WorldPairedCache
         from    R0

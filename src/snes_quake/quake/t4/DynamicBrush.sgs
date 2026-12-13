@@ -15,8 +15,8 @@ T4BrushFragmentLightmap:
 .segment "GSU_T4_BRUSH_WORLD_PATCH"
 T4BrushWorldLightmap:
         TexturePrepareWorldLightmap
-        jal     TextureRenderConvexFaceShaded
-        GSU_ABSOLUTE_GOTO BrushRenderWorldFaceDone
+        lm      R11, (BRUSH_TOKEN_RETURN)
+        GSU_ABSOLUTE_GOTO TextureRenderConvexFaceShaded
   .repeat GSU_T4_BRUSH_WORLD_CAPACITY - (* - T4BrushWorldLightmap)
         nop
   .endrepeat
@@ -34,9 +34,8 @@ T4BrushSelectTextureSampleRoutine:
 
 .segment "GSU_T4_BRUSH_RASTER_PATCH"
 T4BrushRasterPreparedLightmap:
-        jal     TextureRasterPolygonShaded
-        nop
-        GSU_ABSOLUTE_GOTO BrushRasterPreparedDone
+        lm      R11, (BRUSH_POLYGON_RETURN)
+        GSU_ABSOLUTE_GOTO TextureRasterPolygonShaded
   .repeat GSU_T4_BRUSH_RASTER_CAPACITY - (* - T4BrushRasterPreparedLightmap)
         nop
   .endrepeat
@@ -46,7 +45,7 @@ T4BrushRasterPreparedLightmap:
 
 .segment "GSU_T4_BRUSH_MODE_PATCH"
 T4BrushArbiterModeCheck:
-.if .defined(PLAYABLE_MAP_ID) && (BSP_RENDER_SCALE = 2)
+.if .defined(PLAYABLE_MAP_ID) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_E1M1_X3_WORLD_CLIP))
         ; R0 is the marker cursor. The reader must stay inside the token count.
         inc     R0
         inc     R0
@@ -76,9 +75,6 @@ T4BrushArbiterStageRow:
         jal     BrushArbiterStageCurrentRow
         nop
         sm      (BRUSH_ARB_ROW_STAGE_MODE), R0
-        moves   R0, R0
-        beq     BrushArbiterSelectGeneralRow
-        nop
         dec     R0
         beq     BrushArbiterSelectGeneralRow
         nop

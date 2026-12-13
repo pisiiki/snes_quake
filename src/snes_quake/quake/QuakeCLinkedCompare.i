@@ -27,7 +27,8 @@ QCIfNotOr:
 
 ; Signed subtraction supplies Z for equality and N xor V for less-than.
 QCIfNotSubtract:
-        jsr     QCOperands
+        QC_LOAD_AB_XY 1
+        lda     a:qcg,x
         sec
         sbc     a:qcg,y
         rts
@@ -53,9 +54,8 @@ QCIfNotSignedGreaterEqual:
 QCIfNotNonnegative:
         bpl     QCIfNotTrue
 QCIfNotFalse:
-        ldy     z:qc_c
-        lda     #0
-        sta     a:qcg,y
+        ldx     z:qc_c
+        stz     a:qcg,x
         ldx     z:qc_pc
         lda     f:QuakeCCode+4,x       ; IFNOT's checked branch target
         bra     QCIfNotFinish
@@ -72,5 +72,10 @@ QCIfNotFinish:
         dec     z:qc_budget
         bne     :+
         jmp     QCNoOpcode
-:       sta     z:qc_pc
+:
+.ifdef PLAYABLE_E1M1_VM_PBR_DISPATCH
+        jmp     QuakeCDispatchTarget
+.else
+        sta     z:qc_pc
         jmp     QuakeCDispatch
+.endif

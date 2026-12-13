@@ -137,7 +137,7 @@ def build_map(
     rows, include, metadata, outputs = builder(
         archive, bsp, entities, models, row, brushes, **builder_options
     )
-    if name in ("e1m2", "e1m3"):
+    if name in ("e1m2", "e1m3", "e1m4"):
         from snes_tooling.quake.quake_e1m2_machinery import e1m2_signon_brushes
         brushes = e1m2_signon_brushes(brushes, metadata["stockExitMachinery"])
     if name == "e1m1":
@@ -149,8 +149,10 @@ def build_map(
         boxes = [metadata["stockExplobox"]]
         entity_order = sorted(box["entityNumber"] for box in (*shells, *health, *nails, *boxes))
         include += health_include(shells, health, entity_order, nails=nails, boxes=boxes)
-    from snes_tooling.quake.quake_start_hub import HUB_INCLUDE, EPISODE_EXITS, episode_exit_descriptor, hub_outputs
-    if name in EPISODE_EXITS:
+    from snes_tooling.quake.quake_start_hub import (
+        HUB_INCLUDE, EPISODE_EXITS, TERMINAL_EPISODE_EXITS, episode_exit_descriptor, hub_outputs,
+    )
+    if name in EPISODE_EXITS or name in TERMINAL_EPISODE_EXITS:
         metadata = {**metadata, "hub": episode_exit_descriptor(entities, models, name)}
     if HUB_INCLUDE not in outputs:
         outputs.update(hub_outputs(metadata.get("hub")))
@@ -164,7 +166,7 @@ def build_map(
         shot, shot_include = shotgun_hull_outputs(bsp, origin, exit_movers=True)
     else:
         selected = hub_static_models(entities) if name == "start" else None
-        movers = dict(e1m2=name == "e1m2", e1m3=name == "e1m3")
+        movers = dict(e1m2=name == "e1m2", e1m3=name == "e1m3", e1m4=name == "e1m4")
         walk, walk_include = static_level_hull_outputs(bsp, origin, point=False, static_models=selected, **movers)
         shot, shot_include = static_level_hull_outputs(bsp, origin, point=True, static_models=selected, **movers)
     constants.update(equates(walk_include + shot_include))
@@ -197,7 +199,7 @@ def build_map(
     if name == "e1m1":
         from snes_tooling.quake.quake_grunt_assets import actor_frame_rows
         outputs[Path("QuakeBSPGruntFrames.bin")] = actor_frame_rows(bool(metadata.get("stockDogs")))
-    if name == "e1m1":
+    if name in ("e1m1", "e1m4"):
         from snes_tooling.quake.quake_intermission import FILE, source_graphics
         outputs[Path(FILE)] = source_graphics(archive)
     palette = archive.read("gfx/palette.lmp")

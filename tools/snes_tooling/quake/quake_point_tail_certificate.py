@@ -1,11 +1,13 @@
-"""Derive and audit whole-tail bounds for the stock E1M1 Q3 resume grid."""
+"""Derive whole-mover-tail bounds for the stock E1M1 collision hulls."""
 
+from collections import Counter
 from functools import cache
 from hashlib import sha256
 from itertools import product
 from struct import iter_unpack
 
 from snes_tooling.quake.quake_playable_footing import _plane_bounds
+from snes_tooling.quake.quake_walk_hull import E1M1_EXIT_MOVER_SWEEPS
 
 
 EMPTY = 0xFFFF
@@ -35,11 +37,11 @@ def side_bounds(plane, low, high):
     return dot_low >= plane_high, dot_high < plane_low
 
 
-def cell_debts(nodes, planes, models, low, high):
+def cell_debts(nodes, planes, models, low, high, *, moving_axes=(2,)):
     first = repeated = stack = cumulative_splits = 0
     for model, next_model in zip(models, (*models[1:], {"root": EMPTY}), strict=True):
         continuation = next_model["root"]
-        split_planes = set()
+        split_paths = {}
 
         @cache
         def depth(node):
@@ -57,11 +59,10 @@ def cell_debts(nodes, planes, models, low, high):
             front_result, back_result = depth(front), depth(back)
             if front_result is None or back_result is None:
                 return None
-            # Only Z changes within one vertical ray. A horizontal plane may
-            # choose either side across a cell but cannot split an individual ray.
-            split = bool(planes[reference][0][2])
+            # A plane can split only if the ray changes along its normal.
+            split = any(planes[reference][0][axis] for axis in moving_axes)
             if split:
-                split_planes.add(reference)
+                split_paths[reference] = max(split_paths.get(reference, 0), front_result[0], back_result[0])
             return 1 + max(front_result[0], back_result[0]), split + max(front_result[1], back_result[1])
 
         result = depth(model["root"])
@@ -70,9 +71,10 @@ def cell_debts(nodes, planes, models, low, high):
         visits, extra_stack = result
         # Split points are fixed for one ray and the live intervals (lo, hi]
         # are disjoint. Therefore a plane can push only once, across all
-        # entries to this model. Later models inherit its additional intervals.
-        cumulative_splits += len(split_planes)
-        first += visits * (1 + cumulative_splits)
+        # entries to this model. Its saved interval resumes at a child, not
+        # the root. Later models still inherit every potential interval.
+        first += visits * (1 + cumulative_splits) + sum(split_paths.values())
+        cumulative_splits += len(split_paths)
         repeated += visits
         stack += extra_stack
     # Reserve the additional EMPTY visits created by internal splits. Each
@@ -80,7 +82,7 @@ def cell_debts(nodes, planes, models, low, high):
     return first + cumulative_splits, repeated, stack
 
 
-def build_table(raw_hull, meta, constants, gameplay, minimum, maximum, cell_size, depth):
+def checked_mover_hull(raw_hull, meta, constants, gameplay):
     if (sha256(raw_hull).hexdigest() != meta["sha256"]
             or meta["positionFractionBits"] != 3 or meta["roots"][0] != 0):
         raise ValueError("point-tail certification requires the checked Q3 E1M1 hull")
@@ -89,6 +91,11 @@ def build_table(raw_hull, meta, constants, gameplay, minimum, maximum, cell_size
         raise ValueError("point-tail model order changed")
     nodes = tuple(iter_unpack("<3H", raw_hull[:meta["nodes"] * 6]))
     planes = _plane_bounds(raw_hull, nodes, meta, constants, gameplay)
+    return nodes, planes, models
+
+
+def build_table(raw_hull, meta, constants, gameplay, minimum, maximum, cell_size, depth):
+    nodes, planes, models = checked_mover_hull(raw_hull, meta, constants, gameplay)
     x_range, y_range, z_range = [range(a, b + 1) for a, b in zip(minimum, maximum, strict=True)]
     if len(z_range) != 8:
         raise ValueError("point-tail column requires eight height cells")
@@ -112,3 +119,43 @@ def build_table(raw_hull, meta, constants, gameplay, minimum, maximum, cell_size
     if not certified:
         raise ValueError("point-tail grid did not certify any cells")
     return bytes(table), tuple(maximum_debts), certified
+
+
+def build_walk_tail(raw_hull, meta, constants, gameplay):
+    """Certify horizontal Q4 sweeps after E1M1's first exit mover guard."""
+    if (sha256(raw_hull).hexdigest() != meta["sha256"]
+            or meta["positionFractionBits"] != 4 or meta["roots"][0] != 0):
+        raise ValueError("walk-tail certification requires the checked Q4 E1M1 hull")
+    models = tuple(meta["modelRanges"])
+    first_mover = next(iter(E1M1_EXIT_MOVER_SWEEPS))
+    first = tuple(model["model"] for model in models).index(first_mover)
+    nodes = tuple(iter_unpack("<3H", raw_hull[:meta["nodes"] * 6]))
+    planes = _plane_bounds(raw_hull, nodes, meta, constants, gameplay)
+    # Include two raw Q4 units for endpoint rounding at each cell boundary.
+    planes = {key: (normal, low - 2, high + 2) for key, (normal, low, high) in planes.items()}
+    cell = 128 * 16
+    budget = 256
+    rows = bytearray()
+    stack = 0
+    for y, x in product(range(-14, 14), range(-10, 10)):
+        mask = 0
+        for bit, z in enumerate(range(-4, 4)):
+            low = (x * cell, y * cell, z * cell)
+            high = tuple(value + cell - 1 for value in low)
+            debts = cell_debts(nodes, planes, models[first:], low, high, moving_axes=(0, 1))
+            if debts and debts[0] <= budget and debts[2] <= meta["stackEntries"]:
+                mask |= 1 << bit
+                stack = max(stack, debts[2])
+        rows.append(mask)
+    if not any(rows):
+        raise ValueError("walk-tail grid did not certify any cells")
+
+    # A nibble table fits the walk bank. Less frequent masks can safely use a
+    # subset because a clear bit always returns to the ordinary hull path.
+    selected = [0, *(mask for mask, _ in Counter(rows).most_common() if mask)][:16]
+    selected.sort(key=lambda mask: (mask.bit_count(), mask), reverse=True)
+    retained = bytes(next(mask for mask in selected if mask & row == mask) for row in rows)
+    packed, dictionary = pack_column_masks(retained)
+    if len(packed) != 280 or len(dictionary) > 16 or not dictionary:
+        raise ValueError("walk-tail grid escaped its packed cartridge slot")
+    return packed + dictionary, budget, stack

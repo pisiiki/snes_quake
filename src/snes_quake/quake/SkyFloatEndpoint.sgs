@@ -40,7 +40,6 @@
         bpl     Positive
         nop
         move    R0, #0
-        with    R0
         sub     R4
         with    R1
         sbc     R5
@@ -121,7 +120,6 @@ ShiftLeftLoop:
         nop
 ShiftRight:
         move    R0, #0
-        with    R0
         sub     R7
         move    R7, R0
 ShiftRightLoop:
@@ -139,7 +137,6 @@ ApplySign:
         nop
         move    R0, #0
         move    R1, #0
-        with    R0
         sub     R4
         with    R1
         sbc     R5

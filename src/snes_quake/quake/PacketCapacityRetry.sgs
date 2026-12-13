@@ -49,7 +49,6 @@ PacketCapacityBit:
 PacketCapacityVisible:
         lm      R0, (PACKET_CAPACITY_FACE)
         iwt     R1, #BSP_WORLD_FACE_COUNT
-        with    R0
         cmp     R1
         bcc     PacketCapacityFaceKnown
         nop
@@ -185,7 +184,6 @@ PacketCapacityClassified:
 PacketCapacityVertex:
         BSP_PACKET_DECODE_WORLD_INDEX
         iwt     R1, #BSP_WORLD_VERTEX_COUNT
-        with    R0
         cmp     R1
         bcc     PacketCapacityVertexKnown
         nop

@@ -1,9 +1,12 @@
 ; CPU-side renderer selection and phase-overlay lifetime management.
 
 .ifdef PLAYABLE_MAP_ID
-  .if ((PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M3_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M4_MAP_ID)) && BSP_QUAKEC_GAMEPLAY && (BSP_RENDER_SCALE = 2)
+  .if ((PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M3_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M4_MAP_ID)) && BSP_QUAKEC_GAMEPLAY && ((BSP_RENDER_SCALE = 2) || ((BSP_RENDER_SCALE = 3) && (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID)))
 PLAYABLE_LIGHTMAPPED_T4 = 1
   .endif
+.endif
+.if .defined(PLAYABLE_E1M1_FINAL_TOKEN_HOLD) && (BSP_RENDER_SCALE = 2)
+.import BrushRenderMixedReturned:far
 .endif
 
 RenderStartRenderer:
@@ -16,7 +19,16 @@ SelectorStageRendererBegin:
 :
 .endif
 .ifdef QC_HEALTH_COUNT
+  .if .defined(X3_SELECTOR_YIELD_ARMED) && BSP_RENDER_SCALE = 3
+        lda     overlap_selector_active
+        cmp     #X3_PAINTER_PRELAUNCHED
+        beq     :+
+  .endif
+        ldy     #BSP_VIEW_STAGE_BYTES-3
         jsr     QuakeCClearCollectedHealthPixels
+  .if .defined(X3_SELECTOR_YIELD_ARMED) && BSP_RENDER_SCALE = 3
+:
+  .endif
 .endif
         inc     gsu_job_counter
         lda     render_coverage_mode
@@ -33,7 +45,7 @@ RenderProductionRenderer:
         bne     @GeneralTextureCode
         lda     technique4_specialized_path
         beq     @GeneralTextureCode
-.if !((BSP_START_LARGE_PACKET && BSP_QUAKEC_GAMEPLAY && (BSP_RENDER_SCALE = 2)) || .defined(PLAYABLE_LIGHTMAPPED_T4))
+.if !((BSP_START_LARGE_PACKET && BSP_QUAKEC_GAMEPLAY && ((BSP_RENDER_SCALE = 2) || (BSP_RENDER_SCALE = 3))) || .defined(PLAYABLE_LIGHTMAPPED_T4))
         ; Other free-flight configurations retain the general renderer.
         lda     render_demo_pose
         cmp     #$FFFF
@@ -61,6 +73,9 @@ RenderProductionRenderer:
 .endif
         jsr     SyncTextureColormap
         lda     render_camera+10
+.if BSP_RENDER_SCALE = 3
+        and     #$7FFF
+.endif
         cmp     #$0100
         bcc     @Technique4WorldRenderer
         ldx     #.loword(GSU_T4_BrushTextureLightmapCode)
@@ -69,8 +84,11 @@ RenderProductionRenderer:
         ldx     #.loword(GSU_T4_TextureLightmapCode)
         jmp     RenderTextureRenderer
 @GeneralTextureCode:
-.if .defined(PLAYABLE_FLAT_BRUSH_CODE) && (BSP_RENDER_SCALE = 2)
+.if .defined(PLAYABLE_FLAT_BRUSH_CODE) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_FLAT_X3_CODE))
         lda     render_camera+10
+  .if BSP_RENDER_SCALE = 3
+        and     #$7FFF
+  .endif
         cmp     #$0100
         bcc     @GeneralCodeReady
         and     #$00FF
@@ -130,15 +148,28 @@ MsuCacheUpdateDone:
         RW_forced a8i16
 .if .defined(PLAYABLE_MAP_ID) && BSP_QUAKEC_GAMEPLAY && (BSP_RENDER_SCALE = 3)
         ; Stream resumes enter their saved GSU PC without clearing a partially drawn world.
+        ; Flat and Full draws can both leave pixels outside the admitted faces.
         lda     render_camera+10
         cmp     #BSP_TECHNIQUE_TEXTURED_LIGHTMAP
+        beq     @ClearFreshWorld
+        cmp     #RUNTIME_MENU_TECHNIQUE_FACE_COLORS
         bne     :+
+@ClearFreshWorld:
         stx     FX3_R9
         ldx     #.loword(ClearFreshX3World)
 :
 .endif
         stz     FX3_SCBR
         FX3_JOB_START FX3_SCMR_128X128_8BPP_ROM, x, set
+.ifdef X3_SELECTOR_YIELD_ARMED
+        RW_forced a16i16
+        lda     overlap_selector_active
+        cmp     #X3_PAINTER_PRELAUNCHED
+        bne     RenderTextureJoin
+        rts
+RenderTextureJoin:
+        RW_forced a8i16
+.endif
 .if .defined(PLAYABLE_SPRITE_STREAM) .or .defined(PLAYABLE_WORLD_LIGHTMAP_STREAM) .or .defined(PLAYABLE_WORLD_COORDINATE_STREAM)
         jsr     SpriteStreamJoinRenderer
 .elseif BSP_QUAKEC_GAMEPLAY && (BSP_RENDER_SCALE = 2)
@@ -177,6 +208,22 @@ QuakeCJoinRenderer:
         cmp     f:quakec_last_tick
         beq     @Wait
 .endif
+.ifdef PLAYABLE_E1M1_FINAL_TOKEN_HOLD
+        lda     render_camera+10
+        bit     #$0100
+        beq     :+
+        lda     f:GSU_DATA_BASE+GSU_BRUSH_RASTER_RETURN_OFFSET
+        cmp     #.loword(BrushRenderMixedReturned)
+        bne     :+
+        lda     f:GSU_DATA_BASE+GSU_BRUSH_TOKEN_COUNT_OFFSET
+        beq     :+
+        dec
+        cmp     f:GSU_DATA_BASE+GSU_BRUSH_TOKEN_CURSOR_OFFSET
+        bne     :+
+        jsr     WaitForFinalMixedPainter
+        bcs     @Done
+:
+.endif
         jsl     QuakeCServiceFX3
         bra     @Wait
 @Done:
@@ -184,6 +231,173 @@ QuakeCJoinRenderer:
         pla
         plp
         rts
+
+.ifdef PLAYABLE_E1M1_FINAL_TOKEN_HOLD
+.macro FINAL_MIXED_PENDING
+        lda     f:render_coverage_mode
+        ora     f:runtime_menu_open
+        ora     f:runtime_menu_release_gate
+        ora     f:playable_switch_pending
+        ora     f:quake_restart_pending
+        ora     f:quakec_fault
+        ora     f:qc_sample_actions
+        ora     f:qc_sample_weapon
+.endmacro
+
+.macro FINAL_MIXED_OR_PENDING_SLOT
+        ora     f:frame_ready
+.ifdef PLAYABLE_WEAPON_OBJ
+        ora     f:weapon_obj_menu_pending
+.endif
+        ora     f:deferred_live_input_tick
+.endmacro
+
+; Give the last mixed token one bounded wait per real painter launch.
+; A STOP still returns to the ordinary join, including internal refills.
+WaitForFinalMixedPainter:
+        RW_assume a16i16
+        lda     f:render_camera+10
+        dec
+        and     #$00FE
+        cmp     #(RUNTIME_MENU_TECHNIQUE_FACE_COLORS-1)
+        beq     :+
+        jmp     @Service
+:       lda     f:video_tick
+        tay
+        FINAL_MIXED_PENDING
+        bne     @Service
+        lda     f:render_camera+10
+        and     #$00FF
+        cmp     #BSP_TECHNIQUE_TEXTURED_LIGHTMAP
+        bne     @FlatScale
+        lda     f:active_render_scale
+        cmp     #3
+        beq     @CheckSlot
+        cmp     #2
+        bne     @ShortWait
+        jmp     @FullX2
+@FlatScale:
+        lda     f:active_render_scale
+        cmp     #2
+        bne     @ShortWait
+@CheckSlot:
+        lda     f:final_mixed_wait_used
+        FINAL_MIXED_OR_PENDING_SLOT
+        bne     @ShortWait
+        lda     #1
+        sta     f:final_mixed_wait_used
+        tya
+        ; The video epoch bounds the hold even if the painter stalls.
+        ldy     #3072
+@LongPoll:
+        ldx     FX3_R15
+        beq     @Stopped
+        cmp     f:video_tick
+        bne     @Service
+        dey
+        bne     @LongPoll
+        bra     @Service
+@ShortWait:
+        ldy     #192
+@Poll:
+        ldx     FX3_R15
+        beq     @Stopped
+        dey
+        bne     @Poll
+@Service:
+        clc
+        rts
+@Stopped:
+        sec
+        rts
+
+@FullX2:
+        lda     f:final_mixed_wait_used
+        FINAL_MIXED_OR_PENDING_SLOT
+        bne     @ShortWait
+        ; A nonzero sample still marks this launch's hold as used.
+        txa
+        sta     f:final_mixed_wait_used
+        lda     f:camera_input_buttons
+        pha
+        tya
+        clc
+        adc     #3
+        pha                             ; First forbidden video epoch.
+        tya
+        ldy     #3072
+@FullX2Poll:
+        ldx     FX3_R15
+        beq     @FullX2Stopped
+        cmp     f:video_tick
+        bne     @FullX2VBlank
+        dey
+        bne     @FullX2Poll
+@FullX2Abort:
+        pla
+        pla
+        clc
+        rts
+@FullX2Stopped:
+        pla
+        pla
+        sec
+        rts
+
+@FullX2VBlank:
+        ; A missed or third epoch leaves the hold. Keep the launch's input
+        ; sample on the stack so both allowed epochs compare against it.
+        inc
+        cmp     f:video_tick
+        bne     @FullX2Abort
+        cmp     1,s
+        beq     @FullX2Abort
+        pha
+        lda     f:camera_input_buttons
+        cmp     5,s
+        bne     @FullX2DropEpoch
+        FINAL_MIXED_PENDING
+        FINAL_MIXED_OR_PENDING_SLOT
+        bne     @FullX2DropEpoch
+        ; R15 was sampled by the poll. A repeated PC is a conservative
+        ; reason to stop waiting. The CPU has not issued another FX3 job.
+        txa
+        cmp     f:final_mixed_wait_used
+        beq     @FullX2DropEpoch
+        sta     f:final_mixed_wait_used
+        pla
+        cmp     f:video_tick
+        bne     @FullX2Abort
+        inc
+        cmp     1,s
+        bne     @FullX2Resume
+        ; The second boundary can extend the original budget once when
+        ; there is no urgent action, mouse motion or page upload in progress.
+        pha
+        lda     f:camera_input_buttons
+        and     #(JOY_L | JOY_R)
+        ora     f:qc_sample_yaw
+        ora     f:qc_sample_pitch
+        ora     f:upload_active
+        bne     @FullX2DropEpoch
+        tya
+        clc
+        adc     #1536
+        tay
+        pla
+@FullX2Resume:
+        dec
+        dey
+        bne     :+
+        jmp     @FullX2Abort
+:       jmp     @FullX2Poll
+@FullX2DropEpoch:
+        pla
+        jmp     @FullX2Abort
+
+.delmacro FINAL_MIXED_OR_PENDING_SLOT
+.delmacro FINAL_MIXED_PENDING
+.endif
 .endif
 
 EnsureBrushCode:
@@ -194,7 +408,7 @@ EnsureBrushCode:
         lda     #$0001
         sta     brush_code_valid
         ; Reloading the general overlay also restores every sparse T4 brush window.
-.if .defined(PLAYABLE_FLAT_BRUSH_CODE) && (BSP_RENDER_SCALE = 2)
+.if .defined(PLAYABLE_FLAT_BRUSH_CODE) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_FLAT_X3_CODE))
         lda     texture_renderer_code_variant
         cmp     #FLAT_BRUSH_CODE_VARIANT
         bne     :+
@@ -221,7 +435,7 @@ EnsureTechnique4RendererCode:
         RW_assume a16i16
         lda     texture_renderer_code_variant
         beq     @Install
-.if .defined(PLAYABLE_FLAT_BRUSH_CODE) && (BSP_RENDER_SCALE = 2)
+.if .defined(PLAYABLE_FLAT_BRUSH_CODE) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_FLAT_X3_CODE))
         cmp     #$0001
         beq     @Ready
         cmp     #$0002
@@ -247,6 +461,14 @@ EnsureTechnique4RendererCode:
         sta     f:TextureShadeProjectRightCall+2
         sta     f:TextureShadeProjectUpCall+2
         BSP_STATIC_COPY __GSU_T4_REPLAY_BOUNDS_CODE_RUN__, BSP_CPU_CODE_ADDRESS(__GSU_T4_REPLAY_BOUNDS_CODE_LOAD__), __GSU_T4_REPLAY_BOUNDS_CODE_SIZE__
+.if .defined(PLAYABLE_MAP_ID) && (BSP_RENDER_SCALE = 3)
+  .if (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID)
+        lda     #.loword(T4TextureCopyX3ShadedContour)
+        sta     f:TextureCopyX3ShadedContourCall+1
+        lda     #.loword(T4TextureSkyRowsCompleted)
+        sta     f:SkyMarkerReplayCompleteCall+1
+  .endif
+.endif
         BSP_STATIC_COPY __GSU_T4_REPLAY_BOUNDS_MATH_CODE_RUN__, BSP_CPU_CODE_ADDRESS(__GSU_T4_REPLAY_BOUNDS_MATH_CODE_LOAD__), __GSU_T4_REPLAY_BOUNDS_MATH_CODE_SIZE__
         BSP_STATIC_COPY __GSU_T4_REPLAY_BOUNDS_LOAD_PATCH_RUN__, BSP_CPU_CODE_ADDRESS(__GSU_T4_REPLAY_BOUNDS_LOAD_PATCH_LOAD__), __GSU_T4_REPLAY_BOUNDS_LOAD_PATCH_SIZE__
         lda     #.loword(T4PrepareReplayBounds)
@@ -289,7 +511,7 @@ EnsureTechnique4RendererCode:
 EnsureGeneralTextureRendererCode:
         RW_assume a16i16
         lda     texture_renderer_code_variant
-.if .defined(PLAYABLE_FLAT_BRUSH_CODE) && (BSP_RENDER_SCALE = 2)
+.if .defined(PLAYABLE_FLAT_BRUSH_CODE) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_FLAT_X3_CODE))
         beq     @VerifyGeneral
         cmp     #FLAT_BRUSH_CODE_VARIANT
         bne     @Restore
@@ -314,7 +536,11 @@ EnsureGeneralTextureRendererCode:
         rts
 @Restore:
         jsr     RestoreBrushPVSCode
+.ifdef PLAYABLE_E1M1_SHADED_PROJECTOR
+        lda     #.loword(T4ConvexProjectComponentCached)
+.else
         lda     #.loword(ConvexProjectComponent)
+.endif
         sta     f:TextureShadeProjectRightCall+2
         sta     f:TextureShadeProjectUpCall+2
         BSP_STATIC_COPY __GSU_T4_PROJECTION_CODE_RUN__, BSP_CPU_CODE_ADDRESS(__GSUCODE_LOAD__)+(__GSU_T4_PROJECTION_CODE_RUN__-__GSUCODE_RUN__), __GSU_T4_PROJECTION_CODE_SIZE__
@@ -328,6 +554,14 @@ EnsureGeneralTextureRendererCode:
         BSP_STATIC_COPY __GSU_T4_REPLAY_BOUNDS_LOAD_PATCH_RUN__, BSP_CPU_CODE_ADDRESS(__GSU_AUX_CODE_LOAD__)+(__GSU_T4_REPLAY_BOUNDS_LOAD_PATCH_RUN__-__GSU_AUX_CODE_RUN__), __GSU_T4_REPLAY_BOUNDS_LOAD_PATCH_SIZE__
         BSP_STATIC_COPY __GSU_T4_REPLAY_BOUNDS_MATH_CODE_RUN__, BSP_CPU_CODE_ADDRESS(__GSU_AUX_CODE_LOAD__)+(__GSU_T4_REPLAY_BOUNDS_MATH_CODE_RUN__-__GSU_AUX_CODE_RUN__), __GSU_T4_REPLAY_BOUNDS_MATH_CODE_SIZE__
         BSP_STATIC_COPY __GSU_T4_REPLAY_BOUNDS_CODE_RUN__, BSP_CPU_CODE_ADDRESS(__GSUCODE_LOAD__)+(__GSU_T4_REPLAY_BOUNDS_CODE_RUN__-__GSUCODE_RUN__), __GSU_T4_REPLAY_BOUNDS_CODE_SIZE__
+.if .defined(PLAYABLE_MAP_ID) && (BSP_RENDER_SCALE = 3)
+  .if (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID)
+        lda     #.loword(TextureCopyX3ShadedContour)
+        sta     f:TextureCopyX3ShadedContourCall+1
+        lda     #.loword(X3TextureSkyRowsCompleted)
+        sta     f:SkyMarkerReplayCompleteCall+1
+  .endif
+.endif
 .if BSP_RENDER_SCALE = 2
         lda     #.loword(WorldLightmapRasterTarget)
         sta     f:WorldLightmapRasterCall+2
@@ -361,7 +595,7 @@ EnsureGeneralTextureRendererCode:
         rts
 
 .include "fly_full/BrushPVS.s"
-.if .defined(PLAYABLE_FLAT_BRUSH_CODE) && (BSP_RENDER_SCALE = 2)
+.if .defined(PLAYABLE_FLAT_BRUSH_CODE) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_FLAT_X3_CODE))
 .include "FlatBrushCode.s"
 .endif
 RenderFlatRenderer:

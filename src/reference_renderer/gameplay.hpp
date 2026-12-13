@@ -3,6 +3,7 @@
 #include "geometry.hpp"
 #include "brushes.hpp"
 #include <optional>
+#include <span>
 
 namespace quake_bsp_reference {
 
@@ -45,6 +46,7 @@ struct GameplayActorPose
     bool visible{};
     std::uint16_t mdl_frame{};
     std::optional<unsigned> sprite_row;
+    std::uint8_t ambient_views{};
     std::uint8_t yaw{};
     std::array<std::int16_t, 3> origin_q3{};        // body coordinates, hull-origin rebased
     std::array<std::int16_t, 3> render_origin_q2{}; // exact staged native pose
@@ -68,6 +70,8 @@ struct GameplayRenderSnapshot
     std::array<std::uint16_t, 32> exit_rows{};
     std::uint8_t switched_lights{};
     std::optional<std::array<std::uint16_t, 5>> intermission_stats;
+    bool death_view{};
+    bool present_hide_weapon_obj{};
     std::uint32_t exit_pose_word{};
     std::uint16_t weapon_frame{};                 // Production live descriptor ID (idle=1).
     bool quad_tint{}, suit_tint{};
@@ -82,6 +86,7 @@ struct GameplayRenderSnapshot
     std::uint64_t sky_phase_q24{};
     std::uint32_t turbulence_phase_q24{};
     std::uint32_t alias_phase_q32{};
+    unsigned start_texture_clock{};
 };
 
 struct GameplaySound
@@ -119,6 +124,8 @@ class GameplaySession
                           std::optional<unsigned> shells = std::nullopt);
     // Native NMI: publish completed walk, latch controls/menu/mouse/look.
     void video_tick(const GameplayInput& input);
+    // Stock recording playback may admit multiple samples or none on a physical VBlank.
+    void tape_video_tick(std::span<const GameplayInput> samples);
     // Consume at most one outstanding video tick. Uses current latched input,
     // matching foreground catch-up; returns false when already caught up.
     bool service_tick();
@@ -132,6 +139,7 @@ class GameplaySession
     // per tick. The split API above permits native scheduling qualification.
     void step(const GameplayInput& input, unsigned ticks = 1);
     Json state() const;
+    std::string_view map_name() const;
     std::string_view centerprint() const;
     // Snapshot freezes mutable state; taking it consumes the new-shot view
     // override exactly once, independently from simulation tick frequency.

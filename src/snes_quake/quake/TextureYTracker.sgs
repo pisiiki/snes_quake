@@ -4,6 +4,65 @@ TEXTURE_Y_LAST = CONVEX_PREV_RIGHT
 TEXTURE_Y_STATE = CONVEX_PREV_UP
 .assert BSP_VIEW_CENTER_Y_Q7 + 6*2048 < 24576, error, "Y range became unsafe for signed deltas"
 
+.if !((BSP_RENDER_SCALE = 2) && .defined(PLAYABLE_E1M1_SHADED_PROJECTOR))
+  .if .defined(START_X3_BAKED_GENERAL) && .defined(PLAYABLE_WORLD_SCREEN_CACHE)
+; Direct straight-line triangle/quad fast path for START X3 Flat world faces
+; (preserves CBR = FlatX3MonotoneRaster and returns directly to FlatX3MonotoneRowLoopCurrentY).
+; Entry: R2 = CONVEX_RASTER_Y.
+FlatX3WorldScreenCheckY:
+        lm      R12, (CONVEX_SCREEN_COUNT)
+        from    R12
+        to      R6
+        sub     #4
+        bmi     @FlatX3CheckYMonotone
+        nop
+        bne     @FlatX3CheckYPoly
+        nop
+        lm      R1, (TEXTURE_SCREEN+2)          ; y0
+        lm      R7, (TEXTURE_SCREEN+12)         ; y1
+        from    R7
+        to      R4
+        sub     R1                              ; d0 = y1 - y0
+        beq     @FlatX3CheckYMonotone
+        nop
+        lm      R8, (TEXTURE_SCREEN+22)         ; y2
+        from    R8
+        to      R3
+        sub     R7                              ; d1 = y2 - y1
+        beq     @FlatX3CheckYMonotone
+        nop
+        from    R4
+        xor     R3
+        bpl     @FlatX3CheckYMonotone
+        nop
+        lm      R9, (TEXTURE_SCREEN+32)         ; y3
+        from    R9
+        to      R4
+        sub     R8                              ; d2 = y3 - y2
+        beq     @FlatX3CheckYMonotone
+        nop
+        from    R3
+        xor     R4
+        bpl     @FlatX3CheckYMonotone
+        nop
+        from    R1
+        sub     R9                              ; d3 = y0 - y3
+        beq     @FlatX3CheckYMonotone
+        nop
+        xor     R4
+        bmi     @FlatX3CheckYNonmonotone
+        nop
+@FlatX3CheckYMonotone:
+        move    R0, R2
+        GSU_ABSOLUTE_GOTO FlatX3MonotoneRowLoopInit
+@FlatX3CheckYPoly:
+        lm      R11, (TEXTURE_RASTER_RETURN)
+        bra     TextureYClassifyQuadEntry
+        nop
+@FlatX3CheckYNonmonotone:
+        lm      R11, (TEXTURE_RASTER_RETURN)
+        GSU_ABSOLUTE_GOTO TextureYClassifyNonmonotone
+  .endif
 TextureFinalizeProjectedY:
         ; Three cyclic edge directions cannot alternate more than twice.
         lm      R12, (CONVEX_SCREEN_COUNT)
@@ -13,6 +72,7 @@ TextureFinalizeProjectedY:
         sub     R0
         bmi     TextureYClassifyMonotone
         nop
+TextureYClassifyQuadEntry:
         ; Visit closing last->first, then every consecutive edge. A closed
         ; nonflat direction sequence has even cyclic changes; linear>=3 is
         ; equivalent to cyclic>2 regardless of its starting edge.
@@ -21,6 +81,7 @@ TextureFinalizeProjectedY:
         to      R9
         sub     #8
         movew   R3, (R9)
+  .ifdef START_X3_BAKED_GENERAL
         move    R4, #0                  ; Previous nonzero edge delta.
         move    R5, #3                  ; Third sign change proves nonmonotonicity.
 TextureYClassifyLoop:
@@ -49,11 +110,61 @@ TextureYClassifyNext:
         dec     R12
         bne     TextureYClassifyLoop
         nop
+  .else
+        ; Peel initial nonzero direction so TextureYClassifyLoop skips R4 == 0
+        ; checks and redundant direction stores on same-sign edges.
+TextureYClassifyFindDir:
+        movew   R1, (R10)
+        to      R4
+        from    R1
+        sub     R3
+        move    R3, R1
+        with    R10
+        add     #10
+        moves   R4, R4
+        bne     TextureYClassifyDirReady
+        dec     R12
+        beq     TextureYClassifyMonotone
+        nop
+        moves   R6, R6
+        beq     TextureYClassifyMonotone
+        nop
+        bra     TextureYClassifyFindDir
+        nop
+TextureYClassifyDirReady:
+        move    R5, #3                  ; Third sign change proves nonmonotonicity.
+        iwt     R13, #TextureYClassifyLoop
+TextureYClassifyLoop:
+        movew   R1, (R10)
+        to      R2
+        from    R1
+        sub     R3
+        move    R3, R1
+        beq     TextureYClassifyFlatEdge
+        inc     R10
+        from    R4
+        xor     R2
+        bpl     TextureYClassifyNext
+        nop
+        dec     R5
+        beq     TextureYClassifyNonmonotone
+        nop
+        move    R4, R2
+TextureYClassifyNext:
+        with    R10
+        add     #8
+        loop
+        inc     R10
+  .endif
 TextureYClassifyMonotone:
+  .ifdef START_X3_BAKED_GENERAL
+        GSU_ABSOLUTE_GOTO FlatX3MonotoneRaster
+  .else
         move    R0, #0
         sm      (CONVEX_PLANE), R0
         ret
         nop
+  .endif
 TextureYClassifyFlatEdge:
         ; A quad with a horizontal edge has at most three nonzero directions.
         moves   R6, R6
@@ -61,7 +172,16 @@ TextureYClassifyFlatEdge:
         nop
         bra     TextureYClassifyNext
         nop
+.endif
 TextureYClassifyNonmonotone:
+  .ifdef START_X3_BAKED_GENERAL
+        sm      (TEXTURE_RASTER_RETURN), R11
+        move    R12, #BSP_GSU_ROM3_BANK
+        iwt     R0, #.loword(TextureGeneralRasterROM)
+        from    R0
+        ljmp    R12
+        nop
+  .else
         ; Preserve the existing ROM3 owner predicate and cold walker dispatch.
         move    R4, #4
         sm      (TEXTURE_Y_STATE), R4
@@ -71,3 +191,4 @@ TextureYClassifyNonmonotone:
         from    R0
         ljmp    R12
         nop
+  .endif

@@ -7,13 +7,13 @@
 ; its extent, copy lengths and every established helper address stay fixed.
 T4TextureTailColdControllers:
 T4TextureLightmapRouteIndexReadyCold:
-        with    R0
         add     R0
         iwt     R10, #TEXTURE_STEP_S
         with    R10
         add     R0
         movew   R13, (R10)
         GSU_ABSOLUTE_GOTO T4TextureLightmapBlockRoutineReady
+        .res 1, $01 ; Unreachable; preserve 38-byte cold controller footprint.
 
 ; Only rows whose polygon walkers cross enter this cold direct-fetch path.
 ; Swap the four adjacent {left,right} words in place, then rejoin the still-
@@ -21,21 +21,7 @@ T4TextureLightmapRouteIndexReadyCold:
 T4TextureStageLightmapReverseCold:
         dec     R10
         dec     R10
-        move    R12, #4
-T4TextureStageLightmapSwapLoop:
-        movew   R0, (R10)
-        inc     R10
-        inc     R10
-        movew   R1, (R10)
-        movew   (R10), R0
-        dec     R10
-        dec     R10
-        movew   (R10), R1
-        with    R10
-        add     #4
-        dec     R12
-        bne     T4TextureStageLightmapSwapLoop
-        nop
+        TEXTURE_STAGE_SWAP_PAIRS T4TextureStageLightmapSwapLoop
         GSU_ABSOLUTE_GOTO T4TextureStageLightmapAdvance
 T4TextureTailColdControllersEnd:
 .assert T4TextureTailColdControllersEnd - T4TextureTailColdControllers = 38, error, "T4 cold controllers changed their encoded footprint"
@@ -79,7 +65,6 @@ BrushBuildStaticLinks:
 BrushStaticLoop:
         lm      R0, (BRUSH_TRANSFORM_CURSOR)
         iwt     R1, #BSP_BRUSH_VSTATIC_COUNT
-        with    R0
         cmp     R1
         bne     BrushStaticPresent
         nop
@@ -102,7 +87,6 @@ BrushStaticPresent:
         sm      (BRUSH_CURRENT_GEOMETRY_VARIANT), R0
         lm      R0, (BRUSH_TRANSFORM_CURSOR)
         iwt     R1, #BSP_BRUSH_ENTITY_SLOT_COUNT
-        with    R0
         add     R1
         sm      (BRUSH_CURRENT_SLOT), R0
 BrushStaticGeometryCall:
@@ -167,73 +151,146 @@ BrushDirectSafeGroup:
 TurbulenceSamplerHot:
 GSU_CACHE_KERNEL_BEGIN TurbulenceCachedSpan
 .assert TurbulenceSamplerHot = TurbulenceCachedSpan, error, "Shared turbulence sampler must enter its cache declaration"
-        ; R2 and R7 remain live across every ordinary sampler call.  Resolve
-        ; T's displacement first and retain only that byte in volatile R12,
-        ; leaving the caller-live sampler ABI intact.  The phase-adjusted base
-        ; points into two adjacent copies, so the 7-bit coordinate wraps with
-        ; no per-pixel phase addition.
-        move    R1, R5
-  .repeat BSP_TURBULENCE_COORD_FRACTION_BITS
-        with    R1
-        lsr
-  .endrepeat
-        move    R4, #(BSP_TURBULENCE_CYCLE-1)
-        with    R1
+.assert BSP_TURBULENCE_COORD_FRACTION_BITS = 4, error, "Optimized turbulence shifts require Q4 coordinates"
+.assert BSP_TURBULENCE_CYCLE = 128, error, "Optimized turbulence warp mask requires 128-entry cycle"
+.assert BSP_TURBULENCE_TEXTURE_SIZE = 64, error, "Optimized turbulence texture indexing requires 64x64"
+TurbulenceSamplerInner:
+.ifdef PLAYABLE_MAP_ID
+        ; Playable builds only execute Technique 4 (TEXTURE_RENDER_MODE = 1)
+        ; for turbulent surfaces. Mark presence once per block and run all
+        ; pixels (0..7) in a zero-RAM-load/store register-resident loop.
+        iwt     R4, #GSU_TURBULENCE_PRESENT_OFFSET
+        from    R4
+        stw     (R4)
+TurbulenceLightmapLoadRegs:
+        lm      R2, (TEXTURE_PLOT_Y)
+        lm      R3, (TEXTURE_SPAN_X)
+        iwt     R8, #GSU_TEXTURE_COORD_MAP_OFFSET
+        with    R8
+        add     R3
+        lm      R7, (TEXTURE_SPAN_END_X)
+        lm      R9, (TEXTURE_SIGN_S)
+        lm      R11, (TEXTURE_ROM_ADDRESS)
+        lm      R13, (GSU_TURBULENCE_TABLE_BASE_OFFSET)
+TurbulenceFastPixelLoop:
+        ibt     R4, #(BSP_TURBULENCE_CYCLE-1)
+        from    R5
+        add     R5
+        add     R0
+        add     R0
+        add     R0
+        hib
+        to      R12
+        and     R4
+        from    R6
+        add     R6
+        add     R0
+        add     R0
+        add     R0
+        hib
+        and     R4
+        to      R1
+        add     R13
+        from    R12
+        to      R4
+        add     R13
+        moveb   R0, (R1)
+        moveb   R12, (R4)
+        add     R5
+        add     R0
+        add     R0
+        add     R0
+        add     R0
+        hib
+        ibt     R1, #(BSP_TURBULENCE_TEXTURE_SIZE-1)
+        to      R5
+        and     R1
+        from    R6
+        add     R12
+        iwt     R1, #$03F0
+        and     R1
+        add     R0
+        add     R0
+        add     R5
+        to      R14                     ; gsu-lint: allow-r14-rom-buffer
+        add     R11
+        ; Hide 5-cycle ROM fetch latency behind screen-X load + pointer bump.
+        moveb   R1, (R8)
+        inc     R8
+        getb
+        color
+        plot
+        from    R3
+        cmp     R7
+        bne     TurbulenceFastContinue
+        inc     R3
+        GSU_ABSOLUTE_GOTO TextureLightmapSpanDone
+TurbulenceFastContinue:
+        movew   R5, (R10)
+        inc     R10
+        inc     R10
+        movew   R6, (R10)
+        inc     R10
+        from    R3
+        cmp     R9
+        bne     TurbulenceFastPixelLoop
+        inc     R10
+        sm      (TEXTURE_SPAN_X), R3
+        move    R0, R3
+.else
+        ; R2, R3, R7, R8, R9, R10, R11, and R13 remain untouched for albedo
+        ; callers. Load the phase-adjusted warp base once and fetch both
+        ; zero-extended warp bytes using 4-bit left shifts + HIB.
+        ibt     R4, #(BSP_TURBULENCE_CYCLE-1)
+        from    R5
+        add     R5
+        add     R0
+        add     R0
+        add     R0
+        hib
+        to      R12
+        and     R4
+        from    R6
+        add     R6
+        add     R0
+        add     R0
+        add     R0
+        hib
         and     R4
         lm      R4, (GSU_TURBULENCE_TABLE_BASE_OFFSET)
+        to      R1
+        add     R4
         with    R4
-        add     R1
-        move    R12, #0
+        add     R12
+        moveb   R0, (R1)
         moveb   R12, (R4)
 
-        ; Resolve S's displacement second. Reloading the phase-adjusted base is
-        ; cheaper than spilling a caller-live register and preserves every
-        ; direct lightmap, distance, and albedo span ABI.
-        move    R1, R6
-  .repeat BSP_TURBULENCE_COORD_FRACTION_BITS
-        with    R1
-        lsr
-  .endrepeat
-        move    R4, #(BSP_TURBULENCE_CYCLE-1)
-        with    R1
-        and     R4
-        lm      R4, (GSU_TURBULENCE_TABLE_BASE_OFFSET)
-        with    R4
-        add     R1
-        move    R0, #0
-        moveb   R0, (R4)
-        with    R5
+        ; S_final = ((R5 + warp_S) >> 4) & 63.
+        add     R5
         add     R0
-  .repeat BSP_TURBULENCE_COORD_FRACTION_BITS
-        with    R5
-        lsr
-  .endrepeat
-        move    R1, #(BSP_TURBULENCE_TEXTURE_SIZE-1)
-        with    R5
+        add     R0
+        add     R0
+        add     R0
+        hib
+        ibt     R1, #(BSP_TURBULENCE_TEXTURE_SIZE-1)
+        to      R5
         and     R1
 
-        with    R6
+        ; T_final = (((R6 + warp_T) >> 4) & 63) * 64 = ((R6 + warp_T) & $03F0) << 2.
+        from    R6
         add     R12
-  .repeat BSP_TURBULENCE_COORD_FRACTION_BITS
-        with    R6
-        lsr
-  .endrepeat
-        with    R6
+        iwt     R1, #$03F0
         and     R1
-        move    R1, #BSP_TURBULENCE_TEXTURE_SIZE
-        with    R6
-        umult   R1
-        with    R6
+        add     R0
+        add     R0
         add     R5
         lm      R4, (TEXTURE_ROM_ADDRESS)
-        with    R4
-        add     R6
-        GSU_SET_ROM_BUFFER_ADDRESS R4
-        to      R0
-        getb
-
+        to      R14                     ; gsu-lint: allow-r14-rom-buffer
+        add     R4
+        ; Hide ROM buffer refill behind exit load and present-flag address setup.
         lm      R12, (TEXTURE_TURBULENCE_EXIT)
         iwt     R4, #GSU_TURBULENCE_PRESENT_OFFSET
+        getb
         from    R12
         jmp     R12
         ; Store R12's nonzero return address while the sampled color stays in
@@ -244,14 +301,14 @@ TurbulenceAlbedoReturnHot:
         nop
 
 ; The direct technique-4/distance route has the same register-fed span ABI as
-; TextureLightmapSkyPlotReady. Keep its PLOT and in-block continuation beside
-; the sampler so every liquid pixel reuses the resident instruction lines.
-; The sampler still dispatches through TEXTURE_TURBULENCE_EXIT: albedo and any
-; caller-specific exit retain their original ownership and continuation.
+; TextureLightmapSkyPlotReady. Keep its PLOT, in-block continuation, and
+; interior 8-pixel buffered coordinate builder inside the same cache window so
+; liquid spans stay resident without hitting uncached TextureBuildCoordinateLoop
+; or unused lightmap preparation.
 TurbulenceLightmapPlot:
         color
-        lm      R0, (TEXTURE_SPAN_X)
         iwt     R8, #GSU_TEXTURE_COORD_MAP_OFFSET
+        lm      R0, (TEXTURE_SPAN_X)
         with    R8
         add     R0
         moveb   R1, (R8)
@@ -272,20 +329,95 @@ TurbulenceLightmapContinue:
         iwt     R8, #TEXTURE_SPAN_X
         lm      R1, (TEXTURE_SIGN_S)
         cmp     R1
-        beq     TurbulenceLightmapCheckBlock
+        bne     TurbulenceSamplerInner
         ; Publish logical X in the same boundary-test delay slot as T4.
         stw     (R8)
-TurbulenceLightmapDispatch:
-        jmp     R13
-        nop
+.endif
 TurbulenceLightmapCheckBlock:
         sm      (TEXTURE_SPAN_S), R5
         sm      (TEXTURE_SPAN_T), R6
+        to      R4
+        add     #8
+        lm      R1, (TEXTURE_SPAN_END_X)
+        from    R4
+        sub     R1
+        bpl     TurbulenceLightmapBlockFallback
+        nop
+        lm      R10, (GSU_TEXTURE_ENDPOINT_READ_PTR_OFFSET)
+        moves   R10, R10
+        beq     TurbulenceLightmapBlockFallback
+        nop
+        ; Strictly nonfinal 8-pixel buffered turbulent block: run the exact
+        ; lmult-$2000 coordinate DDA inside TurbulenceCachedSpan's cache window.
+        sm      (TEXTURE_SIGN_S), R4
+        movew   R11, (R10)
+        inc     R10
+        inc     R10
+        movew   R0, (R10)
+        inc     R10
+        inc     R10
+        sm      (GSU_TEXTURE_ENDPOINT_READ_PTR_OFFSET), R10
+        sub     R6
+        iwt     R6, #$2000
+        to      R8
+        lmult
+        move    R3, R4
+        move    R2, R8
+        from    R11
+        sub     R5
+        to      R7
+        lmult
+        move    R9, R4
+        lm      R6, (TEXTURE_SPAN_T)
+        move    R1, R7
+        ibt     R12, #8
+        iwt     R10, #GSU_TEXTURE_BLOCK_COORDS_OFFSET+4
+        iwt     R13, #TurbulenceCoordLoop
+TurbulenceCoordLoop:
+        with    R1
+        add     R9
+        with    R5
+        adc     R7
+        movew   (R10), R5
+        inc     R10
+        inc     R10
+        with    R2
+        add     R3
+        with    R6
+        adc     R8
+        movew   (R10), R6
+        inc     R10
+        inc     R10
+        loop
+        nop
+        lm      R5, (TEXTURE_SPAN_S)
+        lm      R6, (TEXTURE_SPAN_T)
+        iwt     R10, #GSU_TEXTURE_BLOCK_COORDS_OFFSET+4
+.ifdef PLAYABLE_MAP_ID
+        GSU_ABSOLUTE_GOTO TurbulenceLightmapLoadRegs
+.else
+        GSU_ABSOLUTE_GOTO TurbulenceSamplerInner
+.endif
+TurbulenceLightmapBlockFallback:
         GSU_ABSOLUTE_GOTO TextureLightmapBlockSetup
 GSU_CACHE_KERNEL_END TurbulenceCachedSpan
 
 .assert .loword(TurbulenceCachedSpan) = $3E80, lderror, "Relocated turbulence cache entry moved"
-.assert .loword(*) = $3F20, lderror, "Relocated turbulence cache footprint changed"
+.assert (* - TurbulenceCachedSpan) <= GSU_CACHE_BYTES, error, "Turbulence cached span exceeds one 512B cache window"
+
+; Reuse only private state published by a preceding cached block in this
+; same invariant span. First blocks and per-block proofs retain every guard.
+; R4/R7/R8/R9/R11/R13 remain the exact unconsumed signed-DDA ABI.
+BrushCachedSpanContinueOrAdmit:
+        lm      R0, (BRUSH_ARBITER_BLOCK_PROOF)
+        moves   R0, R0
+        bpl     BrushCachedSpanAdmit
+        nop
+        iwt     R0, #BrushCachedSpan
+        GSU_ABSOLUTE_GOTO BrushCachedBuildCoordinateBlockRegisters
+BrushCachedSpanFallback:
+        iwt     R0, #BrushArbiterSpanCoordinateCursor
+        GSU_ABSOLUTE_GOTO TextureBuildCoordinateBlockRegisters
 
 ; Admit ordinary T4 interiors or exact missing maps on first or variable blocks.
 ; R4/R7/R8/R9/R11/R13 carry the pending signed DDA and remain untouched.
@@ -293,50 +425,44 @@ GSU_CACHE_KERNEL_END TurbulenceCachedSpan
 BrushCachedSpanAdmit:
         lm      R0, (TEXTURE_RENDER_MODE)
         dec     R0
-        beq     BrushCachedSpanModeReady
+        bne     BrushCachedSpanFallback
         nop
-        GSU_ABSOLUTE_GOTO BrushCachedSpanFallback
-BrushCachedSpanModeReady:
         lm      R0, (TEXTURE_WRAP_FLAGS)
         moves   R0, R0
-        bpl     BrushCachedSpanOrdinary
+        bmi     BrushCachedSpanFallback
         nop
-        GSU_ABSOLUTE_GOTO BrushCachedSpanFallback
-BrushCachedSpanOrdinary:
         lm      R0, (LIGHTMAP_BLOCK_FAST)
         moves   R0, R0
         bmi     BrushCachedSpanInterior
         nop
-BrushCachedSpanMissingDispatch:
-        GSU_ABSOLUTE_GOTO BrushCachedSpanMissingAdmission
-.assert * - BrushCachedSpanMissingDispatch = 4, error, "Brush missing-map admission displaced existing routes"
+        bne     BrushCachedSpanFallback
+        nop
+        lm      R0, (LIGHTMAP_ROM_BANK)
+        moves   R0, R0
+        bpl     BrushCachedSpanFallback
+        nop
 BrushCachedSpanInterior:
         lm      R0, (TEXTURE_SAMPLE_ROUTINE)
         iwt     R1, #TextureSampleAbsolutePowerOfTwoSingleBankRegisters
-        with    R0
         cmp     R1
-        beq     BrushCachedSpanSamplerReady
+        bne     BrushCachedSpanFallback
         nop
-        GSU_ABSOLUTE_GOTO BrushCachedSpanFallback
-BrushCachedSpanSamplerReady:
         lm      R0, (BRUSH_ARBITER_DEPTH_ROUTINE)
-        iwt     R1, #BrushArbiterDepthConstant
-        with    R0
-        cmp     R1
-        beq     BrushCachedSpanConstantSelected
-        nop
-        iwt     R1, #BrushArbiterDepthBuffered
-        with    R0
-        cmp     R1
-        beq     BrushCachedSpanBufferedSelected
-        nop
-        GSU_ABSOLUTE_GOTO BrushCachedSpanUnitRiseAdmission
-BrushCachedSpanConstantSelected:
         iwt     R2, #BrushCachedDepthConstant
-        bra     BrushCachedSpanDepthSelected
+        iwt     R1, #BrushArbiterDepthConstant
+        cmp     R1
+        beq     BrushCachedSpanDepthSelected
         nop
-BrushCachedSpanBufferedSelected:
         iwt     R2, #BrushCachedDepthBuffered
+        iwt     R1, #BrushArbiterDepthBuffered
+        cmp     R1
+        beq     BrushCachedSpanDepthSelected
+        nop
+        iwt     R2, #BrushCachedDepthUnitRise
+        iwt     R1, #BrushArbiterDepthUnitRise
+        cmp     R1
+        bne     BrushCachedSpanFallback
+        nop
 BrushCachedSpanDepthSelected:
         ; All four original row continuations have the same two-byte stride.
         ; Validate the published pointer before translating its private copy.
@@ -344,20 +470,23 @@ BrushCachedSpanDepthSelected:
         iwt     R3, #TextureSamplePowerOfTwoRowShift3
         with    R1
         sub     R3
-        move    R0, R1
-        with    R0
+        from    R1
         and     #1
         bne     BrushCachedSpanFallback
         nop
-        move    R3, #7
-        with    R1
-        cmp     R3
+        from    R1
+        sub     #7
         bcs     BrushCachedSpanFallback
         nop
-BrushCachedSpanRowDispatch:
-        GSU_ABSOLUTE_GOTO BrushCachedSpanSelectRow
+        iwt     R3, #BrushCachedRowShift3
+        lm      R0, (LIGHTMAP_BLOCK_FAST)
+        moves   R0, R0
+        bmi     BrushCachedSpanRowReady
         nop
-.assert * - BrushCachedSpanRowDispatch = 5, error, "Brush row dispatch displaced private-state publication"
+        iwt     R3, #BrushCachedMissingRowShift3
+BrushCachedSpanRowReady:
+        with    R1
+        add     R3
 BrushCachedSpanPublish:
         ; Private state is published only after every admission guard passed.
         sm      (BRUSH_ARBITER_CACHED_ROW_SHIFT), R1
@@ -368,10 +497,6 @@ BrushCachedSpanPublish:
 .else
         GSU_ABSOLUTE_GOTO BrushCachedBuildCoordinateBlockRegisters
 .endif
-BrushCachedSpanFallback:
-        iwt     R0, #BrushArbiterSpanCoordinateCursor
-        GSU_ABSOLUTE_GOTO TextureBuildCoordinateBlockRegisters
-
 ; Disjoint brush spans bypass the world row replay's cache restore. Their edge
 ; and material preparation can leave another window resident. Restore once
 ; before projective sampling; the shared block loop then keeps that window.
@@ -381,61 +506,6 @@ BrushArbiterPrimeDisjointLightmap:
         iwt     R11, #BrushArbiterSpanNoDepthAnchor
         GSU_ABSOLUTE_GOTO TexturePrimeLightmapCache
 .assert * - BrushArbiterPrimeDisjointLightmap = 7, error, "Disjoint lightmap cache restore changed its bounded footprint"
-
-; Only FAST zero selects the ordinary checked sampler's missing-map route.
-; Positive prepared-cell modes retain their original fallback even if their
-; bank word is negative. The dispatch above preserves FAST's zero flag.
-BrushCachedSpanMissingAdmission:
-        bne     BrushCachedSpanFallback
-        nop
-        lm      R0, (LIGHTMAP_ROM_BANK)
-        moves   R0, R0
-        bmi     BrushCachedSpanInterior
-        nop
-        GSU_ABSOLUTE_GOTO BrushCachedSpanFallback
-
-; Select the shader once per admitted block. Both row-shift families use the
-; same validated two-byte offsets; ordinary pixels keep their original body.
-; R2 retains the depth route and the pending DDA registers stay untouched.
-BrushCachedSpanSelectRow:
-        lm      R0, (LIGHTMAP_BLOCK_FAST)
-        moves   R0, R0
-        bmi     BrushCachedSpanInteriorRow
-        nop
-        iwt     R3, #BrushCachedMissingRowShift3
-        bra     BrushCachedSpanRowReady
-        nop
-BrushCachedSpanInteriorRow:
-        iwt     R3, #BrushCachedRowShift3
-BrushCachedSpanRowReady:
-        with    R1
-        add     R3
-        GSU_ABSOLUTE_GOTO BrushCachedSpanPublish
-
-; Keep all established admission/publish/fallback anchors fixed. Only a
-; failed constant/buffered selection visits this final exact depth route.
-BrushCachedSpanUnitRiseAdmission:
-        iwt     R1, #BrushArbiterDepthUnitRise
-        with    R0
-        cmp     R1
-        bne     BrushCachedSpanFallback
-        nop
-        iwt     R2, #BrushCachedDepthUnitRise
-        GSU_ABSOLUTE_GOTO BrushCachedSpanDepthSelected
-.assert * - BrushCachedSpanUnitRiseAdmission = 16, error, "Unit-rise admission exceeds the cold tail contract"
-
-; Reuse only private state published by a preceding cached block in this
-; same invariant span. First blocks and per-block proofs retain every guard.
-; R4/R7/R8/R9/R11/R13 remain the exact unconsumed signed-DDA ABI.
-BrushCachedSpanContinueOrAdmit:
-        lm      R0, (BRUSH_ARBITER_BLOCK_PROOF)
-        moves   R0, R0
-        bmi     BrushCachedSpanContinueReady
-        nop
-        GSU_ABSOLUTE_GOTO BrushCachedSpanAdmit
-BrushCachedSpanContinueReady:
-        iwt     R0, #BrushCachedSpan
-        GSU_ABSOLUTE_GOTO BrushCachedBuildCoordinateBlockRegisters
 
 .assert * - __GSU_TEXTURE_TAIL_CODE_RUN__ <= GSU_TEXTURE_TAIL_CODE_CAPACITY, error, "Shared tail admission exceeds hidden scanlines"
 
@@ -460,7 +530,6 @@ BrushCachedJumpR12:
         nop
 BrushCachedDepthReady:
         move    R0, R13
-        with    R0
         add     R0
         iwt     R2, #GSU_BRUSH_ARBITER_WINNER_ROW_OFFSET
         with    R2
@@ -484,23 +553,29 @@ BrushCachedDepthTie:
         nop
         GSU_ABSOLUTE_GOTO BrushCachedAdvance
 BrushCachedWinner:
-        movew   (R10), R5
-        lm      R0, (BRUSH_ARB_CANDIDATE_CURSOR)
-        movew   (R2), R0
-        lm      R0, (TEXTURE_ROM_BANK)
-        romb
+        ; Batch all RAM loads before the two movew stores and hide movew (R10), R5
+        ; behind 11 cycles of S-mask/shift ALU so neither RAM write stalls reads.
+        lm      R4, (BRUSH_ARB_CANDIDATE_CURSOR)
         lm      R8, (TEXTURE_SPAN_S)
         lm      R9, (TEXTURE_SPAN_T)
+        lm      R0, (TEXTURE_ROM_BANK)
+        romb
+.ifdef PLAYABLE_RECTANGULAR_POT_SAMPLER
+        lm      R1, (TEXTURE_WRAP_MASK_S)
+        lm      R3, (TEXTURE_SPAN_SHADE_Q8)
+.else
+        lm      R1, (TEXTURE_SPAN_SHADE_Q8)
+  .repeat 3
+        nop
+  .endrepeat
+.endif
+        lm      R12, (BRUSH_ARBITER_CACHED_ROW_SHIFT)
+        movew   (R10), R5
         move    R5, R8
         move    R6, R9
 
         ; Exact power-of-two, single-bank sampler. The private row continuation
         ; changes neither the per-face router nor its caller-visible state.
-.if .defined(PLAYABLE_RECTANGULAR_POT_SAMPLER) && (BSP_RENDER_SCALE = 2)
-        lm      R1, (TEXTURE_WRAP_MASK_S)
-.else
-        lm      R1, (TEXTURE_SPAN_SHADE_Q8)
-.endif
         from    R5
         and     R1
         ; Both private row routes consume R5; raw lightmap S stays in R8.
@@ -509,21 +584,15 @@ BrushCachedWinner:
   .endrepeat
         to      R5
         lsr
-.if .defined(PLAYABLE_RECTANGULAR_POT_SAMPLER) && (BSP_RENDER_SCALE = 2)
-        lm      R1, (TEXTURE_SPAN_SHADE_Q8)
-.endif
+        movew   (R2), R4
         with    R6
+.ifdef PLAYABLE_RECTANGULAR_POT_SAMPLER
+        and     R3
+.else
         and     R1
-        lm      R12, (BRUSH_ARBITER_CACHED_ROW_SHIFT)
+.endif
         jmp     R12
         with    R6
-.if .defined(PLAYABLE_RECTANGULAR_POT_SAMPLER) && (BSP_RENDER_SCALE = 2)
-        ; The second mask load occupies the old three-byte padding.
-.else
-  .repeat 3
-        nop
-  .endrepeat
-.endif
 BrushCachedRowShift3:
         add     R6
         with    R6
@@ -674,12 +743,10 @@ BrushCachedMap:
 BrushCachedAdvance:
         move    R0, R13
         move    R1, R7
-        with    R0
         cmp     R1
         beq     BrushCachedDone
         inc     R0
         move    R13, R0
-        sm      (TEXTURE_SPAN_X), R0
         lm      R10, (TEXTURE_COORD_PTR)
         movew   R5, (R10)
         inc     R10
@@ -687,18 +754,17 @@ BrushCachedAdvance:
         movew   R6, (R10)
         inc     R10
         inc     R10
+        lm      R1, (TEXTURE_BLOCK_END_X)
+        sm      (TEXTURE_SPAN_X), R0
         sm      (TEXTURE_COORD_PTR), R10
         sm      (TEXTURE_SPAN_S), R5
         sm      (TEXTURE_SPAN_T), R6
-        lm      R1, (TEXTURE_BLOCK_END_X)
-        with    R0
         cmp     R1
         beq     BrushCachedAtBlockEnd
         nop
         GSU_ABSOLUTE_GOTO BrushCachedPixel
 BrushCachedAtBlockEnd:
         move    R1, R7
-        with    R0
         cmp     R1
         bne     BrushCachedBuildNextBlock
         nop
@@ -709,7 +775,6 @@ BrushCachedDone:
         lm      R11, (BRUSH_ARBITER_SPAN_RETURN)
         ret
         nop
-        nop                             ; Unreachable: retain all following private entries.
 BrushCachedDepthConstant:
         lm      R5, (TEXTURE_BASE_DEPTH)
         GSU_ABSOLUTE_GOTO BrushCachedDepthReady
@@ -794,6 +859,7 @@ BrushCachedBuildCoordinateTReady:
         inc     R10
         inc     R10
         GSU_ABSOLUTE_GOTO BrushCachedBuildCoordinateDone
+        .res 6, $01 ; Unreachable; preserve BrushCachedDepthUnitRise ($8BCE).
 ; The unchanged unsigned screen comparison and16-bit INC match the generic
 ; +1-depth controller, including negative raw bounds and FFFF depth wrap.
 BrushCachedDepthUnitRise:

@@ -138,14 +138,17 @@ class Workspace:
     def shared_tools(self) -> Path:
         return self.path("tools", "commands", "shared")
 
-    @property
-    def quake_example(self) -> Path:
-        """Application staging is independent of the owning source checkout."""
-        configured = os.environ.get("SNES_QUAKE_EXAMPLE")
+    def resolve_quake_example(self, configured: Path | str | None) -> Path:
+        """Resolve an example override within this source checkout."""
         path = Path(configured).resolve() if configured else self.path("src", "snes_quake")
         if not path.is_relative_to(self.root):
             raise WorkspaceError("SNES_QUAKE_EXAMPLE must stay inside its workspace")
         return path
+
+    @property
+    def quake_example(self) -> Path:
+        """Application staging is independent of the owning source checkout."""
+        return self.resolve_quake_example(os.environ.get("SNES_QUAKE_EXAMPLE"))
 
     @property
     def quake_tools(self) -> Path:

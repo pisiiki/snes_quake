@@ -31,6 +31,11 @@ SwitchedGridSeeks:
         .repeat 64, mask
         .dword SWITCHED_GRID_SEEK + 2 * mask * SWITCHED_LIGHT_STRIDE
         .endrepeat
+.ifdef SWITCHED_FLAT_PATCH_BYTES
+SwitchedFlatPatch:
+        .incbin "Data/QuakeBSPFluorescentFlat.bin"
+        .assert * - SwitchedFlatPatch = SWITCHED_FLAT_PATCH_BYTES, error, "Flat patch size changed"
+.endif
 
 .segment "CODE"
 SwitchedStageFlat:
@@ -46,6 +51,44 @@ SwitchedStageFlat:
         inc
         cmp     switched_flat_valid
         beq     @Done
+.ifdef SWITCHED_FLAT_PATCH_BYTES
+        ; Only a known Flat table differing in the fluorescent bit can
+        ; be updated in place. All other changes use the checked read.
+        ldx     switched_flat_valid
+        beq     @Read
+        dex
+        txa
+        eor     switched_render_mask
+        cmp     #32
+        bne     @Reload
+        phb
+        pea     ^SwitchedFlatPatch * $0101
+        plb
+        plb
+        ldy     #0
+@Toggle:
+        lda     a:.loword(SwitchedFlatPatch),y
+        and     #$00FF
+        asl
+        tax
+        lda     f:GSU_DATA_BASE+GSU_LIGHTMAP_CACHE_OFFSET,x
+        eor     a:.loword(SwitchedFlatPatch+1),y
+        sta     f:GSU_DATA_BASE+GSU_LIGHTMAP_CACHE_OFFSET,x
+        iny
+        iny
+        iny
+        cpy     #SWITCHED_FLAT_PATCH_BYTES
+        bcc     @Toggle
+        plb
+        lda     switched_render_mask
+        inc
+        sta     switched_flat_valid
+        rts
+@Reload:
+        lda     switched_render_mask
+        inc
+@Read:
+.endif
         sta     switched_flat_valid
         dec
         xba
@@ -82,6 +125,9 @@ SwitchedGridFill:
         lda     #.loword(SwitchedGridResident)
         rts
 @Stream:
+        lda     f:SWITCHED_GRID_DIRECTORY+4,x
+        bit     #$0080                  ; Every nonresident variant is fully dark.
+        bne     SwitchedGridFillDark
         lda     f:SWITCHED_GRID_DIRECTORY,x
         tay
         lda     switched_render_mask
@@ -120,6 +166,32 @@ SwitchedBadRequest:
         RW_forced a8i16
         lda     #10
         jmp     PlayableArchiveFatal
+
+SwitchedGridFillDark:
+        RW_assume a16i16
+        ldx     FX3_R10
+        lda     FX3_R12
+        lsr
+        tay
+        bcc     @Pairs
+        RW      a8
+        lda     #$ff
+        sta     f:GSU_DATA_BASE,x
+        inx
+        RW      a16
+@Pairs:
+        cpy     #0
+        beq     @Done
+        lda     #$ffff
+@Loop:
+        sta     f:GSU_DATA_BASE,x
+        inx
+        inx
+        dey
+        bne     @Loop
+@Done:
+        lda     #.loword(SwitchedGridResume)
+        rts
 
 ; Archive ownership, MMIO checks and seek stay in the module CPU bank.
 .pushseg

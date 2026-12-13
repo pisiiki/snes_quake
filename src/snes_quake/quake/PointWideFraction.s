@@ -1,6 +1,8 @@
-; A point split with a nonzero denominator high word can reuse an exact
-; quotient. Both full operands must match before the division is bypassed.
+; Both full operands must match before the division can be bypassed.
+; Tagged values retain the high four quotient bits for strict world splits.
 POINT_WIDE_FRACTION_SLOTS = 64
+POINT_WIDE_PREFIX_TAG = $8000
+POINT_WIDE_PREFIX_BITS = $0F00
 .pushseg
 .segment "PLAYABLE_STREAM_CACHE"
 PointWideFractionDenHigh: .res 2 * POINT_WIDE_FRACTION_SLOTS
@@ -52,17 +54,6 @@ PointWideFractionLookup:
         clc
         rtl
 
-PointWideFractionPublish:
-        RW_assume a16i16
-        ldx     z:w_cache_slot
-        sta     f:PointWideFractionValue,x
-        lda     z:w_denominator_high
-        sta     f:PointWideFractionDenHigh,x
-        ldx     #0
-        lda     z:w_fraction
-        clc
-        rtl
-
 PointWideFractionInit:
         RW_assume a16i16
         pha
@@ -76,5 +67,187 @@ PointWideFractionInit:
         plx
         pla
         rtl
-.assert * - PointWideFractionLookup <= $80, error, "Wide fraction code exceeds the CPU tail"
+
+PointWideFractionPublish:
+        RW_assume a16i16
+        ldx     z:w_cache_slot
+        sta     f:PointWideFractionValue,x
+        lda     z:w_denominator_high
+        sta     f:PointWideFractionDenHigh,x
+        ldx     #0
+        lda     z:w_fraction
+        clc
+        rtl
+
+; Same unsigned restoring digit as the stock wide trace divider. A holds
+; the high remainder, w_numerator holds the low word, and Y is scratch.
+.macro POINT_WIDE_RESTORE_DIGITS digit
+digit:
+        asl     z:w_numerator
+        rol
+        bcs     :+
+        cmp     z:w_denominator_high
+        bcc     :+++
+        bne     :+
+        tay
+        lda     z:w_numerator
+        cmp     z:w_denominator
+        bcs     :++
+        tya
+        bra     :+++
+:       tay
+        lda     z:w_numerator
+        sec
+:       sbc     z:w_denominator
+        sta     z:w_numerator
+        tya
+        sbc     z:w_denominator_high
+        sec
+:       rol     z:w_fraction
+        dex
+        bne     digit
+.endmacro
+
+; When den_high < $8000 and 0 <= rem < den, 2*rem < 2^32 so ROL never sets
+; carry, and every accepted subtraction leaves C = 1 automatically.
+.macro POINT_WIDE_FAST_DIGIT
+        .local @Sub, @DoSub, @Next
+        asl     z:w_numerator
+        rol
+        cmp     z:w_denominator_high
+        bcc     @Next
+        bne     @Sub
+        tay
+        lda     z:w_numerator
+        cmp     z:w_denominator
+        bcs     @DoSub
+        tya
+        bra     @Next
+@Sub:   tay
+        lda     z:w_numerator
+        sec
+@DoSub: sbc     z:w_denominator
+        sta     z:w_numerator
+        tya
+        sbc     z:w_denominator_high
+@Next:  rol     z:w_fraction
+.endmacro
+
+; A8 holds the known four bits. Equal high bytes can include an exact
+; interval boundary, so only a different high byte admits a strict child.
+.macro POINT_WIDE_TEST_PREFIX strict, unresolved
+        cmp     z:w_lo+1
+        bcc     strict
+        cmp     z:w_hi+1
+        beq     unresolved
+        bcs     strict
+.endmacro
+
+; Called on a cache miss (C clear) or tagged hit (C set). The original
+; split JSR return is beneath this JSL's three-byte stack frame.
+PointWideFractionResolve:
+        RW_assume a16i16
+        bcc     @Miss
+        lda     4,s
+        cmp     #.loword(PointWideSplitReturn-1)
+        beq     @TaggedSplit
+        cmp     #.loword(WalkWideSplitReturn-1)
+        bne     @Exact
+@TaggedSplit:
+        RW      a8
+        lda     z:w_fraction+1
+        and     #.hibyte(POINT_WIDE_PREFIX_BITS)
+        POINT_WIDE_TEST_PREFIX @TaggedStrict, @TaggedOverlap
+@TaggedOverlap:
+        RW      a16
+@Exact:
+        stz     z:w_fraction
+        phy
+        lda     z:w_denominator_high
+        bmi     @ExactSlow
+        lda     z:w_numerator_high
+        jsr     PointWideFast4
+        bra     @FastRemaining
+@ExactSlow:
+        ldx     #12
+        lda     z:w_numerator_high
+        brl     @Remaining
+@TaggedStrict:
+        RW_assume a8i16
+        RW      a16
+        lda     z:w_fraction
+        and     #POINT_WIDE_PREFIX_BITS
+        sta     z:w_fraction
+        ldx     #0
+        clc
+        rtl
+@Miss:
+        lda     4,s
+        cmp     #.loword(PointWideSplitReturn-1)
+        beq     @MissSplit
+        cmp     #.loword(WalkWideSplitReturn-1)
+        bne     @Exact
+@MissSplit:
+        phy
+        lda     z:w_denominator_high
+        bmi     @MissSplitSlow
+        lda     z:w_numerator_high
+        jsr     PointWideFast4
+        tay
+        RW      a8
+        lda     z:w_fraction
+        cmp     z:w_lo+1
+        bcc     @GoPublishStrict
+        cmp     z:w_hi+1
+        beq     @FastFullOverlap
+        bcc     @FastFullOverlap
+@GoPublishStrict:
+        brl     @PublishStrict
+@FastFullOverlap:
+        RW      a16
+        tya
+@FastRemaining:
+        jsr     PointWideFast4
+        jsr     PointWideFast4
+        sta     z:w_numerator_high
+        ply
+        lda     z:w_fraction
+        jmp     .loword(PointWideFractionPublish)
+@MissSplitSlow:
+        ldx     #4
+        lda     z:w_numerator_high
+        POINT_WIDE_RESTORE_DIGITS @FirstFour
+        tay
+        RW      a8
+        lda     z:w_fraction
+        POINT_WIDE_TEST_PREFIX @PublishStrict, @FullOverlap
+@FullOverlap:
+        RW      a16
+        tya
+        ldx     #8
+        POINT_WIDE_RESTORE_DIGITS @Remaining
+        sta     z:w_numerator_high
+        ply
+        lda     z:w_fraction
+        jmp     .loword(PointWideFractionPublish)
+@PublishStrict:
+        RW_assume a8i16
+        RW      a16
+        ply
+        lda     z:w_fraction
+        xba
+        sta     z:w_fraction
+        ora     #POINT_WIDE_PREFIX_TAG
+        jmp     .loword(PointWideFractionPublish)
+
+PointWideFast4:
+        .repeat 4
+        POINT_WIDE_FAST_DIGIT
+        .endrepeat
+        rts
+
+.delmacro POINT_WIDE_RESTORE_DIGITS
+.delmacro POINT_WIDE_FAST_DIGIT
+.delmacro POINT_WIDE_TEST_PREFIX
+.assert * - PointWideFractionLookup <= $200, error, "Wide fraction code exceeds the CPU tail"
 .popseg

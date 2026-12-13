@@ -61,7 +61,9 @@
         inc     y
         cmp     y,#7
         bne     @GainHeader
-        mov     industrial_mode,#1
+        mov     industrial_mode,#1     ; Restore default gain on the next ordinary cue.
+        mov     a,industrial_regs+6
+        bmi     @UseGain                ; V0 and V7 one-shots own their gain and pitch.
         mov     a,industrial_regs
         or      a,#4                    ; SRCN
         mov     DSPADDR,a
@@ -80,18 +82,16 @@
         mov     y,industrial_regs
         mov     DSPADDR,y
         mov     DSPDATA,industrial_regs+4
-        inc     y
-        mov     DSPADDR,y
+        inc     DSPADDR
         mov     DSPDATA,industrial_regs+5
-        inc     y
-        mov     DSPADDR,y
+        inc     DSPADDR
         mov     DSPDATA,industrial_regs+2
-        inc     y
-        mov     DSPADDR,y
+        inc     DSPADDR
         mov     DSPDATA,industrial_regs+3
-        inc     y
-        mov     DSPADDR,y
+        inc     DSPADDR
         mov     DSPDATA,industrial_regs+1
+        mov     a,industrial_regs+6
+        bmi     @OneShot
         mov     a,industrial_regs+4
         or      a,industrial_regs+5
         beq     @TransferDone
@@ -101,7 +101,17 @@
         mov     a,DSPDATA
         bne     @TransferDone
         mov     a,industrial_regs+6
+        bra     @StartGainedVoice
+@OneShot:
+        cmp     a,#GAMEPLAY_V0_GAIN_ONESHOT
+        bne     @StartGainedVoice
+        mov     a,#$01                  ; The high bit is only a strobe for the V0 packet.
+@StartGainedVoice:
         DSP_set KON,a
+        mov     a,x
+        mov     y,a
+        pop     x
+        jmp     !@BeginKeyOnLatch
 @TransferDone:
         mov     a,x
         mov     y,a

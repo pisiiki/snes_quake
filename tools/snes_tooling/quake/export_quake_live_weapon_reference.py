@@ -77,30 +77,38 @@ def build_reference(data_dir):
         raise ValueError('production weapon descriptor labels are missing')
     descriptors = tuple((int(chunk),int(offset,16),int(count,16),bool(int(flash)))
                         for chunk,offset,count,flash in DESCRIPTOR.findall(assembly[start:end]))
-    if len(descriptors) != len(frames) or any(chunk for chunk,_,_,_ in descriptors):
-        raise ValueError('live weapon descriptors must name the complete single production data chunk')
+    chunk_ids = sorted({chunk for chunk,_,_,_ in descriptors})
+    if len(descriptors) != len(frames) or chunk_ids != list(range(len(chunk_ids))):
+        raise ValueError('live weapon descriptors must name contiguous production data chunks')
     if descriptors[0][3]:
         raise ValueError('QWV4 live idle frame cannot have a muzzle flash')
-    rows_path = data_dir/(PREFIX+'Data0.bin')
-    rows = rows_path.read_bytes()
+    chunk_paths = [data_dir / f"{PREFIX}Data{chunk}.bin" for chunk in chunk_ids]
+    chunk_data = [path.read_bytes() for path in chunk_paths]
+    rows_path = chunk_paths[0]
+    rows = b"".join(chunk_data)
     if len(rows) != metadata.get('spriteBytes') or hashlib.sha256(rows).hexdigest() != metadata.get('dataSha256'):
         raise ValueError('production weapon rows no longer match their metadata hash')
-    starts = [offset for _,offset,_,_ in descriptors]
-    if starts[0] or starts != sorted(starts) or any(offset % RECORD8.size for offset in starts):
-        raise ValueError('live weapon frame offsets are not contiguous planar row boundaries')
+    prev_chunk, prev_offset = 0, -1
+    for chunk, offset, _, _ in descriptors:
+        if chunk < prev_chunk or (chunk == prev_chunk and offset < prev_offset) or (chunk != prev_chunk and offset != 0) or offset % RECORD8.size:
+            raise ValueError('live weapon frame offsets are not contiguous planar row boundaries')
+        prev_chunk, prev_offset = chunk, offset
     # The stock Super Shotgun's third recoil frame is entirely below the
     # viewport. Its descriptor legitimately shares the next frame's offset.
-    for earlier, later, frame in zip(starts[:-1], starts[1:], frames[:-1], strict=True):
-        if earlier == later and (frame["rowCount"] or frame["visiblePixels"]):
+    for index, (frame, (chunk, offset, _, _)) in enumerate(zip(frames[:-1], descriptors[:-1], strict=True)):
+        next_chunk, next_offset = descriptors[index + 1][0], descriptors[index + 1][1]
+        if chunk == next_chunk and offset == next_offset and (frame["rowCount"] or frame["visiblePixels"]):
             raise ValueError("nonempty weapon frame has no planar rows")
     palette_path = data_dir/'QuakeBSPTexturePalette.bin'
     palette = palette_path.read_bytes()
     if len(palette) != 512 or any(word & 0x8000 for word, in struct.iter_unpack('<H',palette)):
         raise ValueError('live QWV4 reference requires a complete RGB555 scene palette')
     encoded, evidence = bytearray(), []
-    for index,(frame,(_,offset,count,flash)) in enumerate(zip(frames,descriptors,strict=True)):
-        next_offset = starts[index+1] if index+1 < len(starts) else len(rows)
-        pixels = decode_production_rows(rows[offset:next_offset])
+    for index,(frame,(chunk,offset,count,flash)) in enumerate(zip(frames,descriptors,strict=True)):
+        next_offset = (descriptors[index+1][1]
+                       if index+1 < len(descriptors) and descriptors[index+1][0] == chunk
+                       else len(chunk_data[chunk]))
+        pixels = decode_production_rows(chunk_data[chunk][offset:next_offset])
         visible = {position:color for position,color in pixels.items() if position[1] < height}
         visible_rows = len({(x//8,y) for x,y in visible})
         if count != frame['rowCount'] or count != visible_rows or flash != frame['flash']:

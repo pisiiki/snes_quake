@@ -196,16 +196,19 @@ BackpackStage:
         sta     f:GSU_LIVE_POSE_ADDRESS,x
         .repeat 3, I
         lda     a:qce+PACK_ORIGIN+2*I,y
-          .if I = 2
-        sec
-        sbc     #22*8
-          .endif
         clc
-        adc     #16
-          .repeat 5
-        cmp     #$8000
-        ror
-          .endrepeat
+          .if I = 2
+        adc     #$7f60
+          .else
+        adc     #$8010
+          .endif
+        lsr
+        lsr
+        lsr
+        lsr
+        lsr
+        sec
+        sbc     #$0400
         sta     f:GSU_LIVE_POSE_ADDRESS+2+2*I,x
         .endrepeat
         txa

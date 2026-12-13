@@ -299,6 +299,7 @@ def pointer_include_patches(text: str, mapper: GsuMapper, cpu_mapper: CpuMapper 
     )
     bank_only = (
         'BSP_WORLD_SHADING_GSU_ROM_BANK', 'BSP_WORLD_TEXTURE_COORD_FIRST_GSU_ROM_BANK',
+        'GSU_DIVIDE_Q12_RECIPROCAL_FIRST_ROM_BANK',
         'BSP_WORLD_TEXTURE_FIRST_GSU_ROM_BANK', 'BSP_WORLD_LIGHTMAP_FIRST_GSU_ROM_BANK',
         'BSP_WORLD_PVS_FIRST_GSU_ROM_BANK', 'BSP_WORLD_FACE_OWNERS_ROM_BANK',
         'BSP_LIGHTMAP_UNPACK_ROM_BANK', 'BSP_BRUSH_RUNTIME_FIRST_BANK',
@@ -559,7 +560,8 @@ def _brush_metadata(metadata: dict, mapper: GsuMapper) -> dict:
 def relocate_data(directory: Path, mapper: GsuMapper = _identity,
                   cpu_mapper: CpuMapper = _cpu_identity, *, metadata_outputs=False,
                   alias_pixel_mapper=None, stream_world_visibility=False,
-                  stream_world_coordinates=False, world_lightmap_unpack_bank=None) -> RelocationResult:
+                  stream_world_coordinates=False, world_lightmap_unpack_bank=None,
+                  skip_world_lightmap_relocation=False) -> RelocationResult:
     """Return changed derived files without mutating Data or its receipts.
 
     Metadata outputs are opt-in: relocated JSON uses a new top-level marker and
@@ -577,7 +579,7 @@ def relocate_data(directory: Path, mapper: GsuMapper = _identity,
     ):
         if stream_world_visibility and transform is relocate_world_pvs:
             continue
-        if world_lightmap_unpack_bank is not None and transform is relocate_lightmaps:
+        if (world_lightmap_unpack_bank is not None or skip_world_lightmap_relocation) and transform is relocate_lightmaps:
             continue
         if files.exists(name):
             files.put(name, transform(files.get(name), mapper))

@@ -80,12 +80,22 @@ ShotgunDirectory:
         .assert IndustrialDirectory = GAMEPLAY_INDUSTRIAL_SRCN, error, "Industrial sample IDs changed"
         .word IndustrialCompBrr, IndustrialCompBrr, IndustrialDroneBrr, IndustrialDroneBrr
         .word IndustrialLightBrr, IndustrialLightBrr, IndustrialSparkBrr, IndustrialSparkBrr
+        .assert (*-ShotgunDirectory)/4 = GAMEPLAY_START_ZOMBIE_SAMPLE, error, "Zombie sample ID changed"
+        .word QuakeMapAudio+QC_ARRIVAL_AUDIO_BYTES, QuakeMapAudio+QC_ARRIVAL_AUDIO_BYTES
+        .assert (*-ShotgunDirectory)/4 = GAMEPLAY_START_TORCH_SRCN, error, "START fire sample ID changed"
+        .word QuakeMapAudio+QC_ARRIVAL_AUDIO_BYTES+START_ZOMBIE_BRR_BYTES
+        .word QuakeMapAudio+QC_ARRIVAL_AUDIO_BYTES+START_ZOMBIE_BRR_BYTES
+        .assert (*-ShotgunDirectory)/4 = GAMEPLAY_START_WATER_SRCN, error, "START water sample ID changed"
+        .word GruntBrr0, GruntBrr0
+        .assert (*-ShotgunDirectory)/4 = GAMEPLAY_START_WIND_SRCN, error, "START wind sample ID changed"
+        .word LiftButtonBrr, LiftButtonBrr
         IndustrialCompBrr = ShellPickupBrr + INDUSTRIAL_FOREGROUND_CAPACITY
         IndustrialSparkBrr = IndustrialCompBrr + 6372
         IndustrialLightBrr = JumpBrr
         IndustrialDroneBrr = LandBrr + INDUSTRIAL_FOREGROUND_CAPACITY
         .export IndustrialCompBrr, IndustrialDroneBrr, IndustrialLightBrr, IndustrialSparkBrr
         .export ShotgunDirectory, ShellPickupBrr, LandBrr, JumpBrr, SecretBrr, LiftButtonBrr
+        .export Gasp1Brr
         .repeat 6, I
         .export .ident(.sprintf("GruntBrr%d", I))
         .endrepeat
@@ -322,6 +332,7 @@ IndustrialGameplayWait:
         DSP_set KON,    a
         ; KON is latched every other DSP sample. Let this request reach
         ; the DSP before a request on the other port can replace it.
+@BeginKeyOnLatch:
         mov     a,#16
 @Latch:
         dec     a
@@ -388,8 +399,9 @@ IndustrialGameplayWait:
         mov     CPUIO3,y
         mov     a,#$10
         jmp     !@KeyOn
-@Creature:
 .endif
+@Creature:
+        DSP_set V7PITCHH,#$01
         mov     DSPADDR,#V7SRCN
         mov     DSPDATA,a
         mov     CPUIO3,y
@@ -435,7 +447,7 @@ IndustrialGameplayWait:
         DSP_set KOF,#$00
         jmp     !@Wait
         .include "quake/IndustrialSound.s700"
-        .res    2,0                    ; Preserve the shared sample addresses and ROM extent.
+        .res    2,0
 ShellPickupBrr:
         .incbin "Data/QuakeBSPShellPickup.brr"
         .repeat 6, I

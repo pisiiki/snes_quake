@@ -13,60 +13,52 @@ BRUSH_ROW_FILTER_LIST = GSU_BRUSH_ROW_SCRATCH_OFFSET
 
 .segment "GSU_LIGHTMAP_UNPACK_ROM_CODE"
 GSU_CACHE_KERNEL_BEGIN BrushArbiterFilterRowROM
+        ; Callers enter BrushArbiterRenderRows only with BRUSH_ARB_METADATA_COUNT >= 2
+        ; and 0 <= BRUSH_ARB_ROW < BSP_VIEW_HEIGHT <= 112 < 256. R4 = 16 from caller.
+        lm      R2, (BRUSH_ARB_ROW)
+        from    R2
+        to      R1
+        swap
         lm      R12, (BRUSH_ARB_METADATA_COUNT)
-        iwt     R0, #GSU_BRUSH_ROW_STAGE_RECORDS+1
+        ibt     R0, #GSU_BRUSH_ROW_STAGE_RECORDS+1
         with    R12
         cmp     R0
         bcs     BrushArbiterFilterFallback
-        nop
-        lm      R2, (BRUSH_ARB_ROW)
-        iwt     R0, #256
-        with    R2
-        cmp     R0
-        bcs     BrushArbiterFilterFallback
-        nop
-        move    R3, #0
-        move    R1, R2
-        with    R1
-        swap
-        move    R4, #16
+        inc     R2
         iwt     R8, #GSU_BRUSH_ARBITER_METADATA_OFFSET+BRUSH_ARB_META_Y_RANGE
-        iwt     R9, #BRUSH_ROW_FILTER_LIST
-        moves   R12, R12
-        beq     BrushArbiterFilterComplete
-        nop
+        iwt     R10, #BRUSH_ROW_FILTER_LIST
+        move    R9, R10
+        movew   R0, (R8)
         iwt     R13, #BrushArbiterFilterLoop
 BrushArbiterFilterLoop:
-        movew   R0, (R8)
-        ; Packed(maxY,minY) >= row<<8 is exactly maxY >= row. The second
-        ; comparison retains the original inclusive unsigned minY test.
+        ; Packed(maxY,minY) >= row<<8 is exactly maxY >= row. With R2 = row + 1,
+        ; unsigned minY - (row + 1) borrows (C = 0) iff minY <= row.
         cmp     R1
         bcc     BrushArbiterFilterAdvance
-        nop
         lob
-        with    R2
-        cmp     R0
-        bcc     BrushArbiterFilterAdvance
+        sub     R2
+        bcs     BrushArbiterFilterAdvance
         nop
         from    R8
         sub     #BRUSH_ARB_META_Y_RANGE
         movew   (R9), R0
         inc     R9
         inc     R9
-        inc     R3
 BrushArbiterFilterAdvance:
         with    R8
         add     R4
         loop
-        nop
+        movew   R0, (R8)
 BrushArbiterFilterComplete:
-        move    R12, R3
-        iwt     R10, #BRUSH_ROW_FILTER_LIST
-        move    R11, #$70
+        from    R9
+        sub     R10
+        to      R12
+        lsr
+        ibt     R11, #$70
         iwt     R0, #BrushArbiterStageCandidateLoop
-        from    R0
         ljmp    R11
         nop
+.assert * - BrushArbiterFilterRowROM <= 64, error, "BrushArbiterFilterRowROM hot path exceeds 4 cache lines"
 BrushArbiterFilterFallback:
         ; No staged record or edge was published. Mode zero selects the
         ; existing unstaged row arbiter without reading a partial list.

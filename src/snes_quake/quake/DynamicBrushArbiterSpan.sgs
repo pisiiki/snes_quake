@@ -38,12 +38,14 @@ BrushArbiterDrawCandidateSpan:
         dec     R0
         beq     BrushArbiterSpanNearDepthCheck
         nop
+.if .defined(PLAYABLE_FLAT_BRUSH_DEPTH) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_E1M1_X3_WORLD_CLIP))
+        .export FlatBrushDrawSpanTarget, BrushArbiterSpanMayWin, BrushArbiterSpanMayWinDepthOnly
+FlatBrushDrawSpanTarget = * + 1
+.endif
         GSU_ABSOLUTE_GOTO BrushArbiterSpanMayWin
 BrushArbiterSpanNearDepthCheck:
         lm      R0, (BRUSH_ARB_ROW_STAGE_MODE)
-        move    R1, #2
-        with    R0
-        cmp     R1
+        sub     #2
         beq     BrushArbiterSpanMayWin
         nop
         ; Perspective-correct positive depth stays between the two edge
@@ -52,17 +54,15 @@ BrushArbiterSpanNearDepthCheck:
         ; lightmap work can affect the exact result.
         lm      R5, (TEXTURE_LEFT_SHADE)
         lm      R6, (TEXTURE_RIGHT_SHADE)
-        move    R0, R5
-        with    R0
+        from    R5
         cmp     R6
         bcc     BrushArbiterSpanNearDepthReady
         nop
         move    R5, R6
 BrushArbiterSpanNearDepthReady:
         lm      R0, (TEXTURE_SPAN_X)
-        move    R1, R0
-        with    R1
-        add     R1
+        to      R1
+        add     R0
         iwt     R10, #GSU_BRUSH_ARBITER_DEPTH_ROW_OFFSET
         with    R10
         add     R1
@@ -74,13 +74,8 @@ BrushArbiterSpanNearDepthReady:
         iwt     R13, #BrushArbiterSpanNearDepthLoop
 BrushArbiterSpanNearDepthLoop:
         movew   R0, (R10)
-        with    R5
-        cmp     R0
-        bcc     BrushArbiterSpanTrimPrefix
-        nop
-        ; Contested rows may now visit a higher-authority equal-depth face
-        ; after its peer. Let the exact pixel tie-break decide that boundary.
-        beq     BrushArbiterSpanTrimPrefix
+        cmp     R5
+        bcs     BrushArbiterSpanTrimPrefix
         nop
         inc     R10
         inc     R10
@@ -93,18 +88,15 @@ BrushArbiterSpanTrimPrefix:
         ; Every preceding cell is provably owned by nearer geometry. Advance
         ; only by complete eight-pixel projective blocks, retaining the exact
         ; S/T anchors and depth factors the untrimmed candidate would use.
-        move    R2, R10
-        with    R2
+        from    R10
         sub     R6
-        with    R2
         lsr
         iwt     R1, #$FFF8
-        with    R2
+        to      R2
         and     R1
         beq     BrushArbiterSpanMayWin
         nop
         lm      R0, (TEXTURE_SPAN_X)
-        with    R0
         add     R2
         sm      (TEXTURE_SPAN_X), R0
 BrushArbiterDrawDisjointSpan:
@@ -124,6 +116,7 @@ BrushArbiterSpanMayWin:
         with    R1
         sub     R0
         sm      (TEXTURE_DELTA_T), R1
+BrushArbiterSpanMayWinDepthOnly:
         lm      R0, (TEXTURE_LEFT_SHADE)
         sm      (TEXTURE_BASE_DEPTH), R0
         lm      R1, (TEXTURE_RIGHT_SHADE)
@@ -138,30 +131,14 @@ BrushArbiterSpanMayWin:
         with    R2
         sub     R1
         sm      (BRUSH_ARBITER_SCREEN_DEN), R2
-        moves   R2, R2
-        bne     BrushArbiterSpanPrepareReciprocal
+        beq     BrushArbiterSpanCheckMode
         nop
-        GSU_ABSOLUTE_GOTO BrushArbiterSpanLegacyAnchor
-BrushArbiterSpanPrepareReciprocal:
         jal     TexturePrepareDivideQ12
-        nop
-
+BrushArbiterSpanCheckMode:
         lm      R0, (BRUSH_ARB_ROW_STAGE_MODE)
-        move    R1, #2
-        with    R0
-        cmp     R1
+        sub     #2
         ; Disjoint rows amortize the shared block kernel. Contested rows
         ; retain exact per-pixel depth ownership.
-        bne     BrushArbiterSpanContestedAnchor
-        nop
-        GSU_ABSOLUTE_GOTO BrushArbiterPrimeDisjointLightmap
-BrushArbiterSpanContestedAnchor:
-        GSU_ABSOLUTE_GOTO BrushArbiterSpanLegacyDepthAnchor
-BrushArbiterSpanLegacyAnchor:
-        lm      R0, (BRUSH_ARB_ROW_STAGE_MODE)
-        move    R1, #2
-        with    R0
-        cmp     R1
         bne     BrushArbiterSpanLegacyDepthAnchor
         nop
         GSU_ABSOLUTE_GOTO BrushArbiterPrimeDisjointLightmap
@@ -172,13 +149,12 @@ BrushArbiterSpanLegacyDepthAnchor:
   .repeat 7 - (* - BrushArbiterSpanLegacyDepthAnchor)
         nop
   .endrepeat
-.if .defined(PLAYABLE_FLAT_BRUSH_DEPTH) && (BSP_RENDER_SCALE = 2)
+.if .defined(PLAYABLE_FLAT_BRUSH_DEPTH) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_E1M1_X3_WORLD_CLIP))
         .export FlatBrushAnchorSite
 FlatBrushAnchorSite:
 .endif
         lm      R0, (TEXTURE_SPAN_X)
         jal     TexturePerspectiveSampleSpan
-        nop
         bra     BrushArbiterSpanAnchorReady
         nop
 BrushArbiterSpanNoDepthAnchor:
@@ -186,18 +162,16 @@ BrushArbiterSpanNoDepthAnchor:
         ; brush-side depth/compose continuation is reachable from here.
         lm      R0, (TEXTURE_SPAN_X)
         jal     TexturePerspectiveSampleSpan
-        nop
         sm      (TEXTURE_SPAN_S), R5
         sm      (TEXTURE_SPAN_T), R6
         lm      R0, (TEXTURE_SPAN_X)
         lm      R1, (TEXTURE_SPAN_END_X)
-        with    R0
         cmp     R1
         beq     BrushArbiterDisjointSingleton
         nop
-        GSU_ABSOLUTE_GOTO TextureLightmapBlockSetup
+        GSU_ABSOLUTE_GOTO TextureLightmapBlockSetupCurrentXR1
 BrushArbiterDisjointSingleton:
-        move    R0, #0
+        sub     R0
         sm      (LIGHTMAP_BLOCK_FAST), R0
         lm      R0, (TEXTURE_ROM_BANK)
         romb
@@ -205,7 +179,7 @@ BrushArbiterDisjointSingleton:
 BrushArbiterSpanAnchorReady:
         ; Direct spans may leave a prepared cell classification behind. Reset
         ; it only when the checked/singleton arbiter is actually entered.
-        move    R0, #0
+        sub     R0
         sm      (LIGHTMAP_BLOCK_FAST), R0
         ; The exact block-proof fallback is private to one technique-4 span.
         ; Clear it for every arbiter span so other modes cannot inherit it.
@@ -215,11 +189,11 @@ BrushArbiterSpanAnchorReady:
 
         lm      R0, (TEXTURE_SPAN_X)
         lm      R1, (TEXTURE_SPAN_END_X)
-        with    R0
         cmp     R1
         bne     BrushArbiterSpanFirstBlock
         nop
         GSU_ABSOLUTE_GOTO BrushArbiterSpanPixel
+        .res    $0131 - (* - BrushArbiterDrawCandidateSpan), $01
 BrushArbiterSpanFirstBlock:
         ; Technique 4 can prove the complete current span stays inside its
         ; bilinear lightmap bounds from the conservative row-edge coordinate
@@ -266,7 +240,6 @@ BrushArbiterSpanBlockEndReady:
 BrushArbiterSpanSampleBlockEnd:
         move    R0, R4
         jal     TexturePerspectiveSampleSpan
-        nop
 BrushArbiterSpanBlockCoordinatesReady:
         sm      (BRUSH_ARBITER_BLOCK_END_T), R6
 
@@ -336,9 +309,7 @@ BrushArbiterSpanTPositive:
         move    R4, R10
         GSU_ABSOLUTE_GOTO BrushCachedSpanContinueOrAdmit
         ; Preserve the established Pixel/depth/T4 overlay addresses.
-        .repeat 3
-        nop
-        .endrepeat
+        .res    $01ED - (* - BrushArbiterDrawCandidateSpan), $01
 
 BrushArbiterSpanPixel:
 .assert .loword(BrushArbiterSpanPixel) = $A609, lderror, "Brush pixel continuation moved"
@@ -370,6 +341,10 @@ BrushArbiterSpanDepthReady:
         ; Only losers establish the advance/buffered-depth cache window. In
         ; this jump delay CACHE anchors at the already-published target R15.
         GSU_ABSOLUTE_GOTO BrushArbiterSpanAdvance, shared_delay
+.if .defined(PLAYABLE_FLAT_BRUSH_DEPTH) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_E1M1_X3_WORLD_CLIP))
+.export FlatBrushLoserCacheSite0, FlatBrushLoserCacheSite1
+FlatBrushLoserCacheSite0:
+.endif
         cache
 
 BrushArbiterSpanDepthTie:
@@ -381,6 +356,9 @@ BrushArbiterSpanDepthTie:
         bcc     BrushArbiterSpanWinner
         nop
         GSU_ABSOLUTE_GOTO BrushArbiterSpanAdvance, shared_delay
+.if .defined(PLAYABLE_FLAT_BRUSH_DEPTH) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_E1M1_X3_WORLD_CLIP))
+FlatBrushLoserCacheSite1:
+.endif
         cache
 
 BrushArbiterSpanWinner:
@@ -388,7 +366,7 @@ BrushArbiterSpanWinner:
         lm      R0, (BRUSH_ARB_CANDIDATE_CURSOR)
         movew   (R2), R0
 BrushArbiterSpanCompose:
-.if .defined(PLAYABLE_FLAT_BRUSH_DEPTH) && (BSP_RENDER_SCALE = 2)
+.if .defined(PLAYABLE_FLAT_BRUSH_DEPTH) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_E1M1_X3_WORLD_CLIP))
         .export BrushArbiterSpanCompose
 .endif
         ; Perspective reciprocal lookup changes ROMB.  Restore the packed
@@ -439,7 +417,7 @@ BrushUniformMissingGateRAM:
         ljmp    R9
         nop
 .endif
-        .res $2B - (* - BrushUniformPrepareDepthBridge), $01
+        .res $2D - (* - BrushUniformPrepareDepthBridge), $01
 
 BrushArbiterSpanLightmapped:
         ; Technique 4: reconstruct the exact lightmap result from the same
@@ -473,14 +451,13 @@ BrushArbiterSpanAdvance:
 .assert .loword(BrushArbiterSpanAdvance) = $A6A7, lderror, "Brush loser cache target moved"
         lm      R0, (TEXTURE_SPAN_X)
         lm      R1, (TEXTURE_SPAN_END_X)
-        with    R0
         cmp     R1
         beq     BrushArbiterSpanDone
         inc     R0
         sm      (TEXTURE_SPAN_X), R0
 
         ; Advance the established block DDA even for a losing candidate.
-.if .defined(PLAYABLE_FLAT_BRUSH_DEPTH) && (BSP_RENDER_SCALE = 2)
+.if .defined(PLAYABLE_FLAT_BRUSH_DEPTH) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_E1M1_X3_WORLD_CLIP))
         .export FlatBrushAdvanceSite
 FlatBrushAdvanceSite:
 .endif
@@ -498,14 +475,12 @@ FlatBrushAdvanceSite:
         ; A shared block endpoint is the exact anchor for the next block.  The
         ; full-span endpoint is rendered directly without constructing another.
         lm      R1, (TEXTURE_BLOCK_END_X)
-        with    R0
         cmp     R1
         beq     BrushArbiterSpanAtBlockEnd
         nop
         GSU_ABSOLUTE_GOTO BrushArbiterSpanPixel
 BrushArbiterSpanAtBlockEnd:
         lm      R1, (TEXTURE_SPAN_END_X)
-        with    R0
         cmp     R1
         bne     BrushArbiterSpanBuildNextBlock
         nop
@@ -516,7 +491,6 @@ BrushArbiterSpanBuildNextBlock:
 BrushArbiterSpanDone:
         lm      R11, (BRUSH_ARBITER_SPAN_RETURN)
         ret
-        nop
 
 ; Constant and +1 depth spans preserve exact ownership, including ties, while
 ; avoiding both projective divisions. They use no additional per-span state.
@@ -541,7 +515,6 @@ BrushArbiterSelectConstantDepth:
 BrushArbiterDepthRoutineReady:
         sm      (BRUSH_ARBITER_DEPTH_ROUTINE), R0
         ret
-        nop
 BrushArbiterDepthConstant:
         lm      R5, (TEXTURE_BASE_DEPTH)
         GSU_ABSOLUTE_GOTO BrushArbiterSpanDepthReady
@@ -554,7 +527,7 @@ BrushArbiterDepthUnitRise:
         lm      R5, (TEXTURE_BASE_DEPTH)
         lm      R0, (TEXTURE_SPAN_X)
         BSP_SCALE_LOGICAL_TO_Q7 R0
-        iwt     R1, #64
+        ibt     R1, #64
         add     R1
         lm      R2, (CONVEX_MAX_X)
         cmp     R2
@@ -564,20 +537,16 @@ BrushArbiterDepthUnitRise:
 BrushArbiterDepthUnitRiseReady:
         GSU_ABSOLUTE_GOTO BrushArbiterSpanDepthReady
 
-; Batch nontrivial technique-4 depths while the exact endpoint math owns the
+; Batch nontrivial projective depths while the exact endpoint math owns the
 ; cache. The endpoint arena is idle between completed world-face batches;
 ; colors retain their original order and ownership tests consume this stream.
 BrushArbiterSelectProjectiveDepth:
-        lm      R1, (TEXTURE_RENDER_MODE)
-        dec     R1
-        bne     BrushArbiterDepthRoutineReady
-        nop
         lm      R1, (TEXTURE_SPAN_END_X)
         lm      R2, (TEXTURE_SPAN_X)
         with    R1
         sub     R2
         with    R1
-        sub     #7
+        sub     #3
         bmi     BrushArbiterDepthRoutineReady
         nop
         sm      (GSU_TEXTURE_ENDPOINT_RETURN_OFFSET), R11
@@ -594,17 +563,23 @@ BrushArbiterDepthBatchCall:
         GSU_ABSOLUTE_GOTO TextureEndpointDepthBatch
 .assert * - BrushArbiterDepthBatchCall = 4, error, "Depth batch target operand changed"
 BrushArbiterPreparedDepthReady:
-        ; The math pass displaced this window. Restore it before the color
-        ; anchors, coordinate DDA and lightmap lookup consume it again.
-        jal     TexturePrimeLightmapCache
+        ; The math pass displaced this window. Restore it for lightmapped spans
+        ; before color anchors, coordinate DDA and lightmap lookup consume it.
+        lm      R1, (TEXTURE_RENDER_MODE)
+        dec     R1
+        bne     :+
         nop
+        jal     TexturePrimeLightmapCache
+:
         lm      R0, (GSU_TEXTURE_ENDPOINT_ROW_PTR_OFFSET)
         sm      (TEXTURE_SPAN_X), R0
         iwt     R0, #GSU_BRUSH_ROW_SCRATCH_OFFSET
         sm      (GSU_TEXTURE_ENDPOINT_WRITE_PTR_OFFSET), R0
         iwt     R0, #BrushArbiterDepthBuffered
         lm      R11, (GSU_TEXTURE_ENDPOINT_RETURN_OFFSET)
-        GSU_ABSOLUTE_GOTO BrushArbiterDepthRoutineReady
+        bra     BrushArbiterDepthRoutineReady
+        nop
+        .res    $00D9 - (* - BrushArbiterSpanAdvance), $01
 BrushArbiterDepthBuffered:
 .assert .loword(BrushArbiterDepthBuffered) = $A780, lderror, "Buffered brush depth cache line moved"
         lm      R10, (GSU_TEXTURE_ENDPOINT_WRITE_PTR_OFFSET)

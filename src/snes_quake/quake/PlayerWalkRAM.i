@@ -123,11 +123,13 @@ QC_WORD w_landing_cue
 w_landing_sum = .loword(*)
         .res 4
 .endif
-.ifdef PLAYABLE_E1M1_TRACE_LAYOUT
-; Packed axial splits share one span and starting side per sweep axis.
+.if .defined(PLAYABLE_E1M1_TRACE_LAYOUT) .and !.defined(PLAYABLE_MAP_ID)
+; Packed axial splits share a span and original biased start per sweep axis.
 w_axial_span = .loword(*)
         .res 6
-w_axial_front = .loword(*)
+w_axial_start = .loword(*)
         .res 6
+WalkAxialQuarter: .res 6
+w_axial_quarter = .loword(WalkAxialQuarter)
 .endif
 WalkRamEnd:

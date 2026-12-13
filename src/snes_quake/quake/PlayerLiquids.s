@@ -130,7 +130,9 @@ WalkLiquidEffects:
         sta     a:walk_slime_damage_next
         lda     a:walk_water_level
         xba                             ; 4 points at Q6 per level.
+.ifdef QC_ARMOR_COUNT
         jsl     ArmorEnvironmentDamage
+.endif
         eor     #$ffff
         sec
         adc     a:shot_player+QC_FIELD_HEALTH

@@ -5,10 +5,12 @@ the FX chip, and the singularity to make it possible.
 
 The port is still under heavy development, with plenty of room for
 optimization. The five available levels are `start`, `e1m1`, `e1m2`, `e1m3`,
-and `e1m4`. Proper gameplay is currently available only in `start` and `e1m1`.
+and `e1m4`. Each map has a tested gameplay route through to the next level
+or the results screen. Some gameplay is still incomplete.
 
-The game uses FX3 and MSU-1 and runs in MesenCE. It should also work on
-FXPak Pro / Mk. III hardware. If you can test it, I'd love to hear how it goes.
+The game uses FX3 and MSU-1 and runs in MesenCE. Compatibility with
+FXPak Pro / Mk. III hardware is unverified. If you can test it, I'd love
+to hear how it goes.
 
 The goal is to port the entire game, starting with the demo.
 
@@ -18,29 +20,30 @@ The goal is to port the entire game, starting with the demo.
 
 ## Videos
 
-Both recordings show the game running with the emulator's **GSU clock at
-300%**.
+Both clips replay the same Easy E1M1 run on Windows at **X2** and **200% GSU**.
+The [performance comparison](docs/RELEASE_NOTES.md#e1m1-performance) uses the
+Normal route at **100% GSU** for both v0.1.0 and v0.1.1.
 
 <table align="center">
 <tr>
-<th>E1M1 gameplay</th>
-<th>Rendering features</th>
+<th width="50%">Full X2 · Textures + Lightmaps</th>
+<th width="50%">Flat X2</th>
 </tr>
 <tr>
-<td valign="top">
+<td width="50%" valign="top">
 
-https://github.com/user-attachments/assets/c5edeb6a-4004-4309-8f2b-0628ab2a303d
+https://github.com/user-attachments/assets/88b8869e-1897-4889-9376-e69ac80b009a
 
 </td>
-<td valign="top">
+<td width="50%" valign="top">
 
-https://github.com/user-attachments/assets/53c079bf-cf7e-455f-8a7f-9180c7246295
+https://github.com/user-attachments/assets/b29fdf78-7958-445d-ad0f-78611f304d4f
 
 </td>
 </tr>
 <tr>
-<td><a href="https://github.com/user-attachments/assets/c5edeb6a-4004-4309-8f2b-0628ab2a303d">snes_quake_e1m1.mp4</a> (4:42)</td>
-<td><a href="https://github.com/user-attachments/assets/53c079bf-cf7e-455f-8a7f-9180c7246295">snes_quake_features.mp4</a> (0:53)</td>
+<td><a href="https://github.com/user-attachments/assets/88b8869e-1897-4889-9376-e69ac80b009a">snes_quake_e1m1_x2_full_200gsu.mp4</a> (3:16)</td>
+<td><a href="https://github.com/user-attachments/assets/b29fdf78-7958-445d-ad0f-78611f304d4f">snes_quake_e1m1_x2_flat_200gsu.mp4</a> (3:17)</td>
 </tr>
 </table>
 
@@ -55,16 +58,19 @@ https://github.com/user-attachments/assets/53c079bf-cf7e-455f-8a7f-9180c7246295
 ## Play
 
 1. [Build the ROM locally](#build-from-source).
-2. Keep `snes_quake.sfc`, `snes_quake.msu`, and all numbered `snes_quake-*.pcm`
-   audio tracks together in one directory.
-3. Open `snes_quake.sfc` in [MesenCE](https://github.com/nesdev-org/MesenCE#development-builds)
-   or an emulator with FX3 and MSU-1 support.
+2. Keep `snes_quake.sfc`, `snes_quake.msu`, and all 25 numbered
+   `snes_quake-*.pcm` tracks together in `out/snes_quake/playable/`.
+3. Open `snes_quake.sfc` in a [MesenCE development build](https://github.com/nesdev-org/MesenCE#development-builds).
+   Stable release 2.2.1 predates FX3 support. Other emulators need both FX3
+   and MSU-1 support.
 
 The cartridge boots into START. Choose a difficulty through the hub's
 entrances, then use the Episode 1 portal to enter E1M1. This release includes
 **E1M1 The Slipgate Complex**, **E1M2 Castle of the Damned**, **E1M3 The
-Necropolis**, and **E1M4 The Grisly Grotto**. The other episode portals display
-the shareware message.
+Necropolis**, and **E1M4 The Grisly Grotto**. The build ends at E1M4's results
+screen. The other episode portals display the shareware message.
+See [Known limitations](docs/RELEASE_NOTES.md#known-limitations-in-v011)
+for differences from the original game.
 
 ## Controls
 
@@ -93,34 +99,53 @@ when the map starts.
   The SNES enlarges the world for its 256×224 display and draws the HUD
   separately at full resolution.
 - **QuakeC gameplay.** The SNES CPU runs supported routines from Quake's
-  original bytecode for E1M1's monsters, pickups, and machinery while the FX3
-  renders.
+  original bytecode for monsters, pickups, and machinery while the FX3 renders.
 - **Animated sprites.** The build turns Quake's models into directional,
-  animated sprites. The SNES draws the first-person weapon with hardware sprites.
+  animated sprites. The SNES draws all four first-person weapons with hardware
+  sprites at both scales.
 - **MSU-1 streaming and audio.** The 4 MiB cartridge holds five map modules.
   MSU-1 loads code and E1M1 sprite data on demand and plays selected sounds
   in stereo alongside the SNES's own sound effects.
 - **[Reference engine](src/reference_renderer/README.md).** An independent
-  desktop C++ implementation models the port's gameplay and rendering. To check
-  parity, replay the same input tape in the reference engine and the ROM in
-  MesenCE. Compare gameplay state step by step and rendered frames pixel by pixel.
+  desktop C++ implementation models the port's gameplay and rendering.
+  During development we replay the same inputs in the reference engine and
+  the ROM to compare gameplay state and rendered frames. The source release
+  includes the desktop tape recorder and player. Automated ROM comparisons
+  require separate tools and benchmark tapes from the development workspace.
 
 ## Build from source
 
 
-Use 64-bit Windows or Linux, Python 3.13, and Git. On Windows, install the
-Visual Studio C++ workload and MSBuild. On Linux, install GNU make and a C
-compiler. The first build fetches the pinned libSFX toolchain.
+Use **x86-64 Windows or Linux** (including WSL), **CPython 3.13**, and Git.
+The first build downloads the pinned libSFX toolchain. The build extracts and
+verifies `PAK0.PAK` from the included Quake 1.06 shareware ZIP using libarchive.
 
-In the standalone source checkout, install the pinned Python dependencies and
-run `python build.py`. The build extracts and verifies `PAK0.PAK` from the
-included Quake 1.06 shareware ZIP. Extraction uses libarchive `bsdtar`
-(`tar.exe` on Windows or the `libarchive-tools` package on Debian and Ubuntu).
+- **Windows** — Install Visual Studio's **Desktop development with C++**
+  workload and MSBuild. Make sure Windows `tar.exe` is on your PATH.
+- **Linux** — Install GNU Make, a C compiler and `bsdtar` (the
+  `libarchive-tools` package on Debian and Ubuntu). Check that your
+  Python 3.13 installation includes `venv`.
 
-```console
-python -m pip install --require-hashes -r requirements.txt
-python build.py
+Open a terminal in the standalone source directory and run the commands
+for your platform. The first command creates a virtual environment.
+
+**Windows PowerShell**
+
+```powershell
+py -3.13 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --require-hashes -r requirements.txt
+.\.venv\Scripts\python.exe build.py
 ```
+
+**Linux or WSL**
+
+```sh
+python3.13 -m venv .venv
+.venv/bin/python -m pip install --require-hashes -r requirements.txt
+.venv/bin/python build.py
+```
+
+In the examples below, `python` means the same virtual environment's interpreter.
 
 To use a matching original Quake shareware `PAK0.PAK` that you already have,
 run `python build.py --pak /path/to/PAK0.PAK`. Use `--shareware /path/to/quake106.zip`
@@ -142,7 +167,8 @@ sidecar, and PCM tracks.
 - [id Software](https://www.idsoftware.com/) for creating Quake, its worlds,
   art and technology, and releasing the
   [Quake engine source](https://github.com/id-Software/Quake).
-- [Limited Run Games](https://limitedrungames.com/) and Randy Linden for the
+- [Limited Run Games](https://limitedrungames.com/) and
+  [Randy Linden](https://x.com/RandalLinden) for the
   [FX3 chip and its documentation](https://github.com/LimitedRunGames-Tech/snes-fx3).
 - [David Lindecrantz (Optiroc)](https://github.com/Optiroc) for
   [libSFX](https://github.com/Optiroc/libSFX), the SNES development framework

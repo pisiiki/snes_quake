@@ -37,7 +37,13 @@ PacketCapacityBeginCommon:
 
 ; The original decoder body is used unchanged in X2 and generated F3.
 ; Input R0=source vertex ordinal; output exact signed Q2 deltas R1/R2/R3.
-.macro BSP_PACKET_LOAD_WORLD_VIEW_DELTAS
+.macro BSP_PACKET_LOAD_WORLD_VIEW_DELTAS doubled_index
+  .ifnblank doubled_index
+        add     R0                       ; 4v from caller's 2v
+        iwt     R4, #WORLD_VERTICES_ROM_ADDRESS
+        with    R4
+        add     R0
+  .else
         move    R1, R0
         with    R1
         add     R1                       ; 2v
@@ -46,55 +52,52 @@ PacketCapacityBeginCommon:
         iwt     R4, #WORLD_VERTICES_ROM_ADDRESS
         with    R4
         add     R1
+  .endif
         move    R0, #WORLD_VERTICES_ROM_BANK
         romb
         GSU_SET_ROM_BUFFER_ADDRESS R4
-        BSP_ROM_LOAD_SIGNED_BYTE R1
-        BSP_ROM_LOAD_SIGNED_BYTE R2
-        BSP_ROM_LOAD_SIGNED_BYTE R3
-        BSP_ROM_LOAD_BYTE R7
-        ; Decode signed Q2 = base*4 + the component's two residual bits.
+        ; Interleave the 4 ROM vertex byte loads with camera loads and mult #4
+        ; to hide the 5-cycle SuperFX ROM buffer fetch latency on every byte.
+        lm      R5, (PACKET_CAMERA_Q2_X)
+        to      R1
+        getb
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
         with    R1
-        add     R1
+        mult    #4
         with    R1
-        add     R1
-        move    R0, R7
-        with    R0
-        and     #3
+        sub     R5
+        lm      R5, (PACKET_CAMERA_Q2_Y)
+        to      R2
+        getb
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        with    R2
+        mult    #4
+        with    R2
+        sub     R5
+        lm      R5, (PACKET_CAMERA_Q2_Z)
+        to      R3
+        getb
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        with    R3
+        mult    #4
+        with    R3
+        sub     R5
+        getb
+        ; Add the packed two-bit Q2 residuals: (base*4 - cam) + rem == (base*4 + rem) - cam.
+        ibt     R4, #3
+        to      R5
+        and     R4
         with    R1
-        add     R0
-  .repeat 2
-        with    R7
+        add     R5
         lsr
-  .endrepeat
-        with    R2
-        add     R2
-        with    R2
-        add     R2
-        move    R0, R7
-        with    R0
-        and     #3
-        with    R2
-        add     R0
-  .repeat 2
-        with    R7
         lsr
-  .endrepeat
-        with    R3
-        add     R3
-        with    R3
-        add     R3
-        with    R7
-        and     #3
-        with    R3
-        add     R7
-        lm      R0, (PACKET_CAMERA_Q2_X)
-        with    R1
-        sub     R0                       ; dx
-        lm      R0, (PACKET_CAMERA_Q2_Y)
+        to      R5
+        and     R4
         with    R2
-        sub     R0                       ; dy
-        lm      R0, (PACKET_CAMERA_Q2_Z)
+        add     R5
+        lsr
+        lsr
+        and     R4
         with    R3
-        sub     R0                       ; dz
+        add     R0
 .endmacro

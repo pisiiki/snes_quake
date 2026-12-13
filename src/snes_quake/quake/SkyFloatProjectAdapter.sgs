@@ -12,7 +12,6 @@ SkyProjectExactEndpoint:
           lm    R0, (SF_OUTS0+axis*4)
           sm    (SKY_ENDPOINT_S_LO+axis*4), R0
           lm    R0, (SF_OUTS0+axis*4+2)
-          with  R0
           sub   R2
           sm    (SKY_ENDPOINT_S_HI+axis*4), R0
         .endrepeat

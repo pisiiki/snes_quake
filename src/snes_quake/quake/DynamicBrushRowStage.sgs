@@ -7,25 +7,17 @@
 
 ; World and brush loaders share this ROM36-tail cache kernel. R7 carries the
 ; group-aligned physical bank; R12, R10, and R14 carry logical count,
-; destination, and packed source. Once CACHE fills, ROMB may safely select the
-; sample bank without competing with program fetches.
+; destination, and packed source. Keep SwitchedGridResume after Done so cold
+; switched-light bytes never refill cache on ordinary faces.
 GSU_CACHE_KERNEL_BEGIN TextureUnpackLightmapSamplesROM
   .ifdef PLAYABLE_SWITCHED_LIGHTS
         move    R0, R7
         add     #2                   ; Signed $FE marks a switchable grid.
         bne     SwitchedGridResident
         nop
-        iwt     R0, #$4000
-        sm      (LIGHTMAP_ROM_BANK), R0
-        stop                         ; R14=source, R10=destination, R12=count.
-        nop
+        GSU_ABSOLUTE_GOTO SwitchedGridRequestEntry
         .export SwitchedGridResume:far, SwitchedGridRequest:far, SwitchedGridResident:far
 SwitchedGridRequest = $710000 + LIGHTMAP_ROM_BANK
-SwitchedGridResume:
-        move    R0, #0
-        sm      (LIGHTMAP_ROM_BANK), R0
-        move    R12, #0
-        GSU_ABSOLUTE_GOTO TextureUnpackLightmapDone
 SwitchedGridResident:
   .endif
 .ifdef PLAYABLE_RESIDENT_NIBBLE_LIGHTMAPS
@@ -45,7 +37,7 @@ SwitchedGridResident:
         GSU_SET_ROM_BUFFER_ADDRESS R14
         BSP_UNPACK_LIGHTMAP_SAMPLES
 TextureUnpackLightmapDone:
-.if .defined(PLAYABLE_PAIRED_WORLD_CODE) && (BSP_RENDER_SCALE = 2)
+.if .defined(PLAYABLE_PAIRED_WORLD_CODE) && ((BSP_RENDER_SCALE = 2) || ((BSP_RENDER_SCALE = 3) && .defined(PLAYABLE_E1M1_SHADED_PROJECTOR)))
         ; A freshly decoded grid invalidates its paired suffix. R12 is zero.
         sm      (TEXTURE_SIGN_SHADE), R12
 .endif
@@ -53,10 +45,10 @@ TextureUnpackLightmapDone:
         from    R13
         ljmp    R11
         nop
-GSU_CACHE_KERNEL_END TextureUnpackLightmapSamplesROM
-
 .ifdef PLAYABLE_RESIDENT_NIBBLE_LIGHTMAPS
-GSU_CACHE_KERNEL_BEGIN TextureUnpackNibbleLightmapROM
+TextureUnpackNibbleLightmapROM:
+        ; Nibble lightmap path lives inside the same 512B cache window (no second
+        ; CACHE flush) after the hot 6-bit path so 6-bit faces touch minimum lines.
         from    R7
         lob
         sm      (LIGHTMAP_ROM_BANK), R0
@@ -73,15 +65,17 @@ GSU_CACHE_KERNEL_BEGIN TextureUnpackNibbleLightmapROM
         from    R12
         to      R4
         and     #1
+        move    R7, R13
         with    R12
         lsr
-        beq     @Tail
+        beq     @NibbleTail
         nop
-@Pair:
+        iwt     R13, #.loword(@NibblePair)
+@NibblePair:
         BSP_ROM_LOAD_BYTE R6
         from    R6
+        to      R11
         and     R1
-        move    R11, R0
         from    R6
         umult   R3
         and     R2
@@ -89,28 +83,38 @@ GSU_CACHE_KERNEL_BEGIN TextureUnpackNibbleLightmapROM
         add     R5
         movew   (R10), R0
         inc     R10
+        loop
         inc     R10
-        dec     R12
-        bne     @Pair
-        nop
-@Tail:
+@NibbleTail:
         moves   R4, R4
-        beq     @Return
+        beq     @NibbleReturn
         nop
         BSP_ROM_LOAD_BYTE R0
         and     R1
         add     R5
         moveb   (R10), R0
-@Return:
-  .if .defined(PLAYABLE_PAIRED_WORLD_CODE) && (BSP_RENDER_SCALE = 2)
+@NibbleReturn:
+  .if .defined(PLAYABLE_PAIRED_WORLD_CODE) && ((BSP_RENDER_SCALE = 2) || ((BSP_RENDER_SCALE = 3) && .defined(PLAYABLE_E1M1_SHADED_PROJECTOR)))
         sm      (TEXTURE_SIGN_SHADE), R12
   .endif
         move    R11, #$70
-        from    R13
+        from    R7
         ljmp    R11
         nop
-GSU_CACHE_KERNEL_END TextureUnpackNibbleLightmapROM
 .endif
+  .ifdef PLAYABLE_SWITCHED_LIGHTS
+SwitchedGridRequestEntry:
+        iwt     R0, #$4000
+        sm      (LIGHTMAP_ROM_BANK), R0
+        stop                         ; R14=source, R10=destination, R12=count.
+        nop
+SwitchedGridResume:
+        move    R0, #0
+        sm      (LIGHTMAP_ROM_BANK), R0
+        move    R12, #0
+        GSU_ABSOLUTE_GOTO TextureUnpackLightmapDone
+  .endif
+GSU_CACHE_KERNEL_END TextureUnpackLightmapSamplesROM
 
 .segment "GSU_AUX_CODE"
 
@@ -119,6 +123,8 @@ BRUSH_ARB_STAGE_CURSOR        = BRUSH_ARB_PREPASS_CURSOR
 BRUSH_ARB_STAGE_REMAINING     = BRUSH_ARB_PREPASS_REMAINING
 BRUSH_ARB_STAGE_WRITE_PTR     = BRUSH_ARB_POOL_CURSOR
 BRUSH_ARB_STAGE_CONTESTED     = BRUSH_ARB_LIGHTMAP_REF
+BRUSH_ARB_STAGE_HULL_MIN_X    = BRUSH_ARB_SORT_INDEX
+BRUSH_ARB_STAGE_HULL_MAX_X    = BRUSH_ARB_COPY_RETURN
 BRUSH_DIRECT_RETURN           = BRUSH_STATIC_RETURN
 
 BRUSH_ARB_STAGE_META          = 0
@@ -141,10 +147,8 @@ BRUSH_ARB_STAGE_VALID         = $8000
 LightmapPublishAdjustedAddress:
         lm      R0, (LIGHTMAP_MIN_BLOCK_T)
         lm      R6, (LIGHTMAP_WIDTH)
-        with    R0
         mult    R6
         lm      R1, (LIGHTMAP_MIN_BLOCK_S)
-        with    R0
         add     R1
         lm      R1, (LIGHTMAP_ROM_ADDRESS)
         with    R1
@@ -161,19 +165,18 @@ LightmapPublishAdjustedAddress:
 
 BrushCallExternalROM:
         sm      (BRUSH_LOAD_RETURN), R11
-        move    R9, #BSP_GSU_ROM2_BANK
+        iwt     R9, #BSP_GSU_ROM2_BANK
         from    R8
         ljmp    R9
         nop
 
 BrushArbiterDirectGroup:
         lm      R0, (BRUSH_TOKEN_CURSOR)
+        lm      R1, (BRUSH_TOKEN_COUNT)
+BrushArbiterDirectAdvance:
         inc     R0
         sm      (BRUSH_TOKEN_CURSOR), R0
 BrushArbiterDirectLoop:
-        lm      R0, (BRUSH_TOKEN_CURSOR)
-        lm      R1, (BRUSH_TOKEN_COUNT)
-        with    R0
         cmp     R1
         beq     BrushArbiterDirectDone
         nop
@@ -188,27 +191,26 @@ BrushArbiterDirectLoop:
         bpl     BrushArbiterDirectDone
         nop
         iwt     R1, #$03FF
-        with    R0
         and     R1
         sm      (BRUSH_CURRENT_LINK), R0
         jal     BrushRenderFragment
         nop
         lm      R0, (BRUSH_TOKEN_CURSOR)
-        inc     R0
-        sm      (BRUSH_TOKEN_CURSOR), R0
-        GSU_ABSOLUTE_GOTO BrushArbiterDirectLoop
+        lm      R1, (BRUSH_TOKEN_COUNT)
+        bra     BrushArbiterDirectAdvance
+        nop
 BrushArbiterDirectDone:
         GSU_ABSOLUTE_GOTO BrushArbiterDone
+        ; Preserve the exact GSU_AUX_CODE pre-.align-16 phase so source sizing stays >= relocated across all maps.
+        .res    6, $01
 
 ; Rare exact depth fallback for singleton spans and clipped edge clamps.
 BrushArbiterDepthLegacy:
         lm      R0, (TEXTURE_SPAN_X)
         BSP_SCALE_LOGICAL_TO_Q7 R0
         iwt     R1, #64
-        with    R0
         add     R1
         lm      R1, (CONVEX_MIN_X)
-        with    R0
         sub     R1
         bpl     BrushArbiterDepthNumeratorPositive
         nop
@@ -249,27 +251,31 @@ BrushArbiterStageCurrentRow:
         move    R0, #0
         sm      (BRUSH_ARB_STAGE_COUNT), R0
         sm      (BRUSH_ARB_STAGE_CONTESTED), R0
+.ifdef PLAYABLE_PAIRED_EXPANDED_GRID
+        sm      (TEXTURE_SIGN_SHADE), R0
+.endif
         ; The ROM filter completes all immutable Y tests before this pass
         ; performs any edge math. R10/R12 return its list cursor/count.
+        ibt     R4, #16
         move    R11, #BSP_LIGHTMAP_UNPACK_ROM_BANK
         iwt     R0, #.loword(BrushArbiterFilterRowROM)
-        from    R0
         ljmp    R11
         nop
 
 BrushArbiterStageCandidateLoop:
         moves   R12, R12
-        bne     BrushArbiterStageCandidatePresent
+        bne     BrushArbiterStageHasCandidates
         nop
-        GSU_ABSOLUTE_GOTO BrushArbiterStageComplete
+        GSU_ABSOLUTE_GOTO BrushArbiterStageEmpty
+BrushArbiterStageHasCandidates:
+        jal     TextureCacheActiveEdgeShaded
 BrushArbiterStageCandidatePresent:
-        movew   R0, (R10)
+        movew   R2, (R10)
         sm      (BRUSH_ARB_STAGE_CURSOR), R10
         sm      (BRUSH_ARB_STAGE_REMAINING), R12
-        sm      (BRUSH_ARB_CANDIDATE_CURSOR), R0
-        jal     BrushArbiterPrepareCandidateSpan
-        nop
-        moves   R0, R0
+        move    R10, R2
+        sm      (BRUSH_ARB_CANDIDATE_CURSOR), R10
+        jal     BrushArbiterPrepareCandidateSpanCached
         bne     BrushArbiterStageSpanPresent
         nop
         ; Do not publish empty horizontal clips. Besides shrinking contested
@@ -278,31 +284,31 @@ BrushArbiterStageCandidatePresent:
         GSU_ABSOLUTE_GOTO BrushArbiterStageCandidateAdvance
 
 BrushArbiterStageSpanPresent:
+        ; BrushArbiterPrepareCandidateSpan preserves R1=TEXTURE_SPAN_X,
+        ; R3=TEXTURE_SPAN_END_X, R6=CONVEX_MIN_X, and R7=CONVEX_MAX_X.
         lm      R10, (BRUSH_ARB_STAGE_WRITE_PTR)
-        lm      R1, (BRUSH_ARB_CANDIDATE_CURSOR)
-        movew   (R10), R1
+        lm      R2, (BRUSH_ARB_CANDIDATE_CURSOR)
+        movew   (R10), R2
         inc     R10
         inc     R10
-        lm      R0, (TEXTURE_SPAN_END_X)
-        with    R0
+        from    R3
         swap
-        lm      R1, (TEXTURE_SPAN_X)
-        with    R0
         or      R1
-        iwt     R1, #BRUSH_ARB_STAGE_VALID
-        with    R0
-        or      R1
+        iwt     R2, #BRUSH_ARB_STAGE_VALID
+        or      R2
         movew   (R10), R0
         inc     R10
         inc     R10
-        lm      R0, (CONVEX_MIN_X)
-        movew   (R10), R0
+        movew   (R10), R6
         inc     R10
         inc     R10
-        lm      R0, (CONVEX_MAX_X)
-        movew   (R10), R0
+        movew   (R10), R7
         inc     R10
         inc     R10
+.ifdef PLAYABLE_FLAT_BRUSH_PROJECTIVE_EDGE
+        .export FlatBrushStageSkipSTSite
+FlatBrushStageSkipSTSite:
+.endif
         lm      R0, (TEXTURE_LEFT_S)
         movew   (R10), R0
         inc     R10
@@ -319,101 +325,96 @@ BrushArbiterStageSpanPresent:
         movew   (R10), R0
         inc     R10
         inc     R10
+@StoreStageShade:
+.ifdef PLAYABLE_FLAT_BRUSH_PROJECTIVE_EDGE
+.assert @StoreStageShade - FlatBrushStageSkipSTSite = 24, error, "Flat brush stage S/T skip stride changed"
+.endif
+        ; Batch shade and stage-count reads before writing shade words to eliminate stw->lm stalls.
         lm      R0, (TEXTURE_LEFT_SHADE)
+        lm      R4, (TEXTURE_RIGHT_SHADE)
+        lm      R12, (BRUSH_ARB_STAGE_COUNT)
         movew   (R10), R0
         inc     R10
         inc     R10
-        lm      R0, (TEXTURE_RIGHT_SHADE)
-        movew   (R10), R0
+        movew   (R10), R4
 
-        ; Once one overlap is known the row remains contested. Otherwise scan
-        ; the prior staged inclusive intervals; equality is an overlap.
+        ; Test STAGE_COUNT == 0 first: the first span of every row cannot be
+        ; contested and skips the contested load. Keep R12 = STAGE_COUNT live
+        ; through the disjoint fast paths so RecordReady avoids reloading it.
+        moves   R12, R12
+        bne     @StageHasPrior
+        nop
+        sm      (BRUSH_ARB_STAGE_HULL_MIN_X), R1
+        sm      (BRUSH_ARB_STAGE_HULL_MAX_X), R3
+        bra     BrushArbiterStageRecordReady
+        nop
+@StageHasPrior:
         lm      R0, (BRUSH_ARB_STAGE_CONTESTED)
         moves   R0, R0
         bne     BrushArbiterStageRecordReady
         nop
-        lm      R12, (BRUSH_ARB_STAGE_COUNT)
-        moves   R12, R12
-        beq     BrushArbiterStageRecordReady
+        lm      R4, (BRUSH_ARB_STAGE_HULL_MIN_X)
+        from    R3
+        cmp     R4
+        bcc     @DisjointLeft
         nop
-        iwt     R9, #GSU_BRUSH_ROW_STAGE_OFFSET
-BrushArbiterStageOverlapLoop:
-        inc     R9
-        inc     R9
-        movew   R0, (R9)
-        moves   R0, R0
-        bpl     BrushArbiterStageOverlapAdvance
-        nop
-        move    R3, R0
-        with    R3
-        lob
-        with    R0
-        hib
-        iwt     R1, #$007F
-        with    R0
-        and     R1
-        lm      R1, (TEXTURE_SPAN_END_X)
-        with    R1
-        cmp     R3
-        bcc     BrushArbiterStageOverlapAdvance
-        nop
-        lm      R1, (TEXTURE_SPAN_X)
-        with    R0
+        lm      R5, (BRUSH_ARB_STAGE_HULL_MAX_X)
+        from    R5
         cmp     R1
-        bcc     BrushArbiterStageOverlapAdvance
+        bcc     @DisjointRight
         nop
-        move    R0, #1
-        sm      (BRUSH_ARB_STAGE_CONTESTED), R0
+        ; Interval [R1, R3] meets [R4, R5]: expand hull and scan in cold slot.
+        GSU_ABSOLUTE_GOTO BrushArbiterStageOverlapSlow
+@DisjointLeft:
+        sm      (BRUSH_ARB_STAGE_HULL_MIN_X), R1
         bra     BrushArbiterStageRecordReady
         nop
-BrushArbiterStageOverlapAdvance:
-        with    R9
-        add     #8
-        with    R9
-        add     #8
-        with    R9
-        add     #2
-        dec     R12
-        bne     BrushArbiterStageOverlapLoop
-        nop
-
+@DisjointRight:
+        sm      (BRUSH_ARB_STAGE_HULL_MAX_X), R3
 BrushArbiterStageRecordReady:
-        ; The last record word leaves R10 at +18; overlap scans preserve it.
+        ; The last record word leaves R10 at +18 and R12 = BRUSH_ARB_STAGE_COUNT.
         inc     R10
         inc     R10
         sm      (BRUSH_ARB_STAGE_WRITE_PTR), R10
-        lm      R0, (BRUSH_ARB_STAGE_COUNT)
-        inc     R0
-        sm      (BRUSH_ARB_STAGE_COUNT), R0
+        inc     R12
+        sm      (BRUSH_ARB_STAGE_COUNT), R12
 
 BrushArbiterStageCandidateAdvance:
         lm      R10, (BRUSH_ARB_STAGE_CURSOR)
         lm      R12, (BRUSH_ARB_STAGE_REMAINING)
 BrushArbiterStageMetadataAdvance:
         inc     R10
-        inc     R10
         dec     R12
-        GSU_ABSOLUTE_GOTO BrushArbiterStageCandidateLoop
+        beq     BrushArbiterStageComplete
+        inc     R10
+        GSU_ABSOLUTE_GOTO BrushArbiterStageCandidatePresent
 
 BrushArbiterStageComplete:
+        lm      R0, (BRUSH_ARB_STAGE_COUNT)
+        moves   R0, R0
+        beq     BrushArbiterStageEmpty
+        nop
+        sm      (BRUSH_ARB_STAGE_REMAINING), R0
         iwt     R0, #GSU_BRUSH_ROW_STAGE_OFFSET
         sm      (BRUSH_ARB_STAGE_CURSOR), R0
-        lm      R0, (BRUSH_ARB_STAGE_COUNT)
-        sm      (BRUSH_ARB_STAGE_REMAINING), R0
         lm      R0, (BRUSH_ARB_STAGE_CONTESTED)
         moves   R0, R0
         bne     BrushArbiterStageContested
         nop
         move    R0, #2
-        bra     BrushArbiterStageReturn
+BrushArbiterStageReturn:
+        lm      R11, (BRUSH_ARB_STAGE_RETURN)
+        ret
         nop
+BrushArbiterStageEmpty:
+        ; Both callers (BrushArbiterRowLoop and T4BrushArbiterStageRow) advance
+        ; directly to the next row when no spans were staged.
+        GSU_ABSOLUTE_GOTO BrushArbiterRowDone
 BrushArbiterStageContested:
         jal     BrushArbiterSortStagedRow
         nop
         move    R0, #1
-BrushArbiterStageReturn:
-        lm      R11, (BRUSH_ARB_STAGE_RETURN)
-        ret
+        bra     BrushArbiterStageReturn
         nop
         ; Retain every later auxiliary helper and overlay address. Padding is
         ; beyond RET's mandatory delay slot and never executes.
@@ -426,20 +427,37 @@ TextureDivideQ12PackedTail:
         add     R1
         bpl     @BankReady
         nop
-        inc     R0
+        GSU_ABSOLUTE_GOTO TextureDivideQ12PackedUpper
 @BankReady:
         romb
         iwt     R4, #GSU_DIVIDE_Q12_RECIPROCAL_ROM_ADDRESS
         with    R4
         or      R1
         GSU_SET_ROM_BUFFER_ADDRESS R4
-        move    R12, #0
+        move    R6, #0
         BSP_ROM_LOAD_WORD R13
         jmp     R10
         nop
+TextureDivideQ12PackedUpper:
+        inc     R0
+        romb
+        iwt     R4, #.loword(TextureDivideQ12PackedUpperROM)
+        move    R13, #BSP_GSU_ROM2_BANK
+        from    R4
+        ljmp    R13
+        nop
 .endif
-.assert * - BrushArbiterStageCurrentRow <= $166, error, "Brush row staging exceeds its pinned slot"
-        .res $166 - (* - BrushArbiterStageCurrentRow), $01
+.if .defined(PLAYABLE_LIGHTMAP_AT_RASTER) && (BSP_RENDER_SCALE = 3)
+; The shade projector finished before this fetch. A clipped face never
+; reserves the lightmap cache or stops the painter to load its samples.
+WorldLightmapRasterTarget:
+        sm      (TEXTURE_RASTER_RETURN), R11
+        jal     TextureLoadFaceLightmap
+        lm      R11, (TEXTURE_RASTER_RETURN)
+        GSU_ABSOLUTE_GOTO TextureRasterPolygonShaded
+.endif
+.assert * - BrushArbiterStageCurrentRow <= $156, error, "Brush row staging exceeds its pinned slot"
+        .res $156 - (* - BrushArbiterStageCurrentRow), $01
 
 ; Publish one immutable prepared record into the standard span globals, then
 ; join the retained material and composition path in the selected replay order.
@@ -451,6 +469,7 @@ BrushArbiterLoadStagedCandidate:
         GSU_ABSOLUTE_GOTO BrushArbiterRowDone
 BrushArbiterStagedCandidatePresent:
         lm      R10, (BRUSH_ARB_STAGE_CURSOR)
+BrushArbiterStagedCandidatePresentR10:
         movew   R0, (R10)
         sm      (BRUSH_ARB_CANDIDATE_CURSOR), R0
         inc     R10
@@ -459,14 +478,11 @@ BrushArbiterStagedCandidatePresent:
         moves   R0, R0
         bpl     BrushArbiterAdvanceStagedCandidate
         nop
-        move    R1, R0
-        with    R1
+        to      R1
         lob
         sm      (TEXTURE_SPAN_X), R1
-        with    R0
         hib
-        iwt     R1, #$007F
-        with    R0
+        ibt     R1, #$7F
         and     R1
         sm      (TEXTURE_SPAN_END_X), R0
         inc     R10
@@ -477,6 +493,10 @@ BrushArbiterStagedCandidatePresent:
         inc     R10
         movew   R0, (R10)
         sm      (CONVEX_MAX_X), R0
+.ifdef PLAYABLE_FLAT_BRUSH_PROJECTIVE_EDGE
+        .export FlatBrushLoadSkipSTSite
+FlatBrushLoadSkipSTSite:
+.endif
         inc     R10
         inc     R10
         movew   R0, (R10)
@@ -495,6 +515,10 @@ BrushArbiterStagedCandidatePresent:
         sm      (TEXTURE_RIGHT_T), R0
         inc     R10
         inc     R10
+@FlatLoadShade:
+.ifdef PLAYABLE_FLAT_BRUSH_PROJECTIVE_EDGE
+.assert @FlatLoadShade - FlatBrushLoadSkipSTSite = 26, error, "Flat brush load S/T skip stride changed"
+.endif
         movew   R0, (R10)
         sm      (TEXTURE_LEFT_SHADE), R0
         inc     R10
@@ -504,16 +528,21 @@ BrushArbiterStagedCandidatePresent:
         GSU_ABSOLUTE_GOTO BrushArbiterCandidateSpanPresent
 
 BrushArbiterAdvanceStagedCandidate:
-        lm      R0, (BRUSH_ARB_STAGE_CURSOR)
-        with    R0
-        add     #10
-        with    R0
-        add     #10
-        sm      (BRUSH_ARB_STAGE_CURSOR), R0
         lm      R0, (BRUSH_ARB_STAGE_REMAINING)
         dec     R0
         sm      (BRUSH_ARB_STAGE_REMAINING), R0
-        GSU_ABSOLUTE_GOTO BrushArbiterLoadStagedCandidate
+        beq     BrushArbiterStagedRowDone
+        nop
+        lm      R10, (BRUSH_ARB_STAGE_CURSOR)
+        ibt     R1, #20
+        with    R10
+        add     R1
+        sm      (BRUSH_ARB_STAGE_CURSOR), R10
+        bra     BrushArbiterStagedCandidatePresentR10
+        nop
+BrushArbiterStagedRowDone:
+        GSU_ABSOLUTE_GOTO BrushArbiterRowDone
+        .res $86 - (* - BrushArbiterLoadStagedCandidate), $01 ; Unreachable; keep BrushArbiterSortStagedRow aligned across maps.
 
 ; Stable near-to-far bubble sort for the rare contested technique-4 row.
 ; The farther endpoint is a conservative cheap key; equal keys retain the
@@ -605,12 +634,166 @@ BrushArbiterSortStagedEnd:
 .if .defined(GSU_PLATFORM_HEIGHTS) && !.defined(QC_SECRET_DOOR_COUNT)
 .include "BrushResolveMoverVertex.sgs"
 .endif
+.if .defined(PLAYABLE_E1M1_X3_WORLD_CLIP) && (BSP_RENDER_SCALE = 3) && !.defined(PACKET_DEPTH_INLINE_UP)
+.include "PacketDepthUp.sgs"
+.endif
+.ifdef PLAYABLE_WORLD_SCREEN_CACHE
+  .if BSP_RENDER_SCALE = 3
+BuildWorldScreenCacheLaunch:
+        sm      (CONVEX_OUTPUT_CURSOR), R8
+        sm      (CONVEX_EDGE_COUNT), R9
+        iwt     R10, #PACKET_VIEW_CACHE+6
+        iwt     R5, #GSU_WORLD_SCREEN_CACHE_OFFSET
+        lm      R7, (GSU_TELEMETRY_PACKET_VERTEX_COUNT)
+        GSU_ABSOLUTE_GOTO BuildWorldScreenCacheRAM
+BuildWorldScreenCacheClippedCold:
+        ; Delay slot of bne decremented R10 from +6 to +5.
+        sub     R0
+        ramb                            ; bank $70
+        iwt     R0, #$8000
+        movew   (R5), R0
+        move    R0, #1
+        ramb                            ; bank $71
+        with    R10
+        add     #9                      ; +5 + 9 = next +6
+        with    R5
+        add     #4
+        dec     R7
+        bne     :+
+        nop
+        GSU_ABSOLUTE_GOTO BuildPacketViewCacheDone
+:       GSU_ABSOLUTE_GOTO BuildWorldScreenCacheRAM
+BuildWorldScreenCacheMissReturnRAM:
+        lm      R10, (CONVEX_CURRENT_PTR)
+        GSU_ABSOLUTE_GOTO BuildWorldScreenCacheReprimeRAM
+BuildWorldScreenCacheZeroDepthCold:
+        iwt     R2, #BSP_VIEW_CENTER_Y_Q7
+        iwt     R1, #BSP_VIEW_CENTER_X_Q7
+        with    R10
+        sub     #4                      ; +4 -> +0
+        GSU_ABSOLUTE_GOTO BuildWorldScreenCacheStoreXY
+  .else
+BuildWorldScreenCacheLaunch:
+        sm      (CONVEX_OUTPUT_CURSOR), R8
+        sm      (CONVEX_EDGE_COUNT), R9
+    .ifdef PLAYABLE_WORLD_SCREEN_CACHE_FLAT_ONLY
+        iwt     R4, #GSU_COMMAND_OFFSET+5
+        moveb   R0, (R4)
+        sub     #3
+        beq     :+
+        nop
+        GSU_ABSOLUTE_GOTO BuildPacketViewCacheDone
+:
+    .endif
+        iwt     R10, #PACKET_VIEW_CACHE+6
+        iwt     R5, #GSU_WORLD_SCREEN_CACHE_OFFSET
+        lm      R7, (GSU_TELEMETRY_PACKET_VERTEX_COUNT)
+        GSU_ABSOLUTE_GOTO BuildWorldScreenCacheRAM
+BuildWorldScreenCacheMissReturnRAM:
+        lm      R10, (CONVEX_CURRENT_PTR)
+        GSU_ABSOLUTE_GOTO BuildWorldScreenCacheReprimeRAM
+  .endif
+.endif
 .assert * - BrushArbiterSortStagedRow <= $B7, error, "Brush sort exceeds its pinned slot"
 .res $B7 - (* - BrushArbiterSortStagedRow), $01
 
 .assert * - TexturePrepareFaceEndpointBatch <= GSU_AUX_CODE_CAPACITY, error, "Auxiliary GSU helpers exceed their staged overlay"
 
 .segment "GSU_SKY_ROM_CODE"
+
+.ifdef PLAYABLE_SWITCHED_LIGHTS
+; R14 names the checked offset or the three local pointers, ordered by
+; lower lamp off, higher lamp off, and both lamps off. R0 keeps the
+; intersection with the frame's frozen mask, and R7 keeps the data bank.
+SwitchedGridSelectVariantROM:
+        ibt     R4, #$40
+        to      R6
+        from    R5
+        and     R4
+        bne     @TwoLamp
+        nop
+        iwt     R7, #$FFFE
+        bra     @ReadPointer
+        nop
+@TwoLamp:
+        ibt     R4, #$3F
+        with    R5
+        and     R4
+        cmp     R5
+        beq     @Third
+        nop
+        move    R4, R5
+        with    R4
+        sub     #1
+        with    R4
+        and     R5
+        cmp     R4
+        bne     @ReadPointer
+        nop
+        bra     @Second
+        nop
+@Third:
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+@Second:
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+@ReadPointer:
+        BSP_ROM_LOAD_WORD R4
+        GSU_SET_ROM_BUFFER_ADDRESS R4
+        iwt     R4, #.loword(TextureLoadFaceLightmapCache)
+        move    R13, #$70
+        from    R4
+        ljmp    R13
+        nop
+.endif
+
+.ifdef PLAYABLE_COMPACT_Q12_RECIPROCALS
+; The high bit of the doubled tail index selects this bank. The next
+; bits above the low nibble index four-byte groups. The low nibble is
+; the delta shift.
+TextureDivideQ12PackedUpperROM:
+        ; Preserve R12 across packed-upper lookup (TextureDivideQ12 pre-zeroes R12;
+        ; TextureEndpointBatch holds packed span X bounds in R12). Use R6 for the
+        ; shift count and carry R12 back through dead R2 across the return LJMP.
+        ibt     R4, #14
+        to      R6
+        from    R1
+        and     R4
+        with    R1
+        lsr
+        with    R1
+        lsr
+        iwt     R4, #$0FFC
+        with    R1
+        and     R4
+        iwt     R4, #GSU_DIVIDE_Q12_RECIPROCAL_ROM_ADDRESS
+        with    R1
+        or      R4
+        GSU_SET_ROM_BUFFER_ADDRESS R1
+        BSP_ROM_LOAD_WORD R13
+        BSP_ROM_LOAD_WORD R1
+        moves   R6, R6
+        beq     @DeltaReady
+        nop
+@Shift:
+        with    R1
+        lsr
+        dec     R6
+        bne     @Shift
+        nop
+@DeltaReady:
+        with    R1
+        and     #3
+        with    R13
+        sub     R1
+        move    R2, R12
+        iwt     R4, #.loword(TextureDivideQ12UpperReturn)
+        move    R12, #$70
+        from    R4
+        ljmp    R12
+        nop
+.endif
 
 BrushLoadDirectSafetyROM:
         move    R0, #0
@@ -622,18 +805,15 @@ BrushLoadDirectSafetyROM:
         ; exact arbiter until a proof binds the actual viewport and focal.
         lm      R0, (BRUSH_OVERLAY_FLAGS)
         move    R1, #BSP_OVERLAY_EXTERNAL_BSP
-        with    R0
         and     R1
         beq     BrushLoadDirectSafetyDone
         nop
         lm      R0, (BRUSH_OVERLAY_FLAGS)
-        with    R0
         and     #BSP_OVERLAY_FLY_STATICS
         bne     BrushLoadDirectSafetyDone
         nop
         lm      R0, (ALIAS_VISIBILITY_SOURCE_ROW)
         iwt     R1, #BSP_BRUSH_REPLAY_ROW_COUNT
-        with    R0
         cmp     R1
         bcs     BrushLoadDirectSafetyDone
         nop
@@ -641,7 +821,6 @@ BrushLoadDirectSafetyROM:
         with    R1
         and     #7
   .repeat 3
-        with    R0
         lsr
   .endrepeat
         iwt     R4, #BSP_BRUSH_DIRECT_ADDRESS
@@ -662,7 +841,6 @@ BrushLoadDirectSafetyBitLoop:
         bra     BrushLoadDirectSafetyBitLoop
         nop
 BrushLoadDirectSafetyBitReady:
-        with    R0
         and     R2
         beq     BrushLoadDirectSafetyDone
         nop
@@ -689,14 +867,11 @@ BrushLoadExternalActiveROM:
         move    R0, #1
 .else
         iwt     R1, #BSP_BRUSH_REPLAY_ROW_COUNT
-        with    R0
         cmp     R1
         bcs     BrushLoadExternalActiveMissing
         nop
         move    R1, R0
-        with    R0
         add     R0
-        with    R0
         add     R1
         iwt     R4, #BSP_BRUSH_XACTIVE_ADDRESS
         with    R4
@@ -724,12 +899,10 @@ BrushLoadExternalActiveDone:
 BrushFindExternalStaticROM:
         lm      R0, (BRUSH_TRANSFORM_CURSOR)
         iwt     R1, #BSP_BRUSH_XSTATIC_COUNT
-        with    R0
         cmp     R1
         beq     BrushFindExternalStaticMissing
         nop
         lm      R0, (BRUSH_EXTERNAL_ACTIVE_LO)
-        with    R0
         and     #1
         beq     BrushFindExternalStaticAdvance
         nop
@@ -760,11 +933,9 @@ BrushFindExternalStaticAdvance:
         move    R3, #0
 BrushFindExternalStaticShift:
         lm      R0, (BRUSH_EXTERNAL_ACTIVE_HI)
-        with    R0
         lsr
         sm      (BRUSH_EXTERNAL_ACTIVE_HI), R0
         lm      R0, (BRUSH_EXTERNAL_ACTIVE_LO)
-        with    R0
         ror
         sm      (BRUSH_EXTERNAL_ACTIVE_LO), R0
         lm      R0, (BRUSH_TRANSFORM_CURSOR)

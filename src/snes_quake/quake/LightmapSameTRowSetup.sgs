@@ -7,8 +7,7 @@ TextureLightmapSameTSelect:
         bne     TextureLightmapSameTUseExisting
         nop
         lm      R0, (TEXTURE_SPAN_DEN)
-        ibt     R1, #3
-        cmp     R1
+        sub     #3
         bcc     TextureLightmapSameTUseExisting
         nop
         lm      R1, (TEXTURE_BLOCK_END_T)

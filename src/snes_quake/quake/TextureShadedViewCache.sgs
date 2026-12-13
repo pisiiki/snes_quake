@@ -1,0 +1,76 @@
+; The linked packet indices and the sequential UV stream describe the
+; same contour. Keep both cursors live until all clip records are complete.
+.macro CopyShadedViewContour
+.local Vertex
+        lm      R10, (CONVEX_INDEX_PTR)
+        lm      R9, (CONVEX_FACE_VERTICES)
+        sm      (CONVEX_OUTPUT_COUNT), R9
+        iwt     R8, #TEXTURE_VIEW_A
+        move    R7, #0
+        iwt     R1, #PACKET_VIEW_CACHE
+Vertex:
+        movew   R3, (R10)
+        from    R3
+        add     R3
+        add     R0
+        add     R0
+        to      R4
+        add     R1
+        movew   R0, (R4)
+        movew   (R8), R0
+        inc     R4
+        inc     R4
+        inc     R8
+        inc     R8
+        BSP_ROM_LOAD_WORD R5
+        movew   R0, (R4)
+        movew   (R8), R0
+        inc     R4
+        inc     R4
+        inc     R8
+        inc     R8
+        movew   R0, (R4)
+        inc     R4
+        inc     R4
+        movew   R2, (R4)
+        movew   (R8), R0
+        with    R7
+        or      R2
+        inc     R8
+        inc     R8
+        inc     R10
+        inc     R10
+        movew   (R8), R5
+        inc     R8
+        inc     R8
+        BSP_ROM_LOAD_WORD R6
+        movew   (R8), R6
+        inc     R8
+        dec     R9
+        bne     Vertex
+        inc     R8
+.endmacro
+
+.macro PublishShadedViewContour
+        sm      (CONVEX_INDEX_PTR), R10
+        sm      (CONVEX_OUTPUT_CURSOR), R8
+        sm      (CONVEX_EDGE_COUNT), R9
+        sm      (TEXTURE_CLIP_OUTCODE), R7
+        sm      (CLIP_VERTEX_INDEX), R3
+        sm      (TEXTURE_CUR_S), R5
+        sm      (TEXTURE_CUR_T), R6
+.endmacro
+
+.macro DefineX3ShadedViewCopy entry
+  .ifblank entry
+.export TextureCopyX3ShadedContour
+TextureCopyX3ShadedContour:
+  .else
+.export entry
+entry:
+  .endif
+        CopyShadedViewContour
+        PublishShadedViewContour
+        jmp     R13
+        nop
+.endmacro

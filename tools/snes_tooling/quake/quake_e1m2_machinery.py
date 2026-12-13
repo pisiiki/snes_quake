@@ -163,6 +163,11 @@ def e1m2_machinery_constants(machinery):
         f"QC_EXIT_VARIANT_SLOTS = {(max(m['inlineModel'] for m in movers) + 2) & ~1}",
         f"QC_E1M2_SILVER_GROUP = {next(i for i, group in enumerate(groups) if group['id'] == key_group)}",
     ]
+    if "platforms" in machinery:
+        first, second = machinery["platforms"]
+        if (first, second) != (len(movers) - 2, len(movers) - 1):
+            raise ValueError("the E1M4 lifts must occupy the final two mover slots")
+        lines.extend(("QC_E1M4_LIFTS = 1", f"QC_E1M4_PLATFORM_FIRST = {first}"))
     if gold_key:
         lines.append("QC_E1M3_GOLD_KEY = 1")
         lines.append(f"QC_E1M3_PLATFORM = {next(i for i, m in enumerate(movers) if 'useTriggers' in m)}")
@@ -240,5 +245,28 @@ def e1m2_machinery_outputs(machinery):
             words("QCE1M3Rider" + label, (m["rider"][field][axis] + 32768 if "rider" in m else 0
                                          for m in movers))
         words("QCE1M3RiderFloor", (m["rider"]["floorQ4"] if "rider" in m else 0 for m in movers))
+        lines.append("        .popseg")
+    if "platforms" in machinery:
+        platforms = [movers[index] for index in machinery["platforms"]]
+        lines.append("QCE1M4CenterOffsets:")
+        lines.extend(f"        .word QCE1M4Center{slot}-QCE1M2GroupBounds" for slot in range(len(platforms)))
+        for slot, platform in enumerate(platforms):
+            words(f"QCE1M4Center{slot}", bounds(platform["centerTouch"]))
+        for label, key in (("Duration", "ticksQ6"), ("Wait", "platformWaitQ6"),
+                           ("OccupiedWait", "occupiedWaitQ6")):
+            words("QCE1M4" + label, (platform[key] for platform in platforms))
+        words("QCE1M4RiderBounds", (value for platform in platforms for lo, hi in
+              zip(platform["rider"]["eyeMinQ4"], platform["rider"]["eyeMaxQ4"], strict=True)
+              for value in (lo, hi - lo + 1)))
+        words("QCE1M4RiderFloor", (platform["rider"]["floorQ4"] for platform in platforms))
+        path_q4 = []
+        for label, key in (("Ascent", "trajectoryQ4"), ("Descent", "descentQ4")):
+            offsets = []
+            for platform in platforms:
+                offsets.append(len(path_q4) * 2)
+                path_q4.extend(platform[key])
+            words(f"QCE1M4{label}Offsets", offsets)
+        lines += ['        .pushseg', '        .segment "BSP_QUAKEC_MOVER_PATHS"']
+        words("QCE1M4PathQ4", path_q4)
         lines.append("        .popseg")
     return {E1M2_MACHINERY_INCLUDE: ("\n".join(lines) + "\n").encode("ascii")}

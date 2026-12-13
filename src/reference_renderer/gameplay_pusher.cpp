@@ -143,6 +143,8 @@ void GameplaySession::Impl::qc_step()
         if (intermission_phase != 2 && constant("QC_MEGA_COUNT"))
             mega_rot();
         grunt_tick(elapsed_units);
+        if (assets().manifest.at("metadata").at("gameplay").contains("zombieIdleVoice"))
+            start_zombie_tick(elapsed_units);
     }
 }
 

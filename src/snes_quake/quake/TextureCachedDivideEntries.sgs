@@ -38,7 +38,11 @@ TexturePerspectiveSampleSpanBufferedFallbackCached:
         ; floor(product/32768) = high*2 + low bit 15.
         with    R4
         add     R4
+.if .defined(PLAYABLE_E1M1_X3_WORLD_CLIP) && (BSP_RENDER_SCALE = 3)
+        rol                            ; Same doubled high word and carry-in as ADC R0.
+.else
         adc     R0
+.endif
         with    R3
         add     R0
         ; Let t be the low 15 bits of numerator*reciprocal. R4 already holds
@@ -49,14 +53,16 @@ TexturePerspectiveSampleSpanBufferedFallbackCached:
         ; correction product. Preserve the complete comparison in cold AUX
         ; code for the remaining inputs.
         ; Recover t from the doubled low product already left in R4.
-        with    R4
+        from    R4
         lsr
-        with    R4
-        cmp     R8
+        sub     R8
         bcs     TextureDivideQ12Ready
         nop
         GSU_ABSOLUTE_GOTO TextureDivideQ12CorrectionCold
 TextureDivideQ12Ready:
         ret
         nop
+.if .defined(PLAYABLE_E1M1_X3_WORLD_CLIP) && (BSP_RENDER_SCALE = 3)
+        .res 3, $01                    ; Keep the following cache entry pinned.
+.endif
 .endif

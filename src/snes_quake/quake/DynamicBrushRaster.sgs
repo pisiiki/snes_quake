@@ -3,19 +3,19 @@
 
 BRUSH_RASTER_STATE             = BRUSH_STATE + $0040
 BRUSH_RASTER_RETURN            = GSU_BRUSH_RASTER_RETURN_OFFSET
-BRUSH_TOKEN_RETURN             = BRUSH_RASTER_STATE + $02
+BRUSH_TOKEN_RETURN             = CLIP_I1_Y
 BRUSH_TEXTURE_LOAD_RETURN      = BRUSH_RASTER_STATE + $04
-BRUSH_TOKEN_CURSOR             = BRUSH_RASTER_STATE + $06
+BRUSH_TOKEN_CURSOR             = GSU_BRUSH_TOKEN_CURSOR_OFFSET
 BRUSH_CURRENT_TOKEN            = BRUSH_RASTER_STATE + $08
-BRUSH_CURRENT_LINK             = BRUSH_RASTER_STATE + $0A
-BRUSH_CURRENT_FRAGMENT_ID      = BRUSH_RASTER_STATE + $0C
-BRUSH_CURRENT_PACKED_FACE      = BRUSH_RASTER_STATE + $0E
+BRUSH_CURRENT_LINK             = CLIP_OUT_RIGHT
+BRUSH_CURRENT_FRAGMENT_ID      = CLIP_IN_UP
+BRUSH_CURRENT_PACKED_FACE      = CLIP_IN_DEPTH
 BRUSH_CURRENT_SOURCE_FACE      = BRUSH_RASTER_STATE + $10
 BRUSH_CURRENT_LOCAL_FACE       = BRUSH_RASTER_STATE + $12
-BRUSH_FRAGMENT_FIRST_VERTEX_LO = BRUSH_RASTER_STATE + $14
-BRUSH_FRAGMENT_FIRST_VERTEX_HI = BRUSH_RASTER_STATE + $16
-BRUSH_FRAGMENT_VERTEX_COUNT    = BRUSH_RASTER_STATE + $18
-BRUSH_WORLD_ACTIVE_TEXTURE     = BRUSH_RASTER_STATE + $1A
+BRUSH_FRAGMENT_FIRST_VERTEX_LO = CLIP_EDGE_Y
+BRUSH_FRAGMENT_FIRST_VERTEX_HI = CLIP_I0_X
+BRUSH_FRAGMENT_VERTEX_COUNT    = CLIP_I0_Y
+BRUSH_WORLD_ACTIVE_TEXTURE     = TRI_RETURN
 BRUSH_VERTEX_X_Q2              = BRUSH_RASTER_STATE + $1E
 BRUSH_VERTEX_Y_Q2              = BRUSH_RASTER_STATE + $20
 BRUSH_VERTEX_Z_Q2              = BRUSH_RASTER_STATE + $22
@@ -27,21 +27,22 @@ BRUSH_FRAGMENT_RETURN          = BRUSH_RASTER_STATE + $2C
 BRUSH_VERTEX_RETURN            = BRUSH_RASTER_STATE + $2E
 BRUSH_POLYGON_RETURN           = BRUSH_RASTER_STATE + $30
 BRUSH_COORD_RETURN             = BRUSH_RASTER_STATE + $32
-.if .defined(PLAYABLE_MAP_ID) && .defined(PLAYABLE_BRUSH_FRAGMENT_AFFINE) && (BSP_RENDER_SCALE = 2)
+.if .defined(PLAYABLE_MAP_ID) && .defined(PLAYABLE_BRUSH_FRAGMENT_AFFINE) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_E1M1_X3_WORLD_CLIP))
         .assert !.defined(BSP_BRUSH_ROTATED_YZ), error, "Affine brush setup requires axial texture coordinates"
         ; These values expire before clipping or polygon rasterization.
-BRUSH_AFFINE_S_VERTEX          = BRUSH_RASTER_STATE + $30
-BRUSH_AFFINE_S_SCALE           = BRUSH_RASTER_STATE + $32
-BRUSH_AFFINE_S_BIAS            = BRUSH_RASTER_STATE + $34
-BRUSH_AFFINE_T_VERTEX          = BRUSH_RASTER_STATE + $36
-BRUSH_AFFINE_T_SCALE           = BRUSH_RASTER_STATE + $38
-BRUSH_AFFINE_T_BIAS            = BRUSH_RASTER_STATE + $3A
+BRUSH_AFFINE_S_VERTEX          = TEXTURE_BASE_S
+BRUSH_AFFINE_S_SCALE           = TEXTURE_DELTA_S
+BRUSH_AFFINE_S_BIAS            = TEXTURE_BASE_T
+BRUSH_AFFINE_T_VERTEX          = TEXTURE_DELTA_T
+BRUSH_AFFINE_T_SCALE           = TEXTURE_BASE_DEPTH
+BRUSH_AFFINE_T_BIAS            = TEXTURE_DELTA_DEPTH
 .endif
 BRUSH_TEXTURE_OVERRIDE_CURSOR  = BRUSH_RASTER_STATE + $3C
 BRUSH_CURRENT_LEAF_KEY         = BRUSH_RASTER_STATE + $3E
-BRUSH_FACE_CULL_RETURN         = BRUSH_STATE + $84
-BRUSH_WORLD_FACE_POINTER       = BRUSH_STATE + $86
-BRUSH_FRAGMENT_LOAD_RETURN     = BRUSH_STATE + $88
+BRUSH_FACE_CULL_RETURN         = CLIP_I1_X
+BRUSH_WORLD_FACE_POINTER       = TRI_INVALID
+BRUSH_FRAGMENT_LOAD_RETURN     = CLIP_EDGE_X
+BRUSH_FACING_LAZY_RETURN       = BRUSH_FRAGMENT_LOAD_RETURN
 BRUSH_CLIP_RETURN              = BRUSH_COORD_RETURN
 
 .assert BRUSH_RASTER_STATE + $40 <= BRUSH_SLOT_TABLE, error, "Brush raster state overlaps slot table"
@@ -60,97 +61,94 @@ BrushRenderMixedTokensAtCursor:
         move    R0, #0
 .endif
         sm      (BRUSH_TOKEN_CURSOR), R0
-        iwt     R0, #FACES
-        sm      (BRUSH_WORLD_FACE_POINTER), R0
-        iwt     R0, #$FFFF
-        sm      (BRUSH_WORLD_ACTIVE_TEXTURE), R0
-BrushMixedTokenLoop:
-        lm      R0, (BRUSH_TOKEN_CURSOR)
-        lm      R1, (BRUSH_TOKEN_COUNT)
-        with    R0
-        cmp     R1
-        bne     BrushMixedTokenPresent
+        iwt     R1, #FACES
+        sm      (BRUSH_WORLD_FACE_POINTER), R1
+        iwt     R1, #$FFFF
+        sm      (BRUSH_WORLD_ACTIVE_TEXTURE), R1
+        bra     BrushMixedTokenLoop
         nop
-        GSU_ABSOLUTE_GOTO BrushRenderMixedDone
 BrushMixedTokenPresent:
-        move    R1, R0
-        with    R1
-        add     R1
         iwt     R10, #BRUSH_TOKENS
         with    R10
-        add     R1
-        movew   R0, (R10)
-        sm      (BRUSH_CURRENT_TOKEN), R0
-        moves   R0, R0
-        bmi     BrushMixedFragment
+        add     R0
+        movew   R3, (R10)
+        from    R3
+        add     R3                      ; C = bit 15 (Fragment), N = bit 14 (LeafMarker), R3 preserved.
+        bcs     BrushMixedFragment
         nop
-        move    R2, R0
-        iwt     R1, #BRUSH_TOKEN_ALIAS_TAG
-        with    R2
-        and     R1
-        bne     BrushMixedAlias
-        nop
-        move    R2, R0
-        iwt     R1, #BRUSH_TOKEN_LEAF_TAG
-        with    R2
-        and     R1
-        bne     BrushMixedLeafMarker
+        bmi     BrushMixedLeafMarker
+        add     R0                      ; Delay slot: N = bit 13 (Alias); harmless if LeafMarker taken.
+        bmi     BrushMixedAlias
         nop
 .if .defined(QUAKE_MSU_WORLD_KEEP) && (BSP_RENDER_SCALE = 2)
+        sm      (BRUSH_CURRENT_TOKEN), R3
         jal     MsuMixedWorldGateThunk
-.elseif .defined(E1M1_FLY_LARGE_PACKET) && (BSP_RENDER_SCALE = 2) && !.defined(QUAKE_MSU_CACHE) && (BSP_COMPOSED_CACHE_SELECTED_FACE_COUNT = 0)
+.elseif .defined(PLAYABLE_EMPTY_COMPOSED) && !.defined(QUAKE_MSU_CACHE) && (BSP_COMPOSED_CACHE_SELECTED_FACE_COUNT = 0)
+  .if .defined(PLAYABLE_FLAT_MONOTONE_RASTER) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_FLAT_X3_CODE))
+        .export FlatMixedWorldFaceTarget, FlatMixedWorldFaceFullTarget
+FlatMixedWorldFaceFullTarget = BrushRenderWorldFace
+FlatMixedWorldFaceTarget = *+2
+  .endif
         jal     BrushRenderWorldFace
 .else
-  .if .defined(PLAYABLE_FLAT_MONOTONE_RASTER) && (BSP_RENDER_SCALE = 2)
-        .export FlatMixedWorldFaceTarget, BrushTryRenderComposedWorldFace
+  .if .defined(PLAYABLE_FLAT_MONOTONE_RASTER) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_FLAT_X3_CODE))
+        .export FlatMixedWorldFaceTarget, FlatMixedWorldFaceFullTarget
+FlatMixedWorldFaceFullTarget = BrushTryRenderComposedWorldFace
 FlatMixedWorldFaceTarget = *+2
   .endif
         jal     BrushTryRenderComposedWorldFace
 .endif
+BrushMixedTokenAdvance:
+        lm      R0, (BRUSH_TOKEN_CURSOR)
+        lm      R1, (BRUSH_TOKEN_COUNT)
+        inc     R0
+        sm      (BRUSH_TOKEN_CURSOR), R0
+BrushMixedTokenCheck:
+        cmp     R1
+        bne     BrushMixedTokenPresent
+        add     R0                      ; Delay slot: 2*cursor (harmless if done).
+BrushRenderMixedDone:
+        lm      R11, (BRUSH_RASTER_RETURN)
+        ret
         nop
-        bra     BrushMixedTokenAdvance
+BrushMixedTokenLoop:
+        lm      R1, (BRUSH_TOKEN_COUNT)
+        bra     BrushMixedTokenCheck
         nop
 BrushMixedLeafMarker:
         iwt     R1, #BRUSH_TRAVERSAL_NODE_MASK
-        with    R0
+        from    R3
         and     R1
         sm      (BRUSH_CURRENT_LEAF_KEY), R0
         jal     BrushRenderLeafGroup
-        nop
-        iwt     R0, #$FFFF
+        ibt     R0, #$FF
         sm      (BRUSH_WORLD_ACTIVE_TEXTURE), R0
-        GSU_ABSOLUTE_GOTO BrushMixedTokenLoop
+        lm      R0, (BRUSH_TOKEN_CURSOR)
+        bra     BrushMixedTokenLoop
+        nop
 BrushMixedAlias:
         lm      R0, (BRUSH_OVERLAY_FLAGS)
         move    R1, #BSP_OVERLAY_SKY_DEFER
-        with    R0
         and     R1
         bne     BrushMixedTokenAdvance
         nop
+        sm      (BRUSH_CURRENT_TOKEN), R3
         jal     AliasRenderBillboard
-        nop
-        iwt     R0, #$FFFF
+        ibt     R0, #$FF
         sm      (BRUSH_WORLD_ACTIVE_TEXTURE), R0
         bra     BrushMixedTokenAdvance
         nop
 BrushMixedFragment:
         iwt     R1, #BRUSH_LINK_INDEX_MASK
-        with    R0
+        from    R3
         and     R1
         sm      (BRUSH_CURRENT_LINK), R0
         jal     BrushRenderFragment
-        nop
-        iwt     R0, #$FFFF
+        ibt     R0, #$FF
         sm      (BRUSH_WORLD_ACTIVE_TEXTURE), R0
-BrushMixedTokenAdvance:
-        lm      R0, (BRUSH_TOKEN_CURSOR)
-        inc     R0
-        sm      (BRUSH_TOKEN_CURSOR), R0
-        GSU_ABSOLUTE_GOTO BrushMixedTokenLoop
-BrushRenderMixedDone:
-        lm      R11, (BRUSH_RASTER_RETURN)
-        ret
+        bra     BrushMixedTokenAdvance
         nop
+        .res (GSU_T4_BRUSH_FRAGMENT_OFFSET - $2D) - GSU_BRUSH_CODE_OFFSET - (* - DynamicBrushOverlayStart), $01 ; Unreachable; preserve GSU_T4_BRUSH_FRAGMENT_OFFSET.
 
 BrushRenderFragment:
         sm      (BRUSH_FRAGMENT_RETURN), R11
@@ -161,6 +159,10 @@ BrushRenderFragment:
         moves   R0, R0
         beq     BrushRenderFragmentDone
         nop
+.if .defined(PLAYABLE_FLAT_BRUSH_MATERIAL) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_E1M1_X3_WORLD_CLIP))
+        .export FlatBrushRenderSkipMaterialSite
+FlatBrushRenderSkipMaterialSite:
+.endif
         jal     BrushLoadFaceMaterial
         nop
         jal     BrushResolveTextureOverride
@@ -176,229 +178,319 @@ BrushRenderFragment:
         jal     BrushLoadFaceLightmap
         nop
 BrushFragmentTextureReady:
-.if .defined(PLAYABLE_MAP_ID) && .defined(PLAYABLE_BRUSH_PROJECTED_REUSE_CODE) && (BSP_RENDER_SCALE = 2)
+.if .defined(PLAYABLE_FLAT_BRUSH_MATERIAL) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_E1M1_X3_WORLD_CLIP))
+.assert BrushFragmentTextureReady - (FlatBrushRenderSkipMaterialSite + 2) = 35, error, "Flat brush direct material skip stride changed"
+.endif
+.if .defined(PLAYABLE_MAP_ID) && .defined(PLAYABLE_BRUSH_PROJECTED_REUSE_CODE) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_E1M1_X3_WORLD_CLIP))
         jal     BrushBuildOrReuseFragmentView
 .else
+  .if .defined(PLAYABLE_FLAT_BRUSH_MATERIAL) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_E1M1_X3_WORLD_CLIP))
+        .export FlatBrushDirectBuildTarget
+FlatBrushDirectBuildTarget = *+2
+  .endif
         jal     BrushBuildFragmentView
 .endif
         nop
-        jal     BrushRasterPreparedPolygon
-        nop
+        lm      R11, (BRUSH_FRAGMENT_RETURN)
+        GSU_ABSOLUTE_GOTO BrushRasterPreparedPolygon
 BrushRenderFragmentDone:
         lm      R11, (BRUSH_FRAGMENT_RETURN)
         ret
         nop
+        .res ($9560 - 15) - GSU_BRUSH_CODE_OFFSET - (* - DynamicBrushOverlayStart), $01
 
 ; Resolve the link, runtime slot identity, and banked fragment descriptor.
 ; Both the direct renderer and the row-local depth arbiter share this cold
 ; setup, while all established world and standalone texture kernels remain
 ; byte-identical.
 BrushLoadCurrentFragment:
-        sm      (BRUSH_FRAGMENT_LOAD_RETURN), R11
         lm      R0, (BRUSH_CURRENT_LINK)
-        with    R0
+        sm      (BRUSH_FRAGMENT_LOAD_RETURN), R11
         add     R0
-        with    R0
         add     R0
         iwt     R10, #BRUSH_LINKS
         with    R10
         add     R0
         movew   R1, (R10)
 BrushLoadCurrentFragmentLinked:
+.if .defined(PLAYABLE_MAP_ID) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_E1M1_X3_WORLD_CLIP))
+        .assert (.loword(BrushLoadCurrentFragmentLinked) & $0F) = 0, lderror, "BrushLoadCurrentFragmentLinked drifted off 16-byte cache line"
+        cache
+.endif
+        inc     R10
+        inc     R10
+        movew   R0, (R10)
         sm      (BRUSH_CURRENT_FRAGMENT_ID), R1
-        inc     R10
-        inc     R10
-        movew   R2, (R10)
-  .repeat 9
-        with    R2
+        hib
         lsr
-  .endrepeat
-        sm      (BRUSH_CURRENT_SLOT), R2
-  .repeat 3
-        with    R2
-        add     R2
-  .endrepeat
-                                        ; 8s.
+        move    R5, R0
+        add     R0
+        add     R0
+        add     R0                      ; 8s.
         iwt     R10, #BRUSH_SLOT_TABLE+BRUSH_SLOT_ENTITY
         with    R10
-        add     R2
-        movew   R0, (R10)
-        sm      (BRUSH_CURRENT_ENTITY), R0
+        add     R0
+        movew   R3, (R10)
 
+        ; Keep the raw link word in R1 until the descriptor decode.
         ; Descriptor records are eight-byte aligned and cannot cross banks.
-        lm      R0, (BRUSH_CURRENT_FRAGMENT_ID)
+.ifndef BRUSH_SINGLE_BANK_STREAMS
+        move    R0, R1
         ; Word0 retains the facing bit for the cheap predicate below. Strip
         ; it from the descriptor bank; the low12 address mask already does so.
-        to      R1
         hib
-  .repeat 4
-        with    R1
         lsr
-  .endrepeat
-        with    R1
+        lsr
+        lsr
+        lsr
 .if BSP_BRUSH_TEN_BIT_LINKS
         and     #1                      ; Exclude packed next-high bit13.
 .else
         and     #3
 .endif
         iwt     R2, #BSP_BRUSH_FRAGMENT_DESCRIPTORS_FIRST_BANK
-        with    R2
-        add     R1
-        move    R3, R0
-        iwt     R1, #$0FFF
-        with    R3
-        and     R1
-  .repeat 3
-        with    R3
-        add     R3
-  .endrepeat
-        iwt     R4, #BSP_BRUSH_FRAGMENT_DESCRIPTORS_ROM_ADDRESS
-        with    R4
-        add     R3
-        move    R0, R2
+        add     R2
         romb
-        GSU_SET_ROM_BUFFER_ADDRESS R4
-        BSP_ROM_LOAD_WORD R0
-        sm      (BRUSH_CURRENT_PACKED_FACE), R0
-        BSP_ROM_LOAD_WORD R0
-        sm      (BRUSH_FRAGMENT_FIRST_VERTEX_LO), R0
-        BSP_ROM_LOAD_WORD R0
-        sm      (BRUSH_FRAGMENT_FIRST_VERTEX_HI), R0
-        BSP_ROM_LOAD_BYTE R0
-        sm      (BRUSH_FRAGMENT_VERTEX_COUNT), R0
-        BSP_ROM_LOAD_BYTE R0             ; Solid fragments never reach links.
+        move    R0, R1
+.else
+        move    R0, #BSP_BRUSH_FRAGMENT_DESCRIPTORS_FIRST_BANK
+        romb
+        move    R0, R1
+.endif
+        iwt     R1, #$0FFF
+        and     R1
+        add     R0
+        add     R0
+        add     R0
+        iwt     R4, #BSP_BRUSH_FRAGMENT_DESCRIPTORS_ROM_ADDRESS
         lm      R11, (BRUSH_FRAGMENT_LOAD_RETURN)
+        to      R14                      ; gsu-lint: allow-r14-rom-buffer
+        add     R4
+        ; Interleave RAM descriptor stores into ROM-buffer refill shadows.
+        sm      (BRUSH_CURRENT_SLOT), R5
+        to      R1
+        getb
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        sm      (BRUSH_CURRENT_ENTITY), R3
+        with    R1
+        getbh
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        sm      (BRUSH_CURRENT_PACKED_FACE), R1
+        to      R2
+        getb
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        with    R2
+        getbh
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        sm      (BRUSH_FRAGMENT_FIRST_VERTEX_LO), R2
+        to      R3
+        getb
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        with    R3
+        getbh
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        sm      (BRUSH_FRAGMENT_FIRST_VERTEX_HI), R3
+        getb
+        sm      (BRUSH_FRAGMENT_VERTEX_COUNT), R0
         ret
-        nop
 
-; Keep the public call slot and original arithmetic entry fixed. The cold
-; helper evaluates a raw link once, then returns its command-local memo.
+; Keep the public call slot and lazy facing inside BrushLoadCurrentFragmentLinked's
+; $9560..$95BF six-line cache span while preserving BrushFaceFrontFacing at $95FA.
 BrushFaceAdmittedFacing:
-        GSU_ABSOLUTE_GOTO BrushFaceLazyFacing
-        .res $AE - (* - BrushLoadCurrentFragment), $01
+BrushFaceLazyFacing:
+        lm      R0, (BRUSH_CURRENT_FRAGMENT_ID)
+        moves   R0, R0
+        bmi     BrushFaceLazyHit
+        add     R0                      ; Delay slot shifts BACK bit14 -> sign; R0 dead on miss.
+        GSU_ABSOLUTE_GOTO BrushFaceLazyMiss
+BrushFaceLazyHit:
+        bmi     BrushFaceLazyHitDone
+        sub     R0                      ; Single-byte delay clears either result.
+        inc     R0
+BrushFaceLazyHitDone:
+        ret
+.if .defined(PLAYABLE_E1M1_SHADED_PROJECTOR) && .defined(BSP_WORLD_LIGHTMAP_CLOSED_GRID_PROVEN)
+  .if BSP_WORLD_LIGHTMAP_CLOSED_GRID_PROVEN
+; Fast bank-$70 RAM world-endpoint proof (part 2/3): check S/T non-saturation
+; and height bound before entering the cached polygon-vertex loop.
+TextureEndpointValidateWorldFastT:
+        lm      R0, (LIGHTMAP_MIN_BLOCK_S)
+        lob
+        swap
+        move    R1, R0
+        xor     R13
+        add     R2
+        bcs     @Slow
+        inc     R2
+        lm      R0, (LIGHTMAP_HEIGHT)
+        dec     R0
+        cmp     R5
+        bcs     @Slow
+        swap
+        move    R4, R0
+        lm      R0, (LIGHTMAP_MIN_BLOCK_T)
+        lob
+        swap
+        move    R3, R0
+        xor     R13
+        add     R4
+        bcs     @Slow
+        inc     R4
+        GSU_ABSOLUTE_GOTO TextureEndpointValidateWorldLoopRAM
+@Slow:  GSU_ABSOLUTE_GOTO TextureEndpointValidateWorldSlowROM
+  .endif
+.endif
+        .res $95FA - GSU_BRUSH_CODE_OFFSET - (* - DynamicBrushOverlayStart), $01
 .assert .loword(BrushFaceFrontFacing) = $95FA, lderror, "Facing arithmetic entry moved"
 
 ; Return one when the camera is on the visible side of the source face plane.
 ; QBSA stores Q6 planes in baseline Q2 world space. Variant origin is exact
 ; Q3 Quake translation; round it to the Q2 geometry domain before testing.
 BrushFaceFrontFacing:
-        sm      (BRUSH_FACE_CULL_RETURN), R11
         lm      R0, (BRUSH_CURRENT_PACKED_FACE)
         move    R1, R0
-        with    R1
-        add     R1
-        with    R1
-        add     R1                       ; 4f.
-        with    R1
-        add     R0                       ; 5f.
-        iwt     R4, #BSP_BRUSH_PLANES_ADDRESS
-        with    R4
-        add     R1
-        move    R0, #BSP_BRUSH_PLANES_BANK
+        add     R0
+        add     R0                       ; 4f.
+        add     R1                       ; 5f.
+        move    R4, #BSP_BRUSH_PLANES_BANK
+        from    R4
         romb
-        GSU_SET_ROM_BUFFER_ADDRESS R4
-        BSP_ROM_LOAD_SIGNED_BYTE R7
-        BSP_ROM_LOAD_SIGNED_BYTE R8
-        BSP_ROM_LOAD_SIGNED_BYTE R9
-        BSP_ROM_LOAD_WORD R10
-
-        lm      R2, (BRUSH_CURRENT_SLOT)
-  .repeat 3
-        with    R2
-        add     R2
-  .endrepeat
-                                        ; 8s.
+        iwt     R4, #BSP_BRUSH_PLANES_ADDRESS
+        to      R14                      ; gsu-lint: allow-r14-rom-buffer
+        add     R4
+        lm      R0, (BRUSH_CURRENT_SLOT)
+        add     R0
+        add     R0
+        add     R0                       ; 8s.
+        to      R7
+        getbs
+        inc     R14                      ; gsu-lint: allow-r14-rom-buffer
         iwt     R3, #BRUSH_SLOT_TABLE+BRUSH_SLOT_ORIGIN_X_Q3
         with    R3
-        add     R2
+        add     R0
+        to      R8
+        getbs
+        inc     R14                      ; gsu-lint: allow-r14-rom-buffer
+        sm      (BRUSH_FACE_CULL_RETURN), R11
+        to      R9
+        getbs
+        inc     R14                      ; gsu-lint: allow-r14-rom-buffer
         move    R5, #16
+        move    R12, #0
+        move    R11, #0
+        getb
+        inc     R14                      ; gsu-lint: allow-r14-rom-buffer
+        move    R2, #0
+        to      R10
+        getbh
 
-        lm      R0, (BRUSH_CAMERA_Q2_X)
-        movew   R1, (R3)
-        with    R1
+        moves   R6, R7
+        beq     BrushFaceSkipX
+        nop
+        movew   R0, (R3)
         add     R5
-  .repeat 5
-        with    R1
         asr
-  .endrepeat
-        with    R0
-        sub     R1
-        move    R6, R7
-        with    R0
+        asr
+        asr
+        asr
+        asr
+        lm      R1, (BRUSH_CAMERA_Q2_X)
+        from    R1
+        sub     R0
         lmult
         move    R12, R4                 ; Signed 32-bit accumulator low.
         move    R11, R0                 ; Signed 32-bit accumulator high.
 
+BrushFaceSkipX:
         inc     R3
         inc     R3
-        lm      R0, (BRUSH_CAMERA_Q2_Y)
-        movew   R1, (R3)
-        with    R1
+        moves   R6, R8
+        beq     BrushFaceSkipY
+        nop
+        movew   R0, (R3)
         add     R5
-  .repeat 5
-        with    R1
         asr
-  .endrepeat
-        with    R0
-        sub     R1
-        move    R6, R8
-        with    R0
+        asr
+        asr
+        asr
+        asr
+        lm      R1, (BRUSH_CAMERA_Q2_Y)
+        from    R1
+        sub     R0
         lmult
         with    R12
         add     R4
         with    R11
         adc     R0
 
+BrushFaceSkipY:
         inc     R3
         inc     R3
-        lm      R0, (BRUSH_CAMERA_Q2_Z)
-        movew   R1, (R3)
-        with    R1
+        moves   R6, R9
+        beq     BrushFaceSkipZ
+        nop
+        movew   R0, (R3)
         add     R5
-  .repeat 5
-        with    R1
         asr
-  .endrepeat
-        with    R0
-        sub     R1
-        move    R6, R9
-        with    R0
+        asr
+        asr
+        asr
+        asr
+        lm      R1, (BRUSH_CAMERA_Q2_Z)
+        from    R1
+        sub     R0
         lmult
         with    R12
         add     R4
         with    R11
         adc     R0
 
-        ; Subtract the signed Q6 plane distance without truncating the dot
-        ; product.  Add the two-word negation so carry propagates directly
-        ; from the low word into the signed high word.
-        move    R1, #0
-        with    R1
-        sub     R10
-        move    R2, #0
+BrushFaceSkipZ:
+        ; Subtract the signed Q6 plane distance in full 32-bit precision.
+        ; R2 was initialized to 0 during the dist_hi ROM fetch.
         moves   R10, R10
-        bmi     BrushFaceDistanceHighReady
+        bpl     BrushFaceDistanceHighReady
         nop
-        beq     BrushFaceDistanceHighReady
-        nop
-        iwt     R2, #$FFFF
+        dec     R2
 BrushFaceDistanceHighReady:
         with    R12
-        add     R1
+        sub     R10
         with    R11
-        adc     R2
-        moves   R11, R11
+        sbc     R2
         bpl     BrushFaceBackFacing
-        nop
-        move    R0, #1
-        bra     BrushFaceCullDone
-        nop
+        sub     R0                      ; Clears R0 on both paths.
+        inc     R0
 BrushFaceBackFacing:
-        move    R0, #0
-BrushFaceCullDone:
         lm      R11, (BRUSH_FACE_CULL_RETURN)
         ret
-        nop
+BrushFaceLazyMiss:
+        sm      (BRUSH_FACING_LAZY_RETURN), R11
+        jal     BrushFaceFrontFacing
+        move    R3, R0                   ; Exact 0/1 survives pointer reconstruction.
+        .assert BRUSH_LINK_KNOWN_TAG = $8000, error, "BrushFaceLazyMiss expects KNOWN bit 15"
+        .assert BRUSH_LINK_BACKFACING_TAG = $4000, error, "BrushFaceLazyMiss expects BACKFACING bit 14"
+        ibt     R0, #3
+        sub     R3
+        lsr
+        ror
+        ror
+        ; Miss only occurs when KNOWN=0, where BACK is guaranteed clear.
+        lm      R1, (BRUSH_CURRENT_FRAGMENT_ID)
+        to      R1
+        or      R1
+        sm      (BRUSH_CURRENT_FRAGMENT_ID), R1
+        lm      R0, (BRUSH_CURRENT_LINK)
+        add     R0
+        add     R0
+        iwt     R10, #BRUSH_LINKS
+        with    R10
+        add     R0
+        movew   (R10), R1
+        move    R0, R3
+        lm      R11, (BRUSH_FACING_LAZY_RETURN)
+        ret
+BrushFaceLazyEnd:
+.assert .loword(BrushFaceLazyEnd) <= ((.loword(BrushLoadCurrentFragmentLinked) & $FFF0) + GSU_CACHE_BYTES), lderror, "BrushFaceLazyMiss left the fragment loader cache window"
 
 .macro BrushPrepareWorldGeometry
         ; The mixed world subsequence is byte-for-byte the selector's painter
@@ -406,71 +498,103 @@ BrushFaceCullDone:
         ; standalone walker does, while leaf/fragment tags leave this cursor
         ; untouched.
         lm      R10, (BRUSH_WORLD_FACE_POINTER)
-        jal     LoadPacketFaceFirstIndex
-        move    R1, #0
+        moveb   R6, (R10)
+        inc     R10
+        moveb   R0, (R10)
+        swap
+        or      R6
+        inc     R10
         moveb   R1, (R10)
         sm      (CONVEX_FACE_VERTICES), R1
-        with    R0
-        add     R0
-        iwt     R10, #INDICES
         with    R10
+        add     #(BSP_FACE_RECORD_BYTES - 2)
+        sm      (BRUSH_WORLD_FACE_POINTER), R10
         add     R0
-        sm      (CONVEX_INDEX_PTR), R10
-        lm      R0, (BRUSH_WORLD_FACE_POINTER)
-        with    R0
-        add     #BSP_FACE_RECORD_BYTES
-        sm      (BRUSH_WORLD_FACE_POINTER), R0
+        iwt     R1, #INDICES
+        add     R1
+        sm      (CONVEX_INDEX_PTR), R0
 .endmacro
 
+.ifdef BSP_WORLD_SLIPGATE_FRAME_0
+        .res ($96D5 + 5 - $95FA) - (* - BrushFaceFrontFacing), $01 ; Unreachable; preserve GSU_T4_BRUSH_WORLD_OFFSET.
+.else
+        .res ($96D8 + 5 - $95FA) - (* - BrushFaceFrontFacing), $01 ; Unreachable; preserve GSU_T4_BRUSH_WORLD_OFFSET.
+.endif
 BrushRenderWorldFace:
+        ; Batch all four RAM reads from BRUSH_WORLD_FACE_POINTER before the
+        ; return/source/geometry sm burst to eliminate sm->lm/moveb stalls.
+        lm      R10, (BRUSH_WORLD_FACE_POINTER)
+        moveb   R6, (R10)
+        inc     R10
+        moveb   R0, (R10)
+        swap
+        or      R6
+        inc     R10
+        moveb   R1, (R10)
         sm      (BRUSH_TOKEN_RETURN), R11
-        lm      R3, (BRUSH_CURRENT_TOKEN)
         sm      (PACKET_SOURCE_INDEX), R3
-        BrushPrepareWorldGeometry
+        sm      (CONVEX_FACE_VERTICES), R1
+        with    R10
+        add     #(BSP_FACE_RECORD_BYTES - 2)
+        sm      (BRUSH_WORLD_FACE_POINTER), R10
+        add     R0
+        iwt     R1, #INDICES
+        add     R1
+        sm      (CONVEX_INDEX_PTR), R0
 
         ; Source face record supplies the absolute world texture-coordinate
         ; cursor; packet face records deliberately retain only raster fields.
-        move    R1, R3
-        with    R1
-        add     R1
-        move    R2, R1
-        with    R1
-        add     R1
-        with    R1
-        add     R2                       ; 6f.
-        iwt     R4, #WORLD_FACES_ROM_ADDRESS
-        with    R4
-        add     R1
         move    R0, #WORLD_FACES_ROM_BANK
         romb
-        GSU_SET_ROM_BUFFER_ADDRESS R4
-        BSP_ROM_LOAD_WORD R0
-        sm      (TEXTURE_WORLD_INDEX), R0
-
-        ; Global packed texture identity for this source world face.
+        from    R3
+        add     R3                       ; 2f.
+        to      R1
+        add     R0                       ; 4f.
+        add     R1                       ; 6f.
+        iwt     R4, #WORLD_FACES_ROM_ADDRESS
+        to      R14                      ; gsu-lint: allow-r14-rom-buffer
+        add     R4
+        ; Global packed texture identity address computed during ROM fetch.
         iwt     R4, #BSP_WORLD_FACE_TEXTURE_ID_GSU_ROM_ADDRESS
+.ifdef BSP_WORLD_SLIPGATE_FRAME_0
         with    R4
         add     R3
-        move    R0, #WORLD_TEXTURE_AUX_ROM_BANK
+.endif
+        getb
+        inc     R14                      ; gsu-lint: allow-r14-rom-buffer
+        move    R2, #WORLD_TEXTURE_AUX_ROM_BANK
+        getbh
+        sm      (TEXTURE_WORLD_INDEX), R0
+        from    R2
         romb
-        GSU_SET_ROM_BUFFER_ADDRESS R4
-        BSP_ROM_LOAD_BYTE R0
+.ifdef BSP_WORLD_SLIPGATE_FRAME_0
+        link    #4
+        GSU_ABSOLUTE_GOTO LoadAnimatedStartWorldTextureId
         sm      (TEXTURE_ID), R0
-        iwt     R1, #$00FF
-        with    R0
-        cmp     R1
+        inc     R0
+        lob
         beq     BrushRenderWorldFaceDone
-        nop
+        dec     R0
         lm      R1, (BRUSH_WORLD_ACTIVE_TEXTURE)
-        with    R0
+.else
+        from    R3
+        to      R14                      ; gsu-lint: allow-r14-rom-buffer
+        add     R4
+        lm      R1, (BRUSH_WORLD_ACTIVE_TEXTURE)
+        getb
+        sm      (TEXTURE_ID), R0
+        inc     R0
+        lob
+        beq     BrushRenderWorldFaceDone
+        dec     R0
+.endif
         cmp     R1
         beq     BrushWorldTextureReady
         nop
         sm      (BRUSH_WORLD_ACTIVE_TEXTURE), R0
-        jal     BrushLoadPackedTexture
-        nop
+        move    R1, R0
+        jal     BrushLoadWorldTextureNoBank
         jal     TextureSelectSampleRoutine
-        nop
 BrushWorldTextureReady:
         lm      R0, (TEXTURE_RENDER_MODE)
         dec     R0
@@ -478,87 +602,99 @@ BrushWorldTextureReady:
         nop
         TexturePrepareWorldLightmap
         jal     TextureRenderConvexFaceShaded
-        GSU_ABSOLUTE_GOTO BrushRenderWorldFaceDone
+        bra     BrushRenderWorldFaceDone
+        nop
+        .res 1, $01
         TextureWorldLightmapDispatchPadding
 BrushWorldNotLightmapped:
-        jal     TextureRenderConvexFaceAlbedo
+        lm      R11, (BRUSH_TOKEN_RETURN)
+        GSU_ABSOLUTE_GOTO TextureRenderConvexFaceAlbedo
+; Cold unstaged-path wrapper: publishes TEXTURE_SPAN_X/END_X only for unstaged arbiter.
+BrushArbiterPrepareCandidateSpanPublish:
+        sm      (TEXTURE_SPAN_RETURN), R11
+        jal     BrushArbiterPrepareCandidateSpan
+        sm      (TEXTURE_SPAN_X), R1
+        sm      (TEXTURE_SPAN_END_X), R3
+        lm      R11, (TEXTURE_SPAN_RETURN)
+        moves   R0, R0
+        jmp     R11
         nop
-        GSU_ABSOLUTE_GOTO BrushRenderWorldFaceDone
   .repeat $23 - (* - BrushWorldNotLightmapped)
         nop
   .endrepeat
 BrushRenderWorldFaceDone:
         lm      R11, (BRUSH_TOKEN_RETURN)
         ret
-        nop
+        .res 10, $01 ; Unreachable; preserve GSU_T4_BRUSH_SAMPLE_OFFSET.
 
 ; TEXTURE_ID is in the global packed namespace. IDs below the established
 ; world count use the world directory; extras index QBSA TEXDIR.
 BrushLoadPackedTexture:
         lm      R1, (TEXTURE_ID)
 BrushLoadPackedTextureFromR1:
-        sm      (BRUSH_TEXTURE_LOAD_RETURN), R11
         iwt     R0, #BSP_WORLD_TEXTURE_COUNT
-        move    R2, R1
-        with    R2
+        from    R1
+        to      R2
         sub     R0
         bpl     BrushLoadExtraTexture
         nop
         move    R3, #WORLD_TEXTURE_AUX_ROM_BANK
-        iwt     R4, #BSP_WORLD_TEXTURE_DIRECTORY_GSU_ROM_ADDRESS
-        bra     BrushLoadTextureDirectoryReady
-        nop
-BrushLoadExtraTexture:
-        move    R1, R2
-        move    R3, #BSP_BRUSH_TEXDIR_BANK
-        iwt     R4, #BSP_BRUSH_TEXDIR_ADDRESS
-BrushLoadTextureDirectoryReady:
-        with    R1
-        add     R1
-        with    R1
-        add     R1
-        with    R1
-        add     R1                       ; 8-byte record.
-        with    R4
-        add     R1
-        move    R0, R3
+        from    R3
         romb
-        GSU_SET_ROM_BUFFER_ADDRESS R4
-        BSP_ROM_LOAD_BYTE R0
+BrushLoadWorldTextureNoBank:
+        iwt     R4, #BSP_WORLD_TEXTURE_DIRECTORY_GSU_ROM_ADDRESS
+BrushLoadTextureDirectoryReady:
+        from    R1
+        add     R1
+        add     R0
+        add     R0                       ; 8-byte record.
+        to      R14                      ; gsu-lint: allow-r14-rom-buffer
+        add     R4
+        getb
+        inc     R14                      ; gsu-lint: allow-r14-rom-buffer
         sm      (TEXTURE_ROM_BANK), R0
-        BSP_ROM_LOAD_WORD R0
+        getb
+        inc     R14                      ; gsu-lint: allow-r14-rom-buffer
+        getbh
+        inc     R14                      ; gsu-lint: allow-r14-rom-buffer
         sm      (TEXTURE_ROM_ADDRESS), R0
-        BSP_ROM_LOAD_WORD R0
+        getb
+        inc     R14                      ; gsu-lint: allow-r14-rom-buffer
+        getbh
+        inc     R14                      ; gsu-lint: allow-r14-rom-buffer
         sm      (TEXTURE_WIDTH), R0
-        with    R0
         add     R0
-        with    R0
         add     R0
-        with    R0
         add     R0
-        with    R0
         add     R0
         sm      (TEXTURE_WIDTH_Q4), R0
         dec     R0
         sm      (TEXTURE_WRAP_MASK_S), R0
-        BSP_ROM_LOAD_WORD R0
+        getb
+        inc     R14                      ; gsu-lint: allow-r14-rom-buffer
+        getbh
+        inc     R14                      ; gsu-lint: allow-r14-rom-buffer
         sm      (TEXTURE_HEIGHT), R0
-        with    R0
         add     R0
-        with    R0
         add     R0
-        with    R0
         add     R0
-        with    R0
         add     R0
         sm      (TEXTURE_HEIGHT_Q4), R0
         dec     R0
         sm      (TEXTURE_WRAP_MASK_T), R0
-        BSP_ROM_LOAD_BYTE R0
+        getb
         sm      (TEXTURE_WRAP_FLAGS), R0
-        lm      R11, (BRUSH_TEXTURE_LOAD_RETURN)
         ret
         nop
+BrushLoadExtraTexture:
+        move    R1, R2
+        move    R3, #BSP_BRUSH_TEXDIR_BANK
+        from    R3
+        romb
+        iwt     R4, #BSP_BRUSH_TEXDIR_ADDRESS
+        bra     BrushLoadTextureDirectoryReady
+        nop
+        .res $75 - (* - BrushLoadPackedTexture), $01 ; Unreachable; preserve GSU_T4_BRUSH_SAMPLE_OFFSET.
 
 ; Keep the same technique-4 block-route table as the ordinary face path. The
 ; arbiter's register-fed coordinate builder leaves these words intact, which
@@ -573,14 +709,13 @@ BrushSelectTextureSampleRoutine:
 BrushSelectTextureSampleRoutineTextured:
         .res    1
 
-.if .defined(PLAYABLE_FLAT_BRUSH_MATERIAL) && (BSP_RENDER_SCALE = 2)
+.if .defined(PLAYABLE_FLAT_BRUSH_MATERIAL) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_E1M1_X3_WORLD_CLIP))
         .export BrushLoadFaceMaterial
 .endif
 BrushLoadFaceMaterial:
-        sm      (BRUSH_TEXTURE_LOAD_RETURN), R11
+        ; Leaf routine: R11 is untouched across the 16-byte material record read.
         lm      R0, (BRUSH_CURRENT_PACKED_FACE)
   .repeat 4
-        with    R0
         add     R0
   .endrepeat
         iwt     R4, #BSP_BRUSH_FRAGMENT_FACES_ADDRESS
@@ -589,25 +724,36 @@ BrushLoadFaceMaterial:
         move    R0, #BSP_BRUSH_FRAGMENT_FACES_BANK
         romb
         GSU_SET_ROM_BUFFER_ADDRESS R4
-        BSP_ROM_LOAD_WORD R0
+        ; Skip unused source texinfo (+2..+3) and repeated packed face (+4..+5).
+        with    R4
+        add     #6
+        getb
+        inc     R14                      ; gsu-lint: allow-r14-rom-buffer
+        getbh
+        GSU_SET_ROM_BUFFER_ADDRESS R4
         sm      (BRUSH_CURRENT_SOURCE_FACE), R0
-        BSP_ROM_LOAD_WORD R0             ; Source texinfo.
-        BSP_ROM_LOAD_WORD R0             ; Repeated packed face.
-        BSP_ROM_LOAD_BYTE R0
+        getb
+        inc     R14                      ; gsu-lint: allow-r14-rom-buffer
         sm      (TEXTURE_ID), R0
-        BSP_ROM_LOAD_SIGNED_BYTE R0
+        getbs
+        inc     R14                      ; gsu-lint: allow-r14-rom-buffer
         sm      (BRUSH_FACE_S_AXIS), R0
-        BSP_ROM_LOAD_SIGNED_BYTE R0
+        getbs
+        inc     R14                      ; gsu-lint: allow-r14-rom-buffer
         sm      (BRUSH_FACE_T_AXIS), R0
-        BSP_ROM_LOAD_WORD R0
+        getb
+        inc     R14                      ; gsu-lint: allow-r14-rom-buffer
+        getbh
+        inc     R14                      ; gsu-lint: allow-r14-rom-buffer
         sm      (BRUSH_FACE_S_OFFSET), R0
-        BSP_ROM_LOAD_WORD R0
+        getb
+        inc     R14                      ; gsu-lint: allow-r14-rom-buffer
+        getbh
+        inc     R14                      ; gsu-lint: allow-r14-rom-buffer
         sm      (BRUSH_FACE_T_OFFSET), R0
-        BSP_ROM_LOAD_BYTE R0             ; Inline model.
-        BSP_ROM_LOAD_BYTE R0
+        inc     R14                      ; gsu-lint: allow-r14-rom-buffer (skip unused inline model +13).
+        getb
         sm      (BRUSH_CURRENT_LOCAL_FACE), R0
-        BSP_ROM_LOAD_BYTE R0             ; Plane side.
-        lm      R11, (BRUSH_TEXTURE_LOAD_RETURN)
         ret
         nop
 
@@ -615,7 +761,7 @@ BrushLoadFaceMaterial:
 ; Inline overrides precede external-BSP overrides. Ordinary brushes stop at
 ; that suffix so pickup animation does not lengthen their material lookup.
 BrushResolveTextureOverride:
-.if .defined(PLAYABLE_MAP_ID) && (BSP_RENDER_SCALE = 2)
+.if .defined(PLAYABLE_MAP_ID)
 .if BSP_BRUSH_VTEX_COUNT = 0
         ret
         nop
@@ -665,9 +811,11 @@ BrushResolveTextureOverride:
         iwt     R3, #BSP_EXTERNAL_BSP_ENTITY_SLOT_FIRST
         with    R1
         cmp     R3
-        bcc     @Read
+        bcc     @CacheRead
         nop
         iwt     R3, #$0100              ; External callers can scan every slot.
+@CacheRead:
+        cache
 @Read:
         BSP_ROM_LOAD_BYTE R0
         cmp     R3
@@ -708,7 +856,6 @@ BrushResolveTextureOverride:
 BrushTextureOverrideLoop:
         lm      R0, (BRUSH_TEXTURE_OVERRIDE_CURSOR)
         lm      R1, (BRUSH_TEXTURE_OVERRIDE_COUNT)
-        with    R0
         cmp     R1
         bne     BrushTextureOverridePresent
         nop
@@ -741,13 +888,11 @@ BrushTextureOverridePresent:
         bcs     BrushResolveTextureOverrideDone
         nop
 BrushTextureOverrideCompareSlot:
-        with    R0
         cmp     R1
         bne     BrushTextureOverrideAdvance
         nop
         BSP_ROM_LOAD_BYTE R0
         lm      R1, (BRUSH_CURRENT_LOCAL_FACE)
-        with    R0
         cmp     R1
         bne     BrushTextureOverrideAdvance
         nop
@@ -813,10 +958,7 @@ BrushLoadFaceLightmapDirectory:
 :
         lm      R4, (LIGHTMAP_ROM_ADDRESS)
         GSU_SET_ROM_BUFFER_ADDRESS R4
-        lm      R0, (LIGHTMAP_WIDTH)
-        lm      R6, (LIGHTMAP_HEIGHT)
-        with    R0
-        umult   R6
+        QuakeLightmapSampleCount
         move    R12, R0
         ; Material prepass callers supply the sample address immediately after
         ; their pending four-byte pool header. If the complete grid fits, load
@@ -841,8 +983,7 @@ BrushLoadLightmapFixedDestination:
 BrushLoadLightmapDestinationReady:
         sm      (LIGHTMAP_ROM_ADDRESS), R10
 BrushLoadLightmapLoop:
-        jal     TextureLoadFaceLightmapCache
-        nop
+        QuakeUnpackLightmap TextureLoadFaceLightmapCache
         jal     LightmapPublishAdjustedAddress
         nop
 BrushLoadFaceLightmapDone:
@@ -854,28 +995,31 @@ BrushLoadFaceLightmapDone:
 ; R13 retains the current ROM bank and R9 the output cursor across the transform,
 ; classifier, and coordinate helpers. Records are four-byte aligned, so the six
 ; known 32 KiB crossings occur exactly between vertices.
-.if .defined(PLAYABLE_FLAT_BRUSH_MATERIAL) && (BSP_RENDER_SCALE = 2)
+.if .defined(PLAYABLE_FLAT_BRUSH_MATERIAL) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_E1M1_X3_WORLD_CLIP))
         .export BrushBuildFragmentView
 .endif
 BrushBuildFragmentView:
         sm      (BRUSH_VERTEX_RETURN), R11
-.if .defined(PLAYABLE_MAP_ID) && .defined(PLAYABLE_BRUSH_FRAGMENT_AFFINE) && (BSP_RENDER_SCALE = 2)
+.if .defined(PLAYABLE_MAP_ID) && .defined(PLAYABLE_BRUSH_FRAGMENT_AFFINE) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_E1M1_X3_WORLD_CLIP))
         jal     BrushPrepareFragmentAffine
         nop
 .endif
         ; Resolve the first occurrence's bank/address once. Subsequent records
         ; advance R14 sequentially until its exact zero wrap selects a new bank.
         lm      R3, (BRUSH_FRAGMENT_FIRST_VERTEX_LO)
-        move    R1, R3
-  .repeat 13
-        with    R1
+.ifdef BRUSH_SINGLE_BANK_STREAMS
+        iwt     R13, #BSP_BRUSH_FRAGMENT_VERTICES_FIRST_BANK
+.else
+        from    R3
+        hib
+  .repeat 4
         lsr
   .endrepeat
+        to      R1
+        lsr
         lm      R0, (BRUSH_FRAGMENT_FIRST_VERTEX_HI)
-        with    R0
         and     #1
   .repeat 3
-        with    R0
         add     R0
   .endrepeat
         with    R1
@@ -884,19 +1028,21 @@ BrushBuildFragmentView:
         with    R1
         add     R2
         move    R13, R1
+.endif
         move    R0, R13
         romb
 
+.ifndef BRUSH_SINGLE_BANK_STREAMS
         iwt     R5, #$1FFF
         with    R3
         and     R5
-        with    R3
+.endif
+        from    R3
         add     R3
-        with    R3
-        add     R3
+        add     R0
         iwt     R4, #BSP_BRUSH_FRAGMENT_VERTICES_ROM_ADDRESS
         with    R4
-        add     R3
+        add     R0
         GSU_SET_ROM_BUFFER_ADDRESS R4
 
         iwt     R9, #TEXTURE_VIEW_A
@@ -907,11 +1053,15 @@ BrushBuildFragmentView:
         lm      R0, (BRUSH_FRAGMENT_VERTEX_COUNT)
         sm      (CONVEX_OUTPUT_COUNT), R0
         sm      (CONVEX_EDGE_COUNT), R0
+.if .defined(PLAYABLE_BRUSH_FRAGMENT_AFFINE) && (((BSP_RENDER_SCALE = 2) && .defined(PLAYABLE_BRUSH_VERTEX_TWO_PASS_X2)) || ((BSP_RENDER_SCALE = 3) && .defined(PLAYABLE_BRUSH_VERTEX_TWO_PASS_X3) && .defined(PLAYABLE_E1M1_X3_WORLD_CLIP)))
+        cache
+.endif
 BrushFragmentVertexLoop:
         BSP_ROM_LOAD_WORD R4
         BSP_ROM_LOAD_WORD R7
         ; BSP_ROM_LOAD_WORD ends with INC R14, leaving Z set only at $0000.
         move    R1, R4
+.ifndef BRUSH_SINGLE_BANK_STREAMS
         bne     BrushFragmentVertexAddressReady
         nop
         inc     R13
@@ -920,42 +1070,46 @@ BrushFragmentVertexLoop:
         iwt     R0, #BSP_BRUSH_FRAGMENT_VERTICES_ROM_ADDRESS
         GSU_SET_ROM_BUFFER_ADDRESS R0
 BrushFragmentVertexAddressReady:
+.endif
 .ifdef GSU_PLATFORM_HEIGHTS
-        jal     BrushResolvePlatformVertex
+        moves   R0, R7
+        bmi     BrushFragmentResolvePlatform
+        add     R0
+        bpl     BrushFragmentPlatformDone
         nop
+BrushFragmentResolvePlatform:
+        jal     BrushResolvePlatformVertex
+BrushFragmentPlatformDone:
 .endif
         ; Decode signed-byte bases plus two residual bits per axis exactly once.
-.if (.defined(PLAYABLE_MAP_ID) && (BSP_RENDER_SCALE = 2)) || .defined(GSU_PLATFORM_HEIGHTS)
+.if (.defined(PLAYABLE_MAP_ID) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_E1M1_X3_WORLD_CLIP))) || .defined(GSU_PLATFORM_HEIGHTS)
         ; Immediate signed multiply reads the low byte and emits signed Q2.
         with    R1
         mult    #4
-        move    R2, R4
-        with    R2
+        from    R4
+        to      R2
         hib
         with    R2
         mult    #4
-        move    R3, R7
-        with    R3
+        from    R7
+        to      R3
         mult    #4
-        with    R7
+        from    R7
         hib
-        move    R0, R7
+        move    R7, R0
         and     #3
         with    R1
         add     R0
-  .repeat 2
-        with    R7
+        from    R7
         lsr
-  .endrepeat
-        move    R0, R7
+        lsr
+        move    R7, R0
         and     #3
         with    R2
         add     R0
-  .repeat 2
-        with    R7
+        from    R7
         lsr
-  .endrepeat
-        move    R0, R7
+        lsr
         and     #3
         with    R3
         add     R0
@@ -977,7 +1131,6 @@ BrushFragmentVertexAddressReady:
         with    R1
         add     R1
         move    R0, R7
-        with    R0
         and     #3
         with    R1
         add     R0
@@ -987,10 +1140,8 @@ BrushFragmentVertexAddressReady:
         add     R2
         move    R0, R7
   .repeat 2
-        with    R0
         lsr
   .endrepeat
-        with    R0
         and     #3
         with    R2
         add     R0
@@ -1000,10 +1151,8 @@ BrushFragmentVertexAddressReady:
         add     R3
         move    R0, R7
   .repeat 4
-        with    R0
         lsr
   .endrepeat
-        with    R0
         and     #3
         with    R3
         add     R0
@@ -1012,8 +1161,97 @@ BrushFragmentVertexAddressReady:
         sm      (BRUSH_VERTEX_Y_Q2), R2
         sm      (BRUSH_VERTEX_Z_Q2), R3
 
+.if .defined(PLAYABLE_BRUSH_FRAGMENT_AFFINE) && (((BSP_RENDER_SCALE = 2) && .defined(PLAYABLE_BRUSH_VERTEX_TWO_PASS_X2)) || ((BSP_RENDER_SCALE = 3) && .defined(PLAYABLE_BRUSH_VERTEX_TWO_PASS_X3) && .defined(PLAYABLE_E1M1_X3_WORLD_CLIP)))
+        movew   (R9), R1
+        inc     R9
+        inc     R9
+        movew   (R9), R2
+        inc     R9
+        inc     R9
+        movew   (R9), R3
+        inc     R9
+        inc     R9
+        jal     BrushComputeFragmentCoordinates
+        nop
+        lm      R0, (TEXTURE_CUR_S)
+        movew   (R9), R0
+        inc     R9
+        inc     R9
+        lm      R0, (TEXTURE_CUR_T)
+        movew   (R9), R0
+        inc     R9
+        inc     R9
+
+        lm      R0, (CONVEX_EDGE_COUNT)
+        dec     R0
+        sm      (CONVEX_EDGE_COUNT), R0
+        bne     BrushFragmentVertexLoop
+        nop
+
+BrushFragmentTransformPass:
+        sm      (CONVEX_OUTPUT_CURSOR), R9
+        move    R13, R9
+        iwt     R8, #$0F00
+        iwt     R9, #TEXTURE_VIEW_A
+.ifdef PACKET_DEPTH_INLINE_RIGHT
+        GSU_ABSOLUTE_GOTO BrushFragmentTransformLoopCached
+.else
+BrushFragmentTransformLoop:
+        movew   R1, (R9)
+        inc     R9
+        inc     R9
+        movew   R2, (R9)
+        inc     R9
+        inc     R9
+        movew   R3, (R9)
+        jal     ClipTransformQ2Registers
+.ifdef PLAYABLE_MAP_ID
+        sm      (CLIP_RIGHT), R0
+        sm      (CLIP_UP), R10
+        sm      (CLIP_DEPTH), R12
+.endif
+        jal     ClassifyClipOutcode
+BrushFragmentTransformOutcode:
+        ; Pack OR outcode in R8 low byte and AND outcode in R8 high byte.
+        to      R8
+        or      R8
+        swap
+        or      #15
+        to      R8
+        and     R8
+        movew   (R9), R12
+        dec     R9
+        dec     R9
+        lm      R0, (CLIP_UP)
+        movew   (R9), R0
+        dec     R9
+        dec     R9
+        lm      R0, (CLIP_RIGHT)
+        movew   (R9), R0
+        with    R9
+        add     #10
+        from    R9
+        cmp     R13
+        bne     BrushFragmentTransformLoop
+        nop
+.endif
+BrushFragmentVertexDone:
+        from    R8
+        lob
+        sm      (TEXTURE_CLIP_OUTCODE), R0
+        from    R8
+        hib
+        sm      (TEXTURE_CLIP_AND_OUTCODE), R0
+        lm      R11, (BRUSH_VERTEX_RETURN)
+        ret
+.else
         jal     ClipTransformQ2Registers
         nop
+.ifdef PLAYABLE_MAP_ID
+        sm      (CLIP_RIGHT), R0
+        sm      (CLIP_UP), R10
+        sm      (CLIP_DEPTH), R12
+.endif
         jal     ClassifyClipOutcode
         nop
         move    R2, R0
@@ -1061,6 +1299,7 @@ BrushFragmentVertexDone:
         lm      R11, (BRUSH_VERTEX_RETURN)
         ret
         nop
+.endif
 .if .defined(PLAYABLE_MAP_ID) && (BSP_RENDER_SCALE = 2)
 .ifdef PLAYABLE_BRUSH_PROJECTED_REUSE_CODE
 BrushReuseFragmentProjectionThunk:
@@ -1070,17 +1309,87 @@ BrushReuseFragmentProjectionThunk:
         ljmp    R12
         nop
 .endif
+.if .defined(PLAYABLE_E1M1_SHADED_PROJECTOR) && .defined(BSP_WORLD_LIGHTMAP_CLOSED_GRID_PROVEN)
+  .if BSP_WORLD_LIGHTMAP_CLOSED_GRID_PROVEN
+; Fast bank-$70 RAM world-endpoint proof (part 3/3): prove all CONVEX_SCREEN_COUNT
+; polygon vertices lie inside [minS..maxS] x [minT..maxT] (guarantees every
+; convexly interpolated endpoint lies in range).
+TextureEndpointValidateWorldLoopRAM:
+        iwt     R10, #TEXTURE_SCREEN+4
+        lm      R12, (CONVEX_SCREEN_COUNT)
+        cache
+@Loop:
+        movew   R0, (R10)
+        sub     R1
+        cmp     R2
+        bcs     @Slow
+        inc     R10
+        inc     R10
+        movew   R0, (R10)
+        sub     R3
+        cmp     R4
+        bcs     @Slow
+        inc     R10
+        with    R10
+        add     #7
+        dec     R12
+        bne     @Loop
+        nop
+        iwt     R0, #$8000
+        sm      (GSU_TEXTURE_ENDPOINT_WORLD_PROOF_OFFSET), R0
+        GSU_ABSOLUTE_GOTO TextureEndpointBatchPublish
+@Slow:  GSU_ABSOLUTE_GOTO TextureEndpointValidateWorldSlowROM
+  .endif
+.endif
         ; Keep the brush coordinate helper and later overlay entries pinned.
         .res $123 - (* - BrushBuildFragmentView), $01
-.elseif .defined(GSU_PLATFORM_HEIGHTS)
+.elseif .defined(GSU_PLATFORM_HEIGHTS) || (.defined(PLAYABLE_MAP_ID) && .defined(PLAYABLE_E1M1_X3_WORLD_CLIP))
+        BRUSH_ALIAS_DEPTH_RESET_HELPER
+  .if .defined(PLAYABLE_BRUSH_PROJECTED_REUSE_CODE) && .defined(PLAYABLE_E1M1_X3_WORLD_CLIP)
+BrushReuseFragmentProjectionThunk:
+        ibt     R12, #BSP_GSU_ROM3_BANK
+        iwt     R0, #.loword(BrushRestoreProjectedFragmentROM)
+        from    R0
+        ljmp    R12
+        nop
+  .endif
+  .if .defined(PLAYABLE_E1M1_SHADED_PROJECTOR) && .defined(BSP_WORLD_LIGHTMAP_CLOSED_GRID_PROVEN)
+    .if BSP_WORLD_LIGHTMAP_CLOSED_GRID_PROVEN
+TextureEndpointValidateWorldLoopRAM:
+        iwt     R10, #TEXTURE_SCREEN+4
+        lm      R12, (CONVEX_SCREEN_COUNT)
+        cache
+@Loop:
+        movew   R0, (R10)
+        sub     R1
+        cmp     R2
+        bcs     @Slow
+        inc     R10
+        inc     R10
+        movew   R0, (R10)
+        sub     R3
+        cmp     R4
+        bcs     @Slow
+        inc     R10
+        with    R10
+        add     #7
+        dec     R12
+        bne     @Loop
+        nop
+        iwt     R0, #$8000
+        sm      (GSU_TEXTURE_ENDPOINT_WORLD_PROOF_OFFSET), R0
+        GSU_ABSOLUTE_GOTO TextureEndpointBatchPublish
+@Slow:  GSU_ABSOLUTE_GOTO TextureEndpointValidateWorldSlowROM
+    .endif
+  .endif
         .res $123 - (* - BrushBuildFragmentView), $01
 .endif
 
 BrushComputeFragmentCoordinates:
-.if .defined(PLAYABLE_FLAT_BRUSH_FRAGMENT) && (BSP_RENDER_SCALE = 2)
+.if .defined(PLAYABLE_FLAT_BRUSH_FRAGMENT) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_E1M1_X3_WORLD_CLIP))
         .export BrushComputeFragmentCoordinates
 .endif
-.if .defined(PLAYABLE_MAP_ID) && .defined(PLAYABLE_BRUSH_FRAGMENT_AFFINE) && (BSP_RENDER_SCALE = 2)
+.if .defined(PLAYABLE_MAP_ID) && .defined(PLAYABLE_BRUSH_FRAGMENT_AFFINE) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_E1M1_X3_WORLD_CLIP))
 .include "quake/BrushFragmentAffine.sgs"
         .res $CC - (* - BrushComputeFragmentCoordinates), $01
 .else
@@ -1135,7 +1444,6 @@ BrushComputeFragmentCoordinatesROM:
         lm      R6, (z_coefficient)
   .if negate_z
         move    R0, #0
-        with    R0
         sub     R6
         move    R6, R0
   .endif
@@ -1143,7 +1451,6 @@ BrushComputeFragmentCoordinatesROM:
         lmult
         with    R2
         add     R4
-        with    R0
         adc     R3
         ; Convert Q3*Q14 to Q4 by extracting bits 13..28.
   .repeat 3
@@ -1217,7 +1524,6 @@ BrushComputeAxisCoordinate:
         bpl     BrushCoordinateAxisPositive
         nop
         move    R0, #0
-        with    R0
         sub     R6
         move    R6, R0
 BrushCoordinateAxisPositive:
@@ -1273,15 +1579,12 @@ BrushCoordinateSlotPointerZ:
         add     R2
 BrushCoordinateOriginReady:
   .repeat 6
-        with    R0
         add     R0                       ; Q2 packed coordinate -> Q4 Quake.
   .endrepeat
-        with    R0
         add     R1
         movew   R2, (R10)
         with    R2
         add     R2                       ; Q3 Quake -> Q4 Quake.
-        with    R0
         sub     R2
         moves   R7, R7
         bpl     BrushCoordinateSignReady
@@ -1295,7 +1598,6 @@ BrushCoordinateSignReady:
         with    R8
         add     R8
   .endrepeat
-        with    R0
         add     R8
         lm      R11, (BRUSH_POLYGON_RETURN)
         ret
@@ -1329,7 +1631,6 @@ BrushClipPreparedPolygon:
         sm      (CONVEX_PLANE), R0
 BrushClipPreparedPlaneLoop:
         lm      R0, (TEXTURE_CLIP_OUTCODE)
-        with    R0
         lsr
         sm      (TEXTURE_CLIP_OUTCODE), R0
         bcc     BrushClipPreparedPlaneNext
@@ -1338,7 +1639,6 @@ BrushClipPreparedPlaneLoop:
         nop
         lm      R0, (CONVEX_OUTPUT_COUNT)
         move    R1, #3
-        with    R0
         cmp     R1
         bcs     BrushClipPreparedPlanePresent
         nop
@@ -1369,6 +1669,7 @@ BrushClipPreparedReturn:
         lm      R11, (BRUSH_CLIP_RETURN)
         ret
         nop
+        .res GSU_T4_BRUSH_RASTER_OFFSET - GSU_BRUSH_CODE_OFFSET - $1D - (* - DynamicBrushOverlayStart), $01 ; Unreachable; preserve GSU_T4_BRUSH_RASTER_OFFSET.
 
 BrushRasterPreparedPolygon:
         sm      (BRUSH_POLYGON_RETURN), R11
@@ -1386,7 +1687,6 @@ BrushRasterPreparedProjected:
         lm      R0, (TEXTURE_RENDER_MODE)
 BrushRasterPreparedLightmap:
         move    R1, #2
-        with    R0
         cmp     R1
         beq     BrushRasterPreparedAlbedo
         nop
@@ -1397,7 +1697,7 @@ BrushRasterPreparedLightmap:
         nop
   .endrepeat
 BrushRasterPreparedLightmapEnd:
-.if .defined(PLAYABLE_MAP_ID) && .defined(PLAYABLE_BRUSH_PROJECTED_REUSE_CODE) && (BSP_RENDER_SCALE = 2)
+.if .defined(PLAYABLE_MAP_ID) && .defined(PLAYABLE_BRUSH_PROJECTED_REUSE_CODE) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_E1M1_X3_WORLD_CLIP))
         ; Only the collected single-face call owns a saved projection.
 BrushBuildOrReuseFragmentView:
         lm      R0, (BRUSH_FRAGMENT_RETURN)
@@ -1407,6 +1707,10 @@ BrushBuildOrReuseFragmentView:
         nop
         GSU_ABSOLUTE_GOTO BrushReuseFragmentProjectionThunk
 @Build:
+  .if .defined(PLAYABLE_FLAT_BRUSH_MATERIAL) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_E1M1_X3_WORLD_CLIP))
+        .export FlatBrushDirectBuildTarget
+FlatBrushDirectBuildTarget = *+1
+  .endif
         GSU_ABSOLUTE_GOTO BrushBuildFragmentView
 .endif
         .res $14 - (* - BrushRasterPreparedLightmapEnd), $01

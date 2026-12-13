@@ -562,6 +562,7 @@ def _texture_assets(
     source: _ParsedBsp,
     source_face_ids: tuple[int, ...],
     first_bank: int,
+    *, slipgate_animation=False,
 ) -> tuple[
     dict[int, int],
     tuple[bytes, ...],
@@ -581,6 +582,9 @@ def _texture_assets(
             ].pixels
         }
     )
+    if slipgate_animation:
+        from snes_tooling.quake.quake_start_slipgate import append_slipgate_frames
+        world_texture_ids, _ = append_slipgate_frames(source.textures, world_texture_ids)
     world_packed = {
         source_id: packed_id for packed_id, source_id in enumerate(world_texture_ids)
     }
@@ -1615,6 +1619,7 @@ def build_brush_assets(
     independent_inline_entities: tuple[int, ...] = (),
     platform_bottoms: dict[int, int] | None = None,
     fragment_gameplay: bool = False,
+    slipgate_animation: bool = False,
 ) -> BrushAssetBuild:
     """Build all static, replay, texture, and composition assets as one set."""
     if len(palette) != 768:
@@ -1642,7 +1647,7 @@ def build_brush_assets(
         animation,
         texture_metadata,
         _animation_name_by_source,
-    ) = _texture_assets(source, source_face_ids, first_texture_bank)
+    ) = _texture_assets(source, source_face_ids, first_texture_bank, slipgate_animation=slipgate_animation)
     if len(texture_chunks) > BRUSH_TEXTURE_BANK_RESERVATION:
         raise ValueError(
             "brush textures exceed the fixed ROM bank reservation: "

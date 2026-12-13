@@ -182,6 +182,60 @@ WalkRunSpeed:
         rts
 
 WalkSquaredMagnitude:
+.if .defined(PLAYABLE_E1M1_WIDE_Q3) .and .defined(PLAYABLE_E1M1_TRACE_LAYOUT) .and .defined(PLAYABLE_MAP_ID)
+        lda     a:w_dot_high
+        cmp     #$1000
+        bcs     @Fallback
+        jsl     WalkSquaredMagnitudeFast
+        rts
+@Fallback:
+.pushseg
+.segment "BSP_CPU_POINT_ALIGNED_DIVIDE"
+WalkSquaredMagnitudeFast:
+        RW_assume a16i16
+        cmp     #$0400
+        bcs     @SeedPrefix
+        asl
+        asl
+        jsl     GruntSeedRoot
+        bra     @RootLow
+@SeedPrefix:
+        clc
+        jsl     GruntSeedRoot
+        jsr     @OneStep
+@RootLow:
+        pha
+        lda     a:w_dot
+        sta     z:w_mul_high
+        pla
+        ldx     #8
+@Loop:
+        jsr     @OneStep
+        dex
+        bne     @Loop
+        tya
+        sta     a:w_run_speed
+        rtl
+@OneStep:
+        asl     z:w_mul_high
+        rol
+        asl     z:w_mul_high
+        rol
+        pha
+        tya
+        asl
+        tay
+        asl
+        inc
+        sta     z:w_mul_b
+        pla
+        cmp     z:w_mul_b
+        bcc     :+
+        sbc     z:w_mul_b
+        iny
+:       rts
+.popseg
+.endif
         stz     a:w_run_speed
         stz     a:w_temp
         ldx     #16
@@ -245,7 +299,21 @@ WalkRunEdgeSupport:
         sec
         sbc     #34*8
         sta     a:w_to+4
+.ifdef PLAYABLE_E1M1_CORNER_SUPPORT
+  .ifdef PLAYABLE_E1M1_WALK_RESUME_BYTES
+        ; The next Q4 sweep shares moving ranks refreshed by point traces.
+        ; Preserve that refresh even when the vertical ray needs no walk.
+        .include "quake/TraceResultCacheCheck.i"
+  .endif
+        ; Friction needs only the hit bit. Both shared tables certify
+        ; the shorter edge probe as well as the ordinary corner probe.
+        jsl     ShotCornerSupportCertificate
+        bcs     :+
+.endif
         jsr     ShotHull::WalkTrace
+.ifdef PLAYABLE_E1M1_CORNER_SUPPORT
+:
+.endif
         .repeat 3, axis
         lda     a:w_base+2*axis
         sta     a:w_from+2*axis

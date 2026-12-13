@@ -83,6 +83,5 @@ def particle_sprites(model_id, density):
                     break
                 units += 1
             sprite = BillboardSprite(w, h, left, top, data, width, height, model_id, row)
-            for view in range(8):
-                yield replace(sprite, view=view)
+            yield replace(sprite, view=0)
             row += 1

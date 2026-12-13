@@ -29,9 +29,8 @@
         .export BrushPrepareFragmentAffine
 BrushPrepareFragmentAffine:
         move    R13, R11
-        lm      R2, (BRUSH_CURRENT_SLOT)
-        from    R2
-        add     R2
+        lm      R0, (BRUSH_CURRENT_SLOT)
+        add     R0
         add     R0
         add     R0
         iwt     R10, #BRUSH_SLOT_TABLE+BRUSH_SLOT_ORIGIN_X_Q3
@@ -47,9 +46,9 @@ BrushPrepareFragmentAxis:
         moves   R7, R7
         bpl     @AxisPositive
         nop
-        move    R0, #0
+        sub     R0
+        to      R7
         sub     R7
-        move    R7, R0
         ibt     R3, #$C0                 ; -64 as a signed byte.
 @AxisPositive:
         move    R9, R10
@@ -71,11 +70,11 @@ BrushPrepareFragmentAxis:
         iwt     R2, #.loword(BSP_WORLD_ORIGIN_Z * 16)
 @AxisReady:
         ldw     (R9)
+        to      R5
         add     R0
-        move    R5, R0
         from    R2
+        to      R5
         sub     R5
-        move    R5, R0
         moves   R3, R3
         bpl     @BiasReady
         nop

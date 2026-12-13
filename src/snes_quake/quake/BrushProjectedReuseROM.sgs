@@ -1,8 +1,25 @@
 ; Restore the only admitted brush face after the established direct material
 ; setup. The collector owns the saved screen records until the leaf returns.
-.if .defined(PLAYABLE_BRUSH_PROJECTED_REUSE_CODE) && (BSP_RENDER_SCALE = 2)
+.if .defined(PLAYABLE_BRUSH_PROJECTED_REUSE_CODE) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_E1M1_X3_WORLD_CLIP))
 .segment "GSU_TEXTURE_GENERAL_ROM_CODE"
 BrushRestoreProjectedFragmentROM:
+.if BSP_RENDER_SCALE = 3
+        .assert BSP_VIEW_HEIGHT <= $80, error, "Valid brush row overlaps the X-rejection sentinel"
+        ; The X-bounds proof replaces the saved Y range with $00FF when every
+        ; row span is provably empty. Skip the singleton fragment in every
+        ; render mode: FlatX3MonotoneRaster uses equality on CONVEX_TOP_PTR and
+        ; would wrap past the framebuffer into GSU code on $00FF.
+        lm      R0, (GSU_BRUSH_ARBITER_METADATA_OFFSET + BRUSH_ARB_META_Y_RANGE)
+        lob
+        bpl     @Restore
+        nop
+        iwt     R1, #.loword(BrushRenderFragmentDone)
+        ibt     R12, #$70
+        from    R1
+        ljmp    R12
+        nop
+@Restore:
+.endif
         iwt     R10, #GSU_BRUSH_ARBITER_METADATA_OFFSET
         movew   R7, (R10)               ; Saved screen start.
         inc     R10

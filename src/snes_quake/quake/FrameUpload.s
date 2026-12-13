@@ -4,14 +4,48 @@ UploadFrameChunk:
         lda     upload_offset
 .ifdef PLAYABLE_WEAPON_OBJ
         ; Retry a completed page without issuing another world or OBJ DMA.
+  .ifdef BSP_X3_SPARSE_ROW_BYTES
+        ldx     upload_format
+        cpx     #BSP_UPLOAD_FORMAT_TEXTURE_X3
+        bne     @CheckX2Staged
+        cmp     #BSP_PLAYABLE_X3_STAGE_BYTES
+        beq     @AlreadyStaged
+        bra     @CheckChunkStaged
+@CheckX2Staged:
+  .endif
         cmp     #BSP_PLAYABLE_X2_STAGE_BYTES
         beq     @AlreadyStaged
+@CheckChunkStaged:
         ldx     upload_chunk
         cpx     #BSP_TEXTURE_UPLOAD_CHUNKS
         bne     :+
 @AlreadyStaged:
         jmp     UploadFrameComplete
 :
+        ; A new pose needs the MSU data port after this world transfer.
+        ; A suspended foreground read retains its seek and upload cursor.
+        RW      a8
+        lda     playable_archive_busy
+        RW      a16
+        beq     @MsuAvailable
+        lda     weapon_obj_short_upload
+        bne     @CachedChunk
+        lda     upload_slot
+        asl
+        tax
+        lda     slot_weapon_frame,x
+        and     #$00ff
+        beq     @CachedChunk
+        cmp     weapon_obj_resident
+        beq     @CachedChunk
+        cmp     weapon_obj_alternate
+        beq     @CachedChunk
+        RW      a8
+        rts
+@CachedChunk:
+        RW_forced a16i16
+@MsuAvailable:
+        lda     upload_offset
 .endif
         lsr
         tay
@@ -58,6 +92,13 @@ UploadChunkDestinationReady:
 @SourceReady:
         stx     A1T7L
 .ifdef PLAYABLE_MAP_ID
+.ifdef BSP_X3_SPARSE_ROW_BYTES
+        lda     upload_format
+        cmp     #BSP_UPLOAD_FORMAT_TEXTURE_X3
+        bne     :+
+        jml     UploadX3VisibleRows
+:
+.endif
 .ifdef PLAYABLE_WEAPON_OBJ
         lda     weapon_obj_short_upload
         beq     @RegularChunk
@@ -68,26 +109,12 @@ UploadChunkDestinationReady:
         sbc     upload_offset
         cmp     #(BSP_PLAYABLE_X2_STAGE_BYTES / BSP_TEXTURE_UPLOAD_CHUNKS)+1
         bcc     @LastObjChunk
-  .ifdef QC_HUB_WARNING_COUNT
-        ; A large transfer can leave too little VBlank for BG2 and OBJ
-        ; HDMA setup on the next scanout. Keep the current upload offset
-        ; and finish this page with the regular chunk budget.
-        pha
-        RW      a8
-        lda     start_warning_oam
-        RW      a16
-        beq     :+
-        pla
-        bra     @SmallObjChunk
-:
-        pla
-  .endif
         cmp     #3841
         bcc     @GuardLastObjChunk
         cmp     #4737
         bcc     @SmallObjChunk
         ldx     #4736
-        lda     #233                    ; No palette or OAM on an intermediate chunk.
+        lda     #231                    ; No palette or OAM on an intermediate chunk.
         bra     @GuardObjChunk
 @GuardLastObjChunk:
         tax
@@ -123,11 +150,15 @@ UploadChunkDestinationReady:
         bra     @ChunkBytesReady
 @RegularChunk:
 .endif
+.ifdef BSP_X3_SPARSE_ROW_BYTES
+        ldx     #BSP_PLAYABLE_X2_STAGE_BYTES / BSP_TEXTURE_UPLOAD_CHUNKS
+.else
         lda     upload_format
         ldx     #BSP_PLAYABLE_X2_STAGE_BYTES / BSP_TEXTURE_UPLOAD_CHUNKS
         cmp     #BSP_UPLOAD_FORMAT_TEXTURE_X3
         bne     @ChunkBytesReady
         ldx     #BSP_PLAYABLE_X3_STAGE_BYTES / BSP_TEXTURE_UPLOAD_CHUNKS
+.endif
 .else
         ldx     #BSP_UPLOAD_CHUNK_BYTES
         lda     upload_format
@@ -204,6 +235,9 @@ UploadChunkDestinationReady:
         lda     #%10000000
         sta     MDMAEN
         RW      a16
+.ifdef BSP_X3_SPARSE_ROW_BYTES
+UploadFrameChunkTransferred:
+.endif
         inc     vram_chunk_counter
         txa
         clc
@@ -224,6 +258,16 @@ UploadChunkDestinationReady:
 .ifdef PLAYABLE_WEAPON_OBJ
         ldx     weapon_obj_short_upload
         beq     :+
+  .ifdef BSP_X3_SPARSE_ROW_BYTES
+        lda     upload_format
+        cmp     #BSP_UPLOAD_FORMAT_TEXTURE_X3
+        bne     @CheckX2ShortDone
+        lda     upload_offset
+        cmp     #BSP_PLAYABLE_X3_STAGE_BYTES
+        beq     UploadFrameComplete
+        jmp     UploadFrameReturn
+@CheckX2ShortDone:
+  .endif
         lda     upload_offset
         cmp     #BSP_PLAYABLE_X2_STAGE_BYTES
         beq     UploadFrameComplete
@@ -247,7 +291,11 @@ UploadFrameComplete:
 .ifdef PLAYABLE_WEAPON_OBJ
         lda     upload_format
         beq     @SelectFormat
+.ifdef PLAYABLE_MAP_ID
+        jsl     WeaponObjPageCanPublish
+.else
         jsr     WeaponObjPageCanPublish
+.endif
         bcc     @SelectFormat
         ; Keep the old world page and its HUD split together until the
         ; resident page, weapon and palette can all be published in VBlank.
@@ -371,6 +419,105 @@ UploadPresentedState:
 UploadFrameReturn:
         RW_forced a8i16
         rts
+
+.ifdef BSP_X3_SPARSE_ROW_BYTES
+.export BSP_X3_SPARSE_ROW_BYTES
+.assert 9 * BSP_X3_DMA_ROW_STRIDE = BSP_PLAYABLE_X3_STAGE_BYTES, error, "X3 upload must cover nine tile rows"
+.assert BSP_X3_DMA_ROW_STRIDE = $0400, error, "X3 row stride shift assumes $0400"
+.assert BSP_TEXTURE_UPLOAD_CHUNKS = 4, error, "X3 upload must keep four VBlanks"
+.assert 3 * BSP_X3_SPARSE_ROW_BYTES <= BSP_PLAYABLE_X3_STAGE_BYTES / BSP_TEXTURE_UPLOAD_CHUNKS, error, "X3 sparse chunk exceeds its DMA budget"
+.ifdef PLAYABLE_MAP_ID
+.pushseg
+.segment "BSP_CPU_WALK_RUN"
+.endif
+
+; Upload 6+3 tile rows in two VBlanks when weapon OBJ CHR is resident
+; (4224B + 2112B, well inside X2's proven 4736B/3840B VBlank budgets).
+; Fall back to 3+3+3 on late/centerprint VBlanks, or 2+2+2+3 when streaming OBJ CHR.
+UploadX3VisibleRows:
+        RW_assume a16i16
+.ifdef PLAYABLE_WEAPON_OBJ
+        lda     weapon_obj_short_upload
+        beq     @RegularX3Rows
+        lda     upload_offset
+        bne     @ShortX3ThreeRows
+        RW      a8
+        lda     STAT78
+        lda     SLHV
+        lda     OPVCT
+        pha
+        lda     OPVCT
+        and     #1
+        bne     @ShortX3Late
+        pla
+        cmp     #233
+        bcs     @ShortX3LatePopped
+        RW      a16
+        lda     #6
+        bra     @RowsChosen
+@ShortX3Late:
+        pla
+@ShortX3LatePopped:
+        RW_forced a16i16
+@ShortX3ThreeRows:
+        lda     #3
+        bra     @RowsChosen
+@RegularX3Rows:
+.endif
+        lda     upload_chunk
+        cmp     #BSP_TEXTURE_UPLOAD_CHUNKS - 1
+        lda     #2
+        adc     #0
+@RowsChosen:
+        pha                             ; Keep row count for offset advance.
+        pha                             ; Loop counter on top of stack.
+        RW      a8
+        stz     MDMAEN
+        lda     #$80
+        sta     VMAINC
+        lda     #^StagedFrame0
+        sta     A1B7
+        lda     #$01
+        sta     DMAP7
+        lda     #$18
+        sta     BBAD7
+        RW      a16
+@Row:
+        stx     A1T7L
+        sty     VMADDL
+        lda     #BSP_X3_SPARSE_ROW_BYTES
+        sta     DAS7L
+        RW      a8
+        lda     #%10000000
+        sta     MDMAEN
+        RW      a16
+        lda     1,s
+        dec
+        beq     @Done
+        sta     1,s
+        txa
+        clc
+        adc     #BSP_X3_DMA_ROW_STRIDE
+        tax
+        tya
+        clc
+        adc     #BSP_X3_DMA_ROW_STRIDE / 2
+        tay
+        bra     @Row
+@Done:
+        pla
+        pla
+        xba                             ; rows * $0400 = rows << 10
+        asl
+        asl
+        tax
+.ifdef PLAYABLE_MAP_ID
+        jml     UploadFrameChunkTransferred
+.popseg
+.else
+        jmp     UploadFrameChunkTransferred
+.endif
+.endif
 
 PublishUploadSlotState:
         RW_assume a16i16

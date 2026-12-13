@@ -37,7 +37,6 @@ SkyFastSpanPrepareROM:
 SkyMarkerSamplerROM:
         lm      R0, (PACKET_SOURCE_INDEX)
         lm      R1, (TEXTURE_SKY_MARKER_FACE)
-        with    R0
         cmp     R1
         beq     @CachedFace
         nop
@@ -50,7 +49,6 @@ SkyMarkerSamplerROM:
         move    R0, R7
         hib
         lm      R2, (TEXTURE_PLOT_Y)
-        with    R0
         cmp     R2
         bne     @NewRow
         nop
@@ -96,14 +94,12 @@ SkyMarkerSamplerROM:
         lm      R2, (TEXTURE_PLOT_Y)
         move    R0, R2
         swap
-        with    R0
         or      R7
         sm      (TEXTURE_SKY_MARKER_ROW), R0
 
         ; Invert this renderer's PLOT permutation before bounding the logical
         ; sky rows. X3 uses 3*y mod 8, whose inverse is also 3*y mod 8.
         move    R0, R2
-        with    R0
         and     #7
         move    R1, R0
 .if BSP_RENDER_SCALE = 2
@@ -116,14 +112,10 @@ SkyMarkerSamplerROM:
         sub     R0
         move    R0, R1
 @MappedRowEven:
-        with    R0
         lsr
 .else
-        with    R0
         add     R0
-        with    R0
         add     R1
-        with    R0
         and     #7
 .endif
         iwt     R1, #$FFF8
@@ -167,7 +159,6 @@ SkyMarkerSamplerROM:
 @ReturnInstalled:
         lm      R0, (BRUSH_OVERLAY_FLAGS)
         move    R1, #BSP_OVERLAY_SKY_DEFER
-        with    R0
         or      R1
         sm      (BRUSH_OVERLAY_FLAGS), R0
         bra     @RowReady
@@ -186,7 +177,6 @@ SkyMarkerSamplerROM:
         iwt     R4, #GSU_SKY_MAX_Y_OFFSET
         move    R0, #0
         moveb   R0, (R4)
-        with    R0
         cmp     R2
         bcs     @RowReady
         nop
@@ -320,10 +310,10 @@ SkySelectSampleRoutineROM:
 @TexturedSpecials:
 .if BSP_TURBULENCE_ENABLED
         lm      R0, (TEXTURE_WRAP_FLAGS)
-        with    R0
         and     #BSP_WORLD_TEXTURE_FLAG_TURBULENT
         beq     @CheckSky
         nop
+.ifndef PLAYABLE_MAP_ID
         lm      R0, (TEXTURE_RENDER_MODE)
         dec     R0
         beq     @TurbulenceLightmap
@@ -341,6 +331,7 @@ SkySelectSampleRoutineROM:
         iwt     R1, #TurbulenceAlbedoReturnHot
 @TurbulenceExitReady:
         sm      (TEXTURE_TURBULENCE_EXIT), R1
+.endif
         iwt     R1, #TurbulenceSamplerHot
         sm      (TEXTURE_SAMPLE_ROUTINE), R1
         ; Every technique-4 block class must enter the fullbright turbulent
@@ -362,18 +353,15 @@ SkySelectSampleRoutineROM:
 .if BSP_SKY_ENABLED
         lm      R0, (TEXTURE_ID)
         move    R1, #BSP_WORLD_SKY_TEXTURE_ID
-        with    R0
         cmp     R1
         bne     @Return
         nop
         lm      R0, (GSU_SKY_FLAGS_OFFSET)
-        with    R0
         and     #BSP_SKY_FLAG_ENABLED
         beq     @Return
         nop
         lm      R0, (TEXTURE_RENDER_MODE)
         move    R1, #4
-        with    R0
         cmp     R1
         beq     @Return
         nop
@@ -409,13 +397,11 @@ SkySelectSampleRoutineROM:
         nop
         lm      R0, (TEXTURE_SAMPLE_ROUTINE)
         iwt     R1, #TextureSampleAbsoluteRegisters
-        with    R0
         cmp     R1
         bne     @SamplerReady
         nop
         lm      R0, (TEXTURE_WRAP_FLAGS)
         move    R1, #BSP_WORLD_TEXTURE_FLAG_SINGLE_BANK
-        with    R0
         cmp     R1
         bne     @SamplerReady
         nop
@@ -424,13 +410,11 @@ SkySelectSampleRoutineROM:
         beq     @SamplerReady
         nop
         iwt     R1, #256
-        with    R0
         cmp     R1
         bcs     @SamplerReady
         nop
         move    R1, R0
         dec     R1
-        with    R0
         and     R1
         bne     @SamplerReady
         nop
@@ -469,7 +453,6 @@ SkyOwnerReturnROM:
 SkyTextureReturnROM:
         lm      R0, (BRUSH_OVERLAY_FLAGS)
         iwt     R1, #$FFEF
-        with    R0
         and     R1
         sm      (BRUSH_OVERLAY_FLAGS), R0
         iwt     R0, #SkyTextureCompositorReturnedROM
@@ -491,14 +474,12 @@ SkyBrushCompositorReturnedROM:
         sm      (GSU_SKY_PRESENT_OFFSET), R0
         lm      R0, (BRUSH_OVERLAY_FLAGS)
         iwt     R1, #$FFEF
-        with    R0
         and     R1
         sm      (BRUSH_OVERLAY_FLAGS), R0
         ; The mixed stream's aliases are a globally sorted suffix. Restart at
         ; that suffix after sky composition so aliases remain the final layer.
         lm      R0, (BRUSH_TOKEN_COUNT)
         lm      R1, (ALIAS_TOKEN_COUNT)
-        with    R0
         sub     R1
         sm      (BRUSH_TOKEN_CURSOR), R0
         iwt     R8, #BrushMixedTokenLoop
@@ -526,7 +507,6 @@ SkyCompositor:
             lm  R0, (PITCH_SIN)
           .endif
           iwt   R1, #64
-          with  R0
           add   R1
           add   R0
           move  R4, R8
@@ -608,7 +588,6 @@ SkyCompositor:
         ; R9 is this row's conservative exclusive end, restored after a run.
         move    R1, R9
         nop
-        with    R0
         cmp     R1
         bne     @ScanPixelPresent
         nop
@@ -662,7 +641,6 @@ SkyCompositor:
 
 @MarkerFound:
         lm      R0, (GSU_SKY_FLAGS_OFFSET)
-        with    R0
         or      #BSP_SKY_FLAG_PRESENTED
         sm      (GSU_SKY_FLAGS_OFFSET), R0
         sm      (SKY_RUN_MARKER), R7
@@ -686,7 +664,6 @@ SkyCompositor:
 @ExtendRun:
         lm      R0, (SKY_SCAN_X)
         iwt     R1, #BSP_VIEW_WIDTH
-        with    R0
         cmp     R1
         beq     @RunAtRightEdge
         nop
@@ -698,12 +675,10 @@ SkyCompositor:
         lm      R2, (SKY_MAPPED_Y)
         rpix
         iwt     R1, #BSP_SKY_TOKEN_BODY
-        with    R0
         cmp     R1
         beq     @RunBody
         nop
         iwt     R1, #BSP_SKY_TOKEN_END
-        with    R0
         cmp     R1
         bne     @RunComplete
         nop
@@ -740,7 +715,6 @@ SkyCompositor:
         sm      (SKY_SCAN_Y), R0
         iwt     R10, #GSU_SKY_MAX_Y_OFFSET
         moveb   R1, (R10)
-        with    R0
         cmp     R1
         bcc     @MoreRows
         nop
@@ -823,9 +797,7 @@ SkyBuildRayNumerators:
         sm      (SKY_RAY_RETURN), R11
 .if BSP_RENDER_SCALE = 3
         move    R2, R0
-        with    R0
         add     R0
-        with    R0
         add     R2
         move    R2, R1
         with    R1
@@ -853,7 +825,6 @@ SkyBuildRayNumerators:
 .if BSP_RENDER_SCALE = 3
         lm      R0, (SKY_FOCAL_PITCH_COS)
         lm      R6, (YAW_COS)
-        with    R0
         lmult
 .else
         lm      R0, (PITCH_COS)
@@ -877,11 +848,9 @@ SkyBuildRayNumerators:
         sm      (SKY_NX_HI), R2
         lm      R0, (PITCH_SIN)
         lm      R6, (YAW_COS)
-        with    R0
         lmult
         move    R0, R4
         lm      R6, (SKY_DV)
-        with    R0
         lmult
         lm      R1, (SKY_NX_LO)
         lm      R2, (SKY_NX_HI)
@@ -896,7 +865,6 @@ SkyBuildRayNumerators:
 .if BSP_RENDER_SCALE = 3
         lm      R0, (SKY_FOCAL_PITCH_COS)
         lm      R6, (YAW_SIN)
-        with    R0
         lmult
 .else
         lm      R0, (PITCH_COS)
@@ -920,11 +888,9 @@ SkyBuildRayNumerators:
         sm      (SKY_NY_HI), R2
         lm      R0, (PITCH_SIN)
         lm      R6, (YAW_SIN)
-        with    R0
         lmult
         move    R0, R4
         lm      R6, (SKY_DV)
-        with    R0
         lmult
         lm      R1, (SKY_NY_LO)
         lm      R2, (SKY_NY_HI)
@@ -938,14 +904,12 @@ SkyBuildRayNumerators:
         ; Nz = 192*(64*ps + dv*pc). The parenthesized value is signed16.
         lm      R0, (SKY_DV)
         lm      R6, (PITCH_COS)
-        with    R0
         lmult
         move    R1, R4
         move    R2, R0
 .if BSP_RENDER_SCALE = 3
         lm      R0, (SKY_FOCAL_PITCH_SIN)
         move    R6, #1
-        with    R0
         lmult
 .else
         lm      R0, (PITCH_SIN)
@@ -959,7 +923,6 @@ SkyBuildRayNumerators:
         adc     R0
         move    R0, R1
         iwt     R6, #192
-        with    R0
         lmult
         sm      (SKY_NZ_LO), R4
         sm      (SKY_NZ_HI), R0
@@ -968,12 +931,10 @@ SkyBuildRayNumerators:
         nop
 
 SkyMultiplyScale64:
-        with    R0
         lmult
   .repeat 6
         with    R4
         add     R4
-        with    R0
         adc     R0
   .endrepeat
         ret
@@ -989,7 +950,6 @@ SkyDdaFullFloor:
         lm      R1, (SKY_WORK_HI)
         with    R1
         asr
-        with    R0
         ror
         sm      (SKY_WORK_LO), R0
         sm      (SKY_WORK_HI), R1
@@ -1105,7 +1065,6 @@ SkyProcessRun:
 @ChunkLoop:
         lm      R0, (SKY_CHUNK_REMAIN)
         iwt     R1, #BSP_SKY_SPAN_MAXIMUM
-        with    R0
         cmp     R1
         bcc     @ChunkCountReady
         nop
@@ -1166,7 +1125,6 @@ SkyProcessRun:
         lm      R1, (SKY_RIGHT_S_HI)
         lm      R2, (SKY_LEFT_S_LO)
         lm      R3, (SKY_LEFT_S_HI)
-        with    R0
         sub     R2
         with    R1
         sbc     R3
@@ -1184,7 +1142,6 @@ SkyProcessRun:
         lm      R1, (SKY_RIGHT_T_HI)
         lm      R2, (SKY_LEFT_T_LO)
         lm      R3, (SKY_LEFT_T_HI)
-        with    R0
         sub     R2
         with    R1
         sbc     R3
@@ -1235,7 +1192,6 @@ SkyReloadChunkPixels:
         iwt     R11, #GSU_TEXTURE_COORD_MAP_OFFSET
         with    R11
         add     R0
-        with    R0
         add     R12
         sm      (SKY_CHUNK_X), R0
         iwt     R13, #SkyPlotSample
@@ -1251,16 +1207,12 @@ SkyPlotMaybeExactSample:
         iwt     R1, #72
         iwt     R2, #144
         move    R0, R3
-        with    R0
         add     R1
-        with    R0
         cmp     R2
         bcc     @CheckEnvelope
         nop
         move    R0, R5
-        with    R0
         add     R1
-        with    R0
         cmp     R2
         bcs     SkyPlotSample
         nop
@@ -1278,7 +1230,6 @@ SkyPlotSample:
         to      R0
         from    R4
         add     R1
-        with    R0
         and     R2
         to      R1
         from    R6
@@ -1311,7 +1262,6 @@ SkyPlotSample:
         add     R0
         lm      R0, (SKY_TEXTURE_ADDRESS)
         iwt     R2, #BSP_SKY_LAYER_SIZE
-        with    R0
         add     R2
         with    R1
         add     R0
@@ -1397,7 +1347,6 @@ SkyMarkerDispatchOrdinary:
         ; endpoint. A clipped surviving first pixel is a valid START boundary.
         lm      R0, (TEXTURE_SPAN_X)
         lm      R1, (TEXTURE_SPAN_END_X)
-        with    R0
         cmp     R1
         bne     @TokenReady
         nop

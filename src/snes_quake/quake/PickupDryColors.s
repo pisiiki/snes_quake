@@ -38,6 +38,7 @@ PickupBuildDryColors:
         plb
         plb
         lda     f:pickup_palette_phase
+.ifdef PICKUP_BLEND_PACKED
         .repeat 5
         lsr
         .endrepeat
@@ -51,6 +52,33 @@ PickupBuildDryColors:
         PICKUP_EXPAND_CHANNEL PICKUP_BLEND, PickupDryRed, 0
         PICKUP_EXPAND_CHANNEL PICKUP_BLEND+90*5, PickupDryGreen, 5
         PICKUP_EXPAND_CHANNEL PICKUP_BLEND+2*90*5, PickupDryBlue, 10
+.else
+        ; Unpacked PICKUP_BLEND stores 32 one-byte channel entries per phase.
+        ; Pre-shift all three 32-entry slices into bank-$7F scratch once.
+        tax
+        ldy     #0
+@UnpackedChan:
+        lda     f:PICKUP_BLEND,x
+        and     #31
+        sta     a:.loword(PickupDryRed),y
+        lda     f:PICKUP_BLEND+90*32,x
+        and     #31
+        .repeat 5
+        asl
+        .endrepeat
+        sta     a:.loword(PickupDryGreen),y
+        lda     f:PICKUP_BLEND+2*90*32,x
+        and     #31
+        xba
+        asl
+        asl
+        sta     a:.loword(PickupDryBlue),y
+        inx
+        iny
+        iny
+        cpy     #64
+        bne     @UnpackedChan
+.endif
 .if .defined(PLAYABLE_E1M1_TRACE_LAYOUT) && .defined(PLAYABLE_MAP_ID)
         ; Palette work runs between gameplay transactions, as does the
         ; trace-stack channel scratch above. Keep DB on the output bank.
@@ -63,6 +91,7 @@ PickupBuildDryColors:
         RW      a16
         ldy     #0
 @Color:
+        .repeat 2, lane
         lda     [w_mul_a],y
         sta     z:w_mul_low
         and     #31
@@ -79,8 +108,7 @@ PickupBuildDryColors:
         lda     a:.loword(PickupDryGreen),x
         ora     z:w_mul_high
         sta     z:w_mul_high
-        lda     z:w_mul_low
-        xba
+        lda     z:w_mul_low+1
         lsr
         and     #62
         tax
@@ -89,6 +117,7 @@ PickupBuildDryColors:
         sta     a:.loword(PickupPalettePixels),y
         iny
         iny
+        .endrepeat
         cpy     #512
         bne     @Color
         plb

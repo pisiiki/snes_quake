@@ -88,8 +88,8 @@ def validate_world_frustum_thunk(debug_path: Path) -> dict:
 def validate_world_vertex_pointer(debug_path: Path) -> dict:
     """Check the shared selector decoder's actual bank/base in X2 and F3.
 
-    Each declared PacketProjectWorldVertex owns a fixed decoder ABI at +10:
-    IWT R4,#base; WITH R4; ADD R1; IBT R0,#bank; ALT3; ROMB. Derive the
+    Each declared PacketProjectWorldVertex owns a fixed decoder ABI at +4:
+    IWT R4,#base; WITH R4; ADD R0; IBT R0,#bank; ALT3; ROMB. Derive the
     expected pointer from QuakeBSPWorldVertices, including a nonzero high-bank
     base. The shared macro serves normal and F3 selectors; check both outputs.
     """
@@ -97,7 +97,7 @@ def validate_world_vertex_pointer(debug_path: Path) -> dict:
     linked = _LinkedOutputs(debug_path)
     target, _ = linked.symbol('QuakeBSPWorldVertices')
     bank, address = _rom_pointer(target)
-    expected = bytes((0xF4, address & 255, address >> 8, 0x24, 0x51,
+    expected = bytes((0xF4, address & 255, address >> 8, 0x24, 0x50,
                       0xA0, bank, 0x3F, 0xDF))
     consumers = []
     names = ['PacketProjectWorldVertex']
@@ -106,13 +106,13 @@ def validate_world_vertex_pointer(debug_path: Path) -> dict:
         names.append('F3_PacketProjectWorldVertex')
     for name in names:
         source, _ = linked.symbol(name)
-        actual, evidence = linked.read(name, len(expected), relative=10)
+        actual, evidence = linked.read(name, len(expected), relative=4)
         if actual != expected:
             raise ValueError(f'{name} vertex pointer mismatch: '
                 f'expected {bank:02X}:{address:04X} ({expected.hex()}), '
                 f'actual {actual[6]:02X}:{int.from_bytes(actual[1:3], "little"):04X} ({actual.hex()})')
         consumers.append(dict(symbol=name, consumerAddress=source,
-            pointerOperandOffset=10, **evidence))
+            pointerOperandOffset=4, **evidence))
     return dict(passed=True, target='QuakeBSPWorldVertices', targetAddress=target,
         targetGsuBank=bank, targetGsuAddress=address, consumers=consumers,
         elapsedSeconds=round(time.monotonic() - started, 3))

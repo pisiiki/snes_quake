@@ -1,4 +1,5 @@
 #include "gameplay_internal.hpp"
+#include "gameplay_start_torches.hpp"
 
 namespace quake_bsp_reference {
 namespace {
@@ -10,6 +11,23 @@ std::vector<GameWord> words(const std::vector<std::uint8_t>& data)
     for (std::size_t i = 0; i < data.size(); i += 2)
         result.push_back(game_u16(data, i));
     return result;
+}
+GameWord live_weapon_bob(const GameplayWalk& walk)
+{
+    // Speed is Q4 displacement per 20 Hz walk step. These are the
+    // half-pixel crossings of the stock 0.6 s bob and view projection.
+    constexpr std::array<std::array<int, 3>, 12> thresholds{{
+        {85, 259, 440}, {39, 120, 203}, {28, 86, 146}, {26, 78, 132},
+        {28, 86, 146}, {39, 120, 203}, {85, 259, 440}, {495, 1455, 2377},
+        {81, 238, 388}, {62, 182, 298}, {81, 238, 388}, {495, 1455, 2377},
+    }};
+    const auto [low, high] = std::minmax(
+        {std::abs(walk.velocity_xy[0]), std::abs(walk.velocity_xy[1])});
+    const int speed = high + ((3 * low + 4) >> 3);
+    const unsigned phase = walk.ticks % thresholds.size();
+    const auto rows = std::ranges::count_if(thresholds[phase],
+                                           [speed](int threshold) { return speed >= threshold; });
+    return gw(static_cast<int>(phase < 7 ? -rows : rows) * 256);
 }
 } // namespace
 
@@ -182,6 +200,12 @@ void GameplaySession::video_tick(const GameplayInput& input)
 {
     impl_->video_tick(input);
 }
+void GameplaySession::tape_video_tick(std::span<const GameplayInput> samples)
+{
+    if (!impl_->queued_input || samples.size() > impl_->input_vblanks)
+        throw std::runtime_error("invalid queued tape sample batch");
+    impl_->video_tick({}, samples);
+}
 void GameplaySession::use_queued_input(bool enabled)
 {
     if (impl_->video || impl_->services)
@@ -243,6 +267,10 @@ void GameplaySession::step(const GameplayInput& input, unsigned ticks)
 Json GameplaySession::state() const
 {
     return impl_->state();
+}
+std::string_view GameplaySession::map_name() const
+{
+    return impl_->assets().map;
 }
 std::string_view GameplaySession::centerprint() const
 {
@@ -324,7 +352,7 @@ void GameplaySession::Impl::reset(std::string_view map, unsigned skill)
     technique = render_technique;
     maps = std::move(retained);
     map_index = index;
-    if (constant("QC_E1M3_GOLD_KEY") || constant("QC_E1M1_PLATFORM_FIRST"))
+    if (constant("QC_E1M3_GOLD_KEY") || constant("QC_E1M1_PLATFORM_FIRST") || constant("QC_E1M4_LIFTS"))
     {
         const auto& movers = metadata().at("stockExitMachinery").at("movers");
         for (std::size_t i = 0; i < movers.size(); ++i)
@@ -414,6 +442,7 @@ void GameplaySession::Impl::reset(std::string_view map, unsigned skill)
     for (unsigned i = 0; i < 3; ++i)
         camera[i] = gs(assets().manifest.at("spawnEyeQ4").at(i).get<int>());
     hub_init();
+    start_hazards_init();
 }
 
 void GameplaySession::Impl::queue_restart()
@@ -527,7 +556,13 @@ void GameplaySession::Impl::publish_walk()
     if (pending_yaw_valid)
     {
         yaw = pending_yaw;
-        pitch = intermission_phase == 2 ? gw(constant("QC_INTERMISSION_0_PITCH")) : 0;
+        if (intermission_phase == 2)
+        {
+            const auto& cameras = metadata().at("hub").at("intermission").at("cameras");
+            pitch = gw(cameras.at(intermission_camera).at("pitch").get<int>());
+        }
+        else
+            pitch = 0;
         pending_yaw_valid = false;
     }
     walk.pending = false;
@@ -641,7 +676,7 @@ bool GameplaySession::Impl::request_respawn()
     return true;
 }
 
-void GameplaySession::Impl::video_tick(const GameplayInput& input)
+void GameplaySession::Impl::video_tick(const GameplayInput& input, std::optional<std::span<const GameplayInput>> tape)
 {
     ++video;
     if (pickup_bonus_ticks)
@@ -667,6 +702,7 @@ void GameplaySession::Impl::video_tick(const GameplayInput& input)
             0x7fffffff
         );
         alias_phase_q32 += static_cast<std::uint32_t>(constant("BSP_ALIAS_ROTATION_STEP_Q32", 0x012ee897));
+        ++start_torch_clock;
     }
     if (restart_pending && !queued_input)
         return;
@@ -687,10 +723,21 @@ void GameplaySession::Impl::video_tick(const GameplayInput& input)
     if (!queued_input)
         publish_walk();
     ++divider;
+    if (tape)
+    {
+        for (const auto& sample : *tape)
+            sample_controls(sample, 0, ++input_clock.tape_samples);
+    }
+    else
+        sample_controls(input, triggered, divider);
+}
+
+void GameplaySession::Impl::sample_controls(const GameplayInput& input, GameWord triggered, unsigned look_clock)
+{
     buttons = input.joypad;
     int mx = 0, my = 0;
     const bool fine_look = !queued_input && scale == 3;
-    const bool look_tick = fine_look || (divider & 1) == 0;
+    const bool look_tick = fine_look || (look_clock & 1) == 0;
     const int cap = fine_look ? 4 : 8;
     if (input.mouse_connected)
     {
@@ -828,6 +875,34 @@ Json GameplaySession::Impl::state() const
           {"attackFinished", player("ATTACK_FINISHED")}}},
         {"grunts", Json::array()}
     };
+    if (metadata().contains("zombieIdleVoice"))
+    {
+        Json frames = Json::array();
+        for (const auto pose : start_zombie_pose)
+            frames.push_back(192 + pose);
+        result["startZombies"] = {{"frames", frames}, {"wait", start_zombie_wait},
+            {"rng", start_zombie_rng}, {"initial", start_zombie_initial}};
+    }
+    if (!start_lava_nodes.empty())
+    {
+        Json emitters = Json::array(), projectiles = Json::array();
+        for (const auto& emitter : start_fireball_emitters)
+            emitters.push_back(emitter.wait);
+        for (std::size_t slot = 0; slot < start_fireballs.size(); ++slot)
+        {
+            const auto& ball = start_fireballs[slot];
+            if (ball.life)
+                projectiles.push_back({{"slot", slot}, {"life", ball.life},
+                    {"originQ4", ball.origin}, {"velocityQ4", ball.velocity}});
+        }
+        result["startHazards"] = {
+            {"lavaLevel", start_lava_level}, {"lavaEntered", start_lava_wet}, {"lavaWait", start_lava_wait},
+            {"lavaDamageEvents", start_lava_damage_events}, {"rng", start_fireball_rng},
+            {"spawned", start_fireball_spawned}, {"playerHits", start_fireball_player_hits},
+            {"worldHits", start_fireball_world_hits}, {"expired", start_fireball_expired},
+            {"emitters", emitters}, {"projectiles", projectiles}
+        };
+    }
     if (constant("QC_BACKPACK_COUNT"))
     {
         auto& packs = result["quakec"]["backpacks"] = Json::array();
@@ -1082,10 +1157,16 @@ GameplayRenderSnapshot GameplaySession::Impl::snapshot(bool consume_weapon)
         "You receive 15 health", "You receive 25 health", "You receive 100 health", "You got the Quad Damage",
         "You got the Biosuit", "You get 5 shells", "You got the Double-barrelled", "Shotgun"
     };
+    result.eye_q4 = camera;
+    result.death_view = gs(player("HEALTH")) <= 0;
+    if (result.death_view)
+        result.eye_q4[2] = static_cast<std::int16_t>(std::max(-32768, result.eye_q4[2] - 30 * 16));
     if (!menu_open)
     {
         if (!liquid_nodes.empty())
             result.eye_contents = liquid_contents(camera, 0);
+        else if (start_lava_contains(result.eye_q4))
+            result.eye_contents = -5;
         result.pickup_bonus_ticks = pickup_bonus_ticks;
         result.damage_tint = damage_flash != 0;
         result.muzzle_tint = flash != 0;
@@ -1100,10 +1181,9 @@ GameplayRenderSnapshot GameplaySession::Impl::snapshot(bool consume_weapon)
     result.quad_tint = (items_high & constant("QC_POWERUP_0_ITEM_HIGH")) != 0;
     result.suit_tint = (items_high & constant("QC_POWERUP_1_ITEM_HIGH")) != 0;
     result.video_tick = video;
-    result.eye_q4 = camera;
     result.camera_position_units =
         assets().manifest.value("billboards", Json::object()).value("cameraPositionUnits", 16);
-    result.native_camera = gameplay_render_camera(camera, yaw, pitch & 255, result.camera_position_units);
+    result.native_camera = gameplay_render_camera(result.eye_q4, yaw, pitch & 255, result.camera_position_units);
     const auto position_q2 = result.native_camera.position_q2();
     const auto origin = assets().manifest.at("worldOrigin");
     result.source_camera.origin = {
@@ -1139,6 +1219,7 @@ GameplayRenderSnapshot GameplaySession::Impl::snapshot(bool consume_weapon)
             result.switched_lights |= 32;
     }
     result.surface_time = double(sky_phase_q24) / (8. * 16777216.);
+    result.start_texture_clock = start_torch_clock;
     result.sky_phase_q24 = sky_phase_q24;
     result.turbulence_phase_q24 = turbulence_phase_q24;
     result.alias_phase_q32 = alias_phase_q32;
@@ -1250,6 +1331,7 @@ GameplayRenderSnapshot GameplaySession::Impl::snapshot(bool consume_weapon)
         }
         result.actors.push_back(std::move(pose));
     }
+    unsigned zombie_index = 0;
     if (meta.contains("staticAmbientMdls"))
         for (const auto& actor : meta.at("staticAmbientMdls"))
         {
@@ -1257,12 +1339,34 @@ GameplayRenderSnapshot GameplaySession::Impl::snapshot(bool consume_weapon)
             pose.entity = actor.at("entityNumber").get<std::uint16_t>();
             pose.model = actor.at("model").get<std::string>();
             pose.mdl_frame = actor.at("frame").get<std::uint16_t>();
+            pose.ambient_views = actor.value("views", std::uint8_t{0});
+            if (pose.model == "progs/zombie.mdl" && pose.ambient_views)
+                pose.mdl_frame = actor.at("animationFrames").at(start_zombie_pose.at(zombie_index++)).get<std::uint16_t>();
+            else if (actor.contains("animationEndTicks"))
+                pose.mdl_frame = start_torch_frame(actor, start_torch_clock);
             pose.yaw = actor.at("yaw").get<std::uint8_t>();
             pose.visible = !constant("QC_E1M2_GROUP_COUNT") || e1m2_key == 0;
             for (unsigned axis = 0; axis < 3; ++axis)
             {
                 pose.origin_q3[axis] = actor.at("originQ3").at(axis).get<std::int16_t>();
                 pose.render_origin_q2[axis] = actor.at("renderOriginQ2").at(axis).get<std::int16_t>();
+            }
+            result.actors.push_back(std::move(pose));
+        }
+    if (!start_lava_nodes.empty())
+        for (std::size_t i = 0; i < start_fireballs.size(); ++i)
+        {
+            const auto& ball = start_fireballs[i];
+            if (!ball.life)
+                continue;
+            GameplayActorPose pose;
+            pose.entity = gw(0x7100 + i);
+            pose.model = "progs/lavaball.mdl";
+            pose.visible = true;
+            for (unsigned axis = 0; axis < 3; ++axis)
+            {
+                pose.origin_q3[axis] = gs(game_asr(int(ball.origin[axis]) + (axis == 2 ? 22 * 16 : 0), 1));
+                pose.render_origin_q2[axis] = gs(game_asr(int(ball.origin[axis]) + 32, 6));
             }
             result.actors.push_back(std::move(pose));
         }
@@ -1462,20 +1566,29 @@ GameplayRenderSnapshot GameplaySession::Impl::snapshot(bool consume_weapon)
     }
     if (intermission_phase == 2)
     {
-        result.intermission_stats = {intermission_seconds, found_secrets, gw(secrets.size()),
+        const auto total_secrets = constant("QC_TERMINAL_EPISODE_EXIT") ?
+            gw(constant("QC_INTERMISSION_TOTAL_SECRETS")) : gw(secrets.size());
+        result.intermission_stats = {intermission_seconds, found_secrets, total_secrets,
                                      intermission_kills, intermission_monsters};
         result.weapon_frame = 0;
         return result;
     }
+    if (result.death_view)
+        return result;
+    const auto bob = live_weapon_bob(walk);
     if (axe_selected)
     {
         const auto& frames = assets().manifest.at("tables").at("weaponAxeFrames");
-        result.weapon_frame = frames.at(std::min<std::size_t>(shot_clock, frames.size() - 1)).get<std::uint16_t>();
+        const auto index = std::min<std::size_t>(shot_clock, frames.size() - 1);
+        result.weapon_frame = frames.at(index).get<std::uint16_t>();
+        if (index < frames.size() - 1 && (axe_swings & 1) == 0)
+            result.weapon_frame = gw(result.weapon_frame + 4);
+        result.weapon_frame |= bob;
         return result;
     }
     if ((constant("QC_NAIL_COUNT") || constant("QC_CAMPAIGN_ITEMS")) && player("WEAPON") == 4 * 64)
     {
-        result.weapon_frame = gw(constant("BSP_WEAPON_NAIL_IDLE") + nail_frame);
+        result.weapon_frame = gw(constant("BSP_WEAPON_NAIL_IDLE") + nail_frame) | bob;
         return result;
     }
     result.weapon_frame = 1;
@@ -1492,6 +1605,7 @@ GameplayRenderSnapshot GameplaySession::Impl::snapshot(bool consume_weapon)
     }
     if (constant("QC_SSG_SOUND") && player("WEAPON") == 2 * 64)
         result.weapon_frame += gw(constant("BSP_WEAPON_SSG_IDLE") - 1);
+    result.weapon_frame |= bob;
     return result;
 }
 

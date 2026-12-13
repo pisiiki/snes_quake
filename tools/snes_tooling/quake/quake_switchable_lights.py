@@ -14,8 +14,9 @@ from snes_tooling.quake.evaluate_quake_bsp_precomposed_surfaces import (
     Lightmap, TEXTURE_COORDINATE_RECORD, load_assets,
 )
 from snes_tooling.quake.quake_face_colors import face_color
-from snes_tooling.quake.quake_lightmap_packing import unpack_six_bit_samples
-from snes_tooling.quake.quake_playable_layout import gsu_offset
+from snes_tooling.quake.quake_lightmap_packing import pack_six_bit_samples, unpack_six_bit_samples
+from snes_tooling.quake.quake_playable_layout import GSU_ROM_BYTES, RomAllocationError, gsu_address, gsu_offset
+from snes_tooling.quake.quake_playable_world_lightmap import RESIDENT_BANK_NIBBLE_WIDTH_TAG
 from snes_tooling.quake.quake_uniform_brush_materials import load_materials
 
 
@@ -29,6 +30,15 @@ COLOR_ROW_BYTES = 512
 GRID_TAG = 0xFE
 GRID_POINTER = Struct("<BH")
 GRID_DESCRIPTOR = Struct("<HHBB")
+GRID_DARK_FALLBACK = 0x80
+GRID_WIDTH_MASK = 0x1F
+GRID_UNCHANGED = 7
+GRID_ALTERNATE = 8
+GRID_RESIDENT_CHECKED = 9
+GRID_CHECKED_HEADER = 0x80
+GRID_TWO_LAMP = 10
+GRID_TWO_LAMP_HEADER = 0xC0
+GRID_VARIANT_POINTERS = Struct("<3H")
 REPAIR = Struct("<BHH3s")
 STREAM_SEGMENT = "BSP_E1M1_LIGHT_STYLES_64"
 FIVE_STYLE_SEGMENT = "BSP_E1M1_LIGHT_STYLES_32"
@@ -36,6 +46,24 @@ FOUR_STYLE_SEGMENT = "BSP_E1M1_LIGHT_STYLES"
 REPAIR_SEGMENT = "BSP_E1M1_LIGHT_STYLE_POINTERS"
 DIRECTORY_SEGMENT = "BSP_E1M1_SWITCHED_GRID_DIRECTORY"
 REFERENCE_COLORS = "QuakeBSPSwitchedFaceColors.bin"
+
+
+def fluorescent_color_patch(colors: bytes) -> bytes:
+    """Encode word index + XOR only if the phase change is independent of every other lamp."""
+    if len(colors) != MASK_COUNT * COLOR_ROW_BYTES:
+        raise ValueError("invalid switched Flat color table")
+    half = FLUORESCENT_OFF * COLOR_ROW_BYTES
+    change = bytes(a ^ b for a, b in zip(colors[:half], colors[half:], strict=True))
+    delta = change[:COLOR_ROW_BYTES]
+    if delta * FLUORESCENT_OFF != change:
+        return b""
+    records = bytearray()
+    for offset in range(0, COLOR_ROW_BYTES, 2):
+        pair = delta[offset:offset + 2]
+        if any(pair):
+            records.append(offset // 2)
+            records.extend(pair)
+    return bytes(records)
 
 
 def style_bit(style):
@@ -71,29 +99,186 @@ class SwitchableLights:
     payload: bytes
     # For the world and the packed brush tables, (record index, stream offset).
     faces: tuple[tuple[tuple[int, int], ...], tuple[tuple[int, int], ...]]
-    brush_directory: tuple[int, int]
+    brush_directory: tuple[int, int, int]
 
     @property
     def directory_bytes(self):
         return GRID_DESCRIPTOR.size * sum(map(len, self.faces))
 
-    def replace_pointers(self, buffer, table, grids, start=0):
+    @property
+    def repair_bytes(self):
+        return REPAIR.size * sum(map(len, self.faces))
+
+    def grid_rule(self, offset, count):
+        authored = ALL_ON * self.stride + offset + 1
+        resident = self.payload[authored:authored + count]
+        dark = b"\xff" * count
+        all_nonresident_dark = True
+        matches = set()
+        varying = 0
+        for mask in range(MASK_COUNT):
+            start = mask * self.stride + offset + 1
+            samples = self.payload[start:start + count]
+            if samples == resident:
+                matches.add(mask)
+                varying |= mask ^ ALL_ON
+            elif samples != dark:
+                all_nonresident_dark = False
+        required = (MASK_COUNT - 1) ^ varying
+        if matches != {mask for mask in range(MASK_COUNT) if not (mask ^ ALL_ON) & required}:
+            raise ValueError(f"switched grid {offset:#x} lacks an exact resident style predicate")
+        if all_nonresident_dark and len(matches) < MASK_COUNT:
+            required |= GRID_DARK_FALLBACK
+        return resident, required
+
+    def grid_spans(self):
+        faces = [(table, face, offset) for table, rows in enumerate(self.faces) for face, offset in rows]
+        if not faces:
+            return
+        ends = [entry[2] for entry in faces[1:]] + [self.stride]
+        for (table, face, offset), end in zip(faces, ends, strict=True):
+            count = end - offset - 1
+            if not 0 < count <= 512:
+                raise ValueError("switchable grid stream offsets are inconsistent")
+            yield (table, face), offset, count
+
+    def exact_alternates(self):
+        """Yield single-lamp two-state grids that still use the checked stream."""
+        for key, offset, count in self.grid_spans():
+            resident, mask = self.grid_rule(offset, count)
+            if not mask or mask & GRID_DARK_FALLBACK or mask.bit_count() != 1:
+                continue
+            alternates = {
+                self.payload[start:start + count]
+                for style in range(MASK_COUNT) if (style ^ ALL_ON) & mask
+                for start in (style * self.stride + offset + 1,)
+            }
+            if len(alternates) != 1:
+                continue
+            alternate = alternates.pop()
+            if alternate == resident or any(level < 0xC0 for level in alternate):
+                raise ValueError("unexpected nonresident switched grid data")
+            yield key, mask, pack_six_bit_samples(bytes(level & 63 for level in alternate))
+
+    def allocate_grid_records(self, allocator, module):
+        local = {}
+        # Each placed record saves an entire STOP, so fit more grids first.
+        for key, mask, samples in sorted(self.exact_alternates(), key=lambda row: (len(row[2]), row[0])):
+            table, face = key
+            name = f"BSP_E1M1_SWITCHED_LOCAL_{table}_{face}"
+            try:
+                offset = allocator.allocate(4 + len(samples), (module, name),
+                                            low=0, high=GSU_ROM_BYTES, alignment=1)
+            except RomAllocationError:
+                continue  # The original checked stream still covers unplaced grids.
+            local[key] = offset, name, mask, samples
+        # Use complete local variants when two lamp bits describe every
+        # authored state. The table and sample payloads share one ROM bank.
+        for key, offset, count in self.grid_spans():
+            if key in local:
+                continue
+            _, rule = self.grid_rule(offset, count)
+            mask = rule & (MASK_COUNT - 1)
+            if not mask or (rule & GRID_DARK_FALLBACK and mask.bit_count() == 1):
+                continue
+            table, face = key
+            variants = self.two_lamp_variants(offset, count, mask) if mask.bit_count() == 2 else None
+            if variants is not None:
+                name = f"BSP_E1M1_SWITCHED_TWO_LAMP_{table}_{face}"
+                size = 4 + GRID_VARIANT_POINTERS.size + sum(map(len, variants))
+                try:
+                    offset_rom = allocator.allocate(size, (module, name), low=0, high=GSU_ROM_BYTES, alignment=1)
+                except RomAllocationError:
+                    pass
+                else:
+                    local[key] = offset_rom, name, mask, variants
+                    continue
+            # A bounded resident-only record retains the checked fallback.
+            name = f"BSP_E1M1_SWITCHED_RESIDENT_{table}_{face}"
+            try:
+                offset_rom = allocator.allocate(6, (module, name), low=0, high=GSU_ROM_BYTES, alignment=1)
+            except RomAllocationError:
+                continue
+            local[key] = offset_rom, name, mask, None
+        return local
+
+    def two_lamp_variants(self, offset, count, mask):
+        low = mask & -mask
+        variants = {}
+        for style in range(MASK_COUNT):
+            off = (style ^ ALL_ON) & mask
+            start = style * self.stride + offset + 1
+            samples = self.payload[start:start + count]
+            if variants.setdefault(off, samples) != samples:
+                return None
+        return tuple(pack_six_bit_samples(bytes(value & 63 for value in variants[off]))
+                     for off in (low, mask ^ low, mask))
+
+    def replace_pointers(self, buffer, table, grids, *, local_records=None, local_payloads=None):
         result = bytearray(buffer)
         repairs = bytearray()
+        records = tuple(brush.LIGHTMAP_RECORD.iter_unpack(result))
+        allowed_tags = (0, RESIDENT_BANK_NIBBLE_WIDTH_TAG) if table == 0 else (0,)
+        if any((width & ~GRID_WIDTH_MASK) not in allowed_tags or (bank >= 0x40 and bank != 0xFF)
+               for bank, _, width, _, _, _ in records):
+            raise ValueError("E1M1 lightmap directory uses reserved bank or width bits")
         for face, offset in self.faces[table]:
-            at = start + face * brush.LIGHTMAP_RECORD.size
+            at = face * brush.LIGHTMAP_RECORD.size
             original = bytes(result[at:at + GRID_POINTER.size])
-            if len(original) != GRID_POINTER.size or original[0] in (0xFF, GRID_TAG):
-                raise ValueError("switchable light requires a resident lightmap")
-            bank, address, width, height, _, _ = brush.LIGHTMAP_RECORD.unpack_from(result, at)
+            bank, address, width, height, _, _ = records[face]
+            count = width * height
+            if width > GRID_WIDTH_MASK or bank >= 0x40 or not 0 < count <= 512 or offset + 1 + count > self.stride:
+                raise ValueError("switchable light requires a bounded resident lightmap")
             descriptor = len(grids) * GRID_DESCRIPTOR.size
-            grids.append((offset, bank, address, width * height))
-            repairs.extend(REPAIR.pack(table, face, descriptor, original))
-            GRID_POINTER.pack_into(result, at, GRID_TAG, descriptor)
+            resident, rule = self.grid_rule(offset, count)
+            lamp = rule & (MASK_COUNT - 1)
+            mode = 0
+            local = (local_records or {}).get((table, face))
+            if local is not None:
+                offset_rom, name, mask, samples = local
+                if not mask or mask != lamp:
+                    raise ValueError("linked local grid disagrees with its authored lamp mask")
+                if isinstance(samples, tuple):
+                    if mask.bit_count() != 2 or samples != self.two_lamp_variants(offset, count, mask):
+                        raise ValueError("linked two-lamp grid changes an authored sample")
+                    mode = GRID_TWO_LAMP
+                    _, linked_address = gsu_address(offset_rom)
+                    first = linked_address + 4 + GRID_VARIANT_POINTERS.size
+                    pointers = GRID_VARIANT_POINTERS.pack(first, first + len(samples[0]),
+                                                         first + len(samples[0]) + len(samples[1]))
+                    payload = original + bytes((mask | GRID_TWO_LAMP_HEADER,)) + pointers + b"".join(samples)
+                elif samples is None:
+                    mode = GRID_RESIDENT_CHECKED
+                    payload = original + bytes((mask | GRID_CHECKED_HEADER,)) + descriptor.to_bytes(2, "little")
+                else:
+                    if rule & GRID_DARK_FALLBACK or len(samples) != (count * 6 + 7) // 8:
+                        raise ValueError("linked alternate grid disagrees with its authored size or rule")
+                    other = bytes(level | 0xC0 for level in unpack_six_bit_samples(samples, 0, count))
+                    for style in range(MASK_COUNT):
+                        start = style * self.stride + offset + 1
+                        expected = other if (style ^ ALL_ON) & mask else resident
+                        if self.payload[start:start + count] != expected:
+                            raise ValueError("linked alternate grid changes an authored sample")
+                    mode = GRID_ALTERNATE
+                    payload = original + bytes((mask,)) + samples
+                pointer_bank, descriptor = gsu_address(offset_rom)
+                GRID_POINTER.pack_into(result, at, pointer_bank | 0x80, descriptor)
+                local_payloads.append((offset_rom, name, payload))
+            elif rule == 0:
+                mode = GRID_UNCHANGED
+            elif rule & GRID_DARK_FALLBACK and lamp.bit_count() == 1:
+                mode = lamp.bit_length()
+                if (mode << 5) == RESIDENT_BANK_NIBBLE_WIDTH_TAG:
+                    raise ValueError(f"switchable light ordinal {mode} collides with resident nibble tag")
+                result[at + GRID_POINTER.size] |= mode << 5
+            else:
+                GRID_POINTER.pack_into(result, at, GRID_TAG, descriptor)
+            grids.append((offset, bank, address, count))
+            repairs.extend(REPAIR.pack(table | (mode << 1), face, descriptor, original))
         return bytes(result), bytes(repairs)
 
     def resident_grid_directory(self, rom, grids):
-        """Prove the runtime predicate against every linked switched grid variant."""
+        """Prove packed cartridge samples agree with the authored resident grid."""
         directory = bytearray()
         for offset, bank, address, count in grids:
             if bank >= 0x40 or not 0 < count <= 512:
@@ -103,17 +288,9 @@ class SwitchableLights:
             if address + size > 0x10000 or offset + 1 + count > self.stride:
                 raise ValueError("switchable grid crosses its linked sample range")
             decoded = unpack_six_bit_samples(rom[start:start + size], 0, count)
-            resident = bytes(sample | 0xC0 for sample in decoded)
-            matches = set()
-            varying = 0
-            for mask in range(MASK_COUNT):
-                start = mask * self.stride + offset + 1  # Skip the Flat color.
-                if self.payload[start:start + count] == resident:
-                    matches.add(mask)
-                    varying |= mask ^ ALL_ON
-            required = (MASK_COUNT - 1) ^ varying
-            if matches != {mask for mask in range(MASK_COUNT) if not (mask ^ ALL_ON) & required}:
-                raise ValueError(f"switched grid {offset:#x} lacks an exact resident style predicate")
+            resident, required = self.grid_rule(offset, count)
+            if bytes(sample | 0xC0 for sample in decoded) != resident:
+                raise ValueError("relocated resident grid differs from the authored samples")
             directory.extend(GRID_DESCRIPTOR.pack(offset, address, required, bank))
         if len(directory) != self.directory_bytes:
             raise ValueError("linked switched grid directory differs from its allocation")
@@ -146,21 +323,29 @@ class SwitchableLights:
                 rows[256 * page + index::COLOR_ROW_BYTES] = pattern
         return tuple(tokens), bytes(rows)
 
-    def linked_grids(self, module, segment_files):
+    def linked_grids(self, module, segment_files, local_records):
         names = [name for name in ("BSP_WORLD_LIGHTMAP_DIRECTORY", "BSP_WORLD_LIGHTMAP_DIRECTORY_TAIL")
                  if (module, name) in segment_files]
         parts = [Path(segment_files[module, name]).read_bytes() for name in names]
         grids = []
-        combined, repairs = self.replace_pointers(b"".join(parts), 0, grids)
+        local_payloads = []
+        combined, repairs = self.replace_pointers(
+            b"".join(parts), 0, grids, local_records=local_records, local_payloads=local_payloads)
         changed = {}
         cursor = 0
         for name, original in zip(names, parts, strict=True):
             changed[module, name] = combined[cursor:cursor + len(original)]
             cursor += len(original)
-        bank, start = self.brush_directory
+        bank, start, size = self.brush_directory
         key = (module, f"BSP_BRUSH_RUNTIME_{bank}")
-        changed[key], brush_repairs = self.replace_pointers(Path(segment_files[key]).read_bytes(), 1, grids, start)
-        return changed, repairs + brush_repairs, grids
+        payload = Path(segment_files[key]).read_bytes()
+        end = start + size
+        if end > len(payload):
+            raise ValueError("linked brush lightmap directory escapes its runtime bank")
+        brush, brush_repairs = self.replace_pointers(
+            payload[start:end], 1, grids, local_records=local_records, local_payloads=local_payloads)
+        changed[key] = payload[:start] + brush + payload[end:]
+        return changed, repairs + brush_repairs, grids, local_payloads
 
 
 def restore_grid_pointers(files, meta, repairs):
@@ -168,11 +353,23 @@ def restore_grid_pointers(files, meta, repairs):
     names = ("QuakeBSPWorldLightmapDirectory.bin",
              f"QuakeBSPBrushRuntime{section['bank'] - meta['runtime']['firstBank']}.bin")
     buffers = tuple(bytearray(files[name]) for name in names)
-    for table, index, offset, original in REPAIR.iter_unpack(repairs):
+    for selector, index, offset, original in REPAIR.iter_unpack(repairs):
+        table, mode = selector & 1, selector >> 1
         at = (section["address"] - 0x8000 if table else 0) + index * brush.LIGHTMAP_RECORD.size
-        if GRID_POINTER.unpack_from(buffers[table], at) != (GRID_TAG, offset):
+        pointer = buffers[table][at:at + GRID_POINTER.size]
+        bank, address = GRID_POINTER.unpack(pointer)
+        if mode in (0, GRID_ALTERNATE, GRID_RESIDENT_CHECKED, GRID_TWO_LAMP):
+            valid = address == offset and (bank == GRID_TAG if mode == 0 else 0x80 <= bank < 0xF0)
+            if not valid:
+                raise ValueError("linked switchable light does not point to its archived face")
+            buffers[table][at:at + GRID_POINTER.size] = original
+            continue
+        width_at = at + GRID_POINTER.size
+        if not 1 <= mode <= GRID_UNCHANGED or pointer != original:
             raise ValueError("linked switchable light does not point to its archived face")
-        buffers[table][at:at + GRID_POINTER.size] = original
+        if buffers[table][width_at] >> 5 != (0 if mode == GRID_UNCHANGED else mode):
+            raise ValueError("linked switched grid has a mismatched width tag")
+        buffers[table][width_at] &= GRID_WIDTH_MASK
     for name, result in zip(names, buffers, strict=True):
         files[name] = bytes(result)
 
@@ -197,7 +394,8 @@ def build_switchable_lights(data, pak, *, palette_map=None):
         coordinates = (data / "QuakeBSPBrushBakeTexcoord.bin").read_bytes()
     coordinates = tuple(TEXTURE_COORDINATE_RECORD.iter_unpack(coordinates))
     directory = next(entry for entry in runtime["sections"] if entry["name"] == "LIGHTDIR")
-    brush_directory = (directory["bank"] - runtime["firstBank"], directory["address"] - 0x8000)
+    brush_directory = (directory["bank"] - runtime["firstBank"], directory["address"] - 0x8000,
+                       len(sections["LIGHTDIR"]))
 
     faces = ([], [])
     masks = [bytearray() for _ in range(MASK_COUNT)]

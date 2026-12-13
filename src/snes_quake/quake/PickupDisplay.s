@@ -87,11 +87,6 @@ PickupNoticeLayers:
         lda     quake_restart_pending
         bne     @Idle
         jsl     StartWarningArm
-        stz     CGSWSEL
-        lda     #$ff
-        sta     COLDATA
-        lda     #CG_BG2_ON
-        sta     CGADSUB
         lda     weapon_obj_oam_word
         beq     @Background
         ldx     #.loword(StatusHudPickupObjLayers)

@@ -80,6 +80,10 @@ RestartQuakeLevel:
         RW      a8
         pla
         sta     f:shotgun_sound_token
+.ifdef QC_START_LAVA_ROOT
+        lda     #0
+        sta     f:$002007               ; Stop the old START lava cue on restart.
+.endif
 .ifndef QC_BASIC_GAMEPLAY
         lda     #GAMEPLAY_AUX_LIFT_OFF
         jsl     GameplayPlayAuxSound

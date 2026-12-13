@@ -1,7 +1,7 @@
 ; Full fly owns these four call-target substitutions. Their default targets
 ; and every existing instruction address remain unchanged for demo playback.
 .export BrushReplayGeometryCall, BrushStaticGeometryCall, BrushExternalGeometryCall
-.export BrushBucketPainterCall, BrushBuildGeometryLinks, BrushMarkPainterAncestors
+.export BrushBucketPainterCall, BrushBuildGeometryLinks, BrushMarkPainterAncestorsKeepCache
 .export FlyBrushBuildGeometryLinks, FlyBrushMarkVisiblePainter
 
 .segment "GSUCODE"
@@ -18,17 +18,10 @@ FlyBrushLeafVisible:
         iwt     R10, #GSU_BRUSH_PVS_OFFSET
         with    R10
         add     R0
-        move    R2, #1
-        moves   R1, R1
-        beq     FlyBrushLeafBitReady
-        nop
-FlyBrushLeafBitLoop:
-        with    R2
+        iwt     R2, #GSU_PACKET_BIT_MASK_OFFSET
+        with    R1
         add     R2
-        dec     R1
-        bne     FlyBrushLeafBitLoop
-        nop
-FlyBrushLeafBitReady:
+        moveb   R2, (R1)
         moveb   R0, (R10)
         with    R0
         and     R2
@@ -101,7 +94,7 @@ FlyBrushMarkVisiblePainter:
         beq     FlyBrushBucketHidden
         nop
         lm      R11, (BRUSH_MARK_RETURN)
-        GSU_ABSOLUTE_GOTO BrushMarkPainterAncestors
+        GSU_ABSOLUTE_GOTO BrushMarkPainterAncestorsKeepCache
 FlyBrushBucketHidden:
         GSU_ABSOLUTE_GOTO BrushBucketAdvance
 

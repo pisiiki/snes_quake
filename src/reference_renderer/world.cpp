@@ -1326,9 +1326,11 @@ SourceWorld build_quantized_world(const fs::path& data_dir, const SourceWorld& s
     const auto plane_bytes = read_file(data_dir / "QuakeBSPWorldFacePlanes.bin");
     const auto reciprocal_bytes = read_file(data_dir / "QuakeBSPReciprocal.bin");
     // Metadata owns the material layout: demo uses 3/6 banks, standalone
-    // playable maps use 4/12. Never infer a chunk count from directory globs.
+    // playable maps use 4/12 with a thirteenth START texture bank for the
+    // slipgate. Never infer a chunk count from directory globs.
     const auto metadata_bytes = read_file(data_dir / "QuakeBSPMetadata.json");
     const auto metadata = Json::parse(metadata_bytes.begin(), metadata_bytes.end());
+    const bool start_map = metadata.value("target", Json::object()).value("map", "") == "maps/start.bsp";
     std::vector<std::string> available;
     for (const auto& entry : fs::directory_iterator(data_dir))
         available.push_back(entry.path().filename().string());
@@ -1410,6 +1412,7 @@ SourceWorld build_quantized_world(const fs::path& data_dir, const SourceWorld& s
     world.drawable_face_mask.resize(static_cast<std::size_t>(world.face_count));
     world.plane_cull_guard_mask.resize(static_cast<std::size_t>(world.face_count));
     world.packed_vertex_fraction_bits = 2;
+    world.start_baked_world_general_raster = start_map;
     world.face_vertex_ids.resize(static_cast<std::size_t>(world.face_count));
     world.face_texture_coordinates.resize(static_cast<std::size_t>(world.face_count));
     world.face_texture_ids = face_texture_id_bytes;

@@ -14,6 +14,9 @@ ALIAS_TOP                      = ALIAS_STATE + $2E
 ; LEFT is dead once both projected axes are published. Raster rows reuse it
 ; for the mapped presentation Y while R13 carries the invariant X span.
 ALIAS_MAPPED_Y                 = ALIAS_LEFT
+; TOP is dead once both projected axes are published. Raster rows reuse it
+; for the precomputed Fly occlusion-mask row base (0 when inactive/unbuilt).
+ALIAS_MASK_ROW_PTR             = ALIAS_TOP
 ALIAS_X_AXIS                   = ALIAS_STATE + $30
 ALIAS_EDGE_X_HALF_Q7           = ALIAS_X_AXIS + $00
 ALIAS_FIRST_X                  = ALIAS_X_AXIS + $02
@@ -49,7 +52,8 @@ ALIAS_DIRECTIONAL_COS          = ALIAS_STATE + $5A
 ALIAS_DIRECTIONAL_FORWARD      = ALIAS_STATE + $5C
 ALIAS_DIRECTIONAL_RIGHT        = ALIAS_STATE + $5E
 ALIAS_DIRECTORY_RETURN         = ALIAS_AXIS_RETURN
-ALIAS_ROW_SOURCE_IN_REGISTER   = .defined(PLAYABLE_SPRITE_STREAM) && .defined(QC_NAIL_COUNT) && (BSP_RENDER_SCALE = 2)
+ALIAS_ROW_SOURCE_IN_REGISTER   = .defined(PLAYABLE_SPRITE_STREAM) && .defined(QC_NAIL_COUNT)
+ALIAS_PIXEL_LOOP_CACHE         = 1
 ; Axis projection and directory lookup finish before the first destination row.
 ALIAS_ROW_SOURCE_Y             = ALIAS_AXIS_RETURN
 .assert ALIAS_DIRECTIONAL_RIGHT + 2 <= GSU_FACE_PLANES_OFFSET + GSU_FACE_PLANES_CAPACITY, error, "Alias raster state escapes face-plane phase"
@@ -59,7 +63,6 @@ AliasRenderBillboard:
         ; Mixed tokens name one byte in the staged QBA1 token-reference table.
         lm      R0, (BRUSH_CURRENT_TOKEN)
         iwt     R1, #$1FFF
-        with    R0
         and     R1
         jal     AliasPrepareVisibility
         nop
@@ -81,7 +84,6 @@ AliasLoadLivePose:
 .else
         ; Gameplay ordinals directly name eight-byte immutable pose records.
         move    R2, #GSU_GRUNT_POSE_BYTES
-        with    R0
         umult   R2
 .ifdef QC_NAIL_COUNT
         iwt     R10, #GSU_LIVE_POSE_OFFSET
@@ -153,13 +155,11 @@ AliasLivePoseReady:
         with    R1
         swap
         move    R2, #$007F
-        with    R0
         and     R2
 
         ; Eight-byte states contain a direct sprite, or a tagged fly MDL base,
         ; followed by the exact signed Q2 origin.
         move    R2, #BSP_ALIAS_STATE_RECORD_BYTES
-        with    R0
         umult   R2
         moves   R1, R1
         bpl     AliasDynamicState
@@ -171,10 +171,14 @@ AliasLivePoseReady:
         bra     AliasStatePointerReady
         nop
 AliasDynamicState:
+.ifdef BSP_START_FIREBALL_SPRITE
+        GSU_ABSOLUTE_GOTO AliasStartFireballState
+.else
         lm      R4, (ALIAS_DYNAMIC_ADDRESS)
         with    R4
         add     R0
         lm      R0, (ALIAS_DYNAMIC_BANK)
+.endif
 AliasStatePointerReady:
         romb
         GSU_SET_ROM_BUFFER_ADDRESS R4
@@ -184,11 +188,21 @@ AliasStatePointerReady:
         BSP_ROM_LOAD_WORD R2
         BSP_ROM_LOAD_WORD R3
 .endif
-        jal     ClipTransformQ2Registers
+AliasProjectOrigin:
+        ; One-shot origin transform: avoid flushing caller CBR.
+        jal     ClipTransformQ2Coordinates
+.ifdef PLAYABLE_MAP_ID
+        sm      (CLIP_RIGHT), R0
+        sm      (CLIP_UP), R10
+        sm      (CLIP_DEPTH), R12
+        sm      (DX), R1
+        sm      (DY), R2
+        move    R0, R12
+.else
         nop
         lm      R0, (CLIP_DEPTH)
+.endif
         move    R1, #(BSP_NEAR_DEPTH << BSP_VIEW_FRACTION_BITS)
-        with    R0
         sub     R1
         bpl     :+
         nop
@@ -209,9 +223,7 @@ AliasStatePointerReady:
         ; span/phase while publishing only clipped raster bounds.
         lm      R1, (CLIP_RIGHT)
         lm      R0, (ALIAS_LEFT)
-        with    R0
         add     R0
-        with    R0
         add     R0
         with    R1
         add     R0
@@ -227,14 +239,11 @@ AliasStatePointerReady:
 
         lm      R1, (CLIP_UP)
         lm      R0, (ALIAS_TOP)
-        with    R0
         add     R0
-        with    R0
         add     R0
         with    R1
         add     R0
         move    R0, #0
-        with    R0
         sub     R1
         lm      R1, (ALIAS_WORLD_HEIGHT)
         with    R1
@@ -249,13 +258,8 @@ AliasStatePointerReady:
         ; Reject it before collapsing the initial clip, or replacing FIRST
         ; with zero would move it past LAST and make the inclusive loops wrap.
         lm      R0, (ALIAS_LAST_X)
-        moves   R0, R0
-        bpl     :+
-        nop
-        GSU_ABSOLUTE_GOTO AliasRenderDone
-:
-        lm      R0, (ALIAS_LAST_Y)
-        moves   R0, R0
+        lm      R1, (ALIAS_LAST_Y)
+        or      R1
         bpl     :+
         nop
         GSU_ABSOLUTE_GOTO AliasRenderDone
@@ -333,10 +337,8 @@ AliasPixelSourceReady:
 AliasRowLoop:
         move    R0, R7
         lm      R1, (ALIAS_WIDTH)
-        with    R0
         umult   R1
         lm      R1, (ALIAS_PIXEL_ADDRESS)
-        with    R0
         add     R1
         move    R5, R0
 
@@ -348,6 +350,8 @@ AliasRowLoop:
         nop
         GSU_ABSOLUTE_GOTO AliasRowPixelsDone
 AliasVisibleRowSetup:
+        jal     FlyAliasRefreshMaskRowPtr
+        nop
         lm      R6, (ALIAS_U_ACCUM)
         lm      R9, (ALIAS_AXIS_END)
         lm      R12, (ALIAS_DEST_X)
@@ -373,10 +377,9 @@ AliasPixelLoop:
         moveb   R0, (R4)
 AliasStreamedTexelReady:
 .else
-        move    R4, R6
-        move    R0, R5
-        with    R4
-        add     R0
+        to      R4
+        from    R5
+        add     R6
 .ifdef PLAYABLE_SPRITE_STREAM
         lm      R0, (AliasSpriteStreamPixelRam)
         moves   R0, R0
@@ -400,39 +403,47 @@ AliasStreamedTexelReady:
         bmi     AliasPixelTransparent
         nop
         move    R4, R0
-        ; Visibility dispatch uses R8 as its legal indirect-jump register.
-        lm      R8, (ALIAS_VISIBILITY_ROUTINE)
-        ; JMP installs the selected visibility target before its real delay.
-        ; Warm that helper; LINK still returns to the following MOVES.
-        link    #2
-        jmp     R8
-        cache
-        moves   R0, R0
-        beq     AliasPixelTransparent
+        ; Fast cached Fly mask check when the row pointer is active; falls out
+        ; only on pixel 0 of an unprechecked Fly billboard or ordered QAV mode.
+        lm      R10, (ALIAS_MASK_ROW_PTR)
+        moves   R10, R10
+        beq     AliasPixelCallVisibility
         nop
+        from    R12
+        lsr
+        lsr
+        lsr
+        with    R10
+        add     R0
+        moveb   R0, (R10)
+        moves   R8, R0
+        beq     AliasPixelMaskPassed
+        nop
+        from    R12
+        and     #7
+        iwt     R10, #GSU_PACKET_BIT_MASK_OFFSET
+        with    R10
+        add     R0
+        moveb   R1, (R10)
+        from    R8
+        and     R1
+        bne     AliasPixelTransparent
+        nop
+AliasPixelMaskPassed:
         move    R0, R4
 AliasPixelVisibilityPassed:
         lm      R1, (ALIAS_FLAT_COLOR)
         moves   R1, R1
         beq     AliasPixelFlatColor
         nop
-        bra     AliasPixelColorReady
-        nop
-AliasPixelFlatColor:
-.ifdef PLAYABLE_TEXTURELESS_WHITE
-        move    R0, #PLAYABLE_TEXTURELESS_WHITE
-.else
-        move    R0, #63
-.endif
 AliasPixelColorReady:
         color
-        ; Textured presentation mirrors and mosaics tile quads. Map logical
-        ; billboard coordinates through the same table as every world/brush
-        ; span before PLOT so both streams land on the same displayed pixel.
-        move    R0, R12
-        jal     AliasMapTextureCoordinate
-        nop
-        move    R1, R0
+        ; Textured presentation mirrors and mosaics tile quads. Inline the
+        ; coordinate map lookup inside the cached pixel loop before PLOT.
+        iwt     R10, #GSU_TEXTURE_COORD_MAP_OFFSET
+        with    R10
+        add     R12
+        moveb   R1, (R10)
         lm      R2, (ALIAS_MAPPED_Y)
         plot
         ; R2 otherwise carries U_STEP across visibility calls. PLOT is the
@@ -443,23 +454,12 @@ AliasPixelTransparent:
         bmi     AliasVisibleRowPixelsDone
         inc     R10
         inc     R12
-.if ALIAS_ROW_SOURCE_IN_REGISTER
         from    R9
-.else
-        move    R0, R9
-        with    R0
-.endif
         add     R2
 AliasAdvanceSourceX:
-.if !ALIAS_ROW_SOURCE_IN_REGISTER
-        with    R0
-.endif
         cmp     R13
         bcc     AliasSourceXReady
         nop
-.if !ALIAS_ROW_SOURCE_IN_REGISTER
-        with    R0
-.endif
         sub     R13
         inc     R6
 AliasClampSourceX:
@@ -476,7 +476,12 @@ AliasClampSourceX:
         nop
 AliasSourceXReady:
         move    R9, R0
+.ifdef ALIAS_PIXEL_LOOP_CACHE
+        GSU_ABSOLUTE_GOTO AliasPixelLoop, shared_delay
+        cache                           ; R15 now names the pixel loop.
+.else
         GSU_ABSOLUTE_GOTO AliasPixelLoop
+.endif
 
 .if ALIAS_ROW_SOURCE_IN_REGISTER
 AliasSampleResidentPixel:
@@ -486,13 +491,27 @@ AliasSampleResidentPixel:
         nop
 .endif
 AliasVisibleRowPixelsDone:
+.ifdef ALIAS_PIXEL_LOOP_CACHE
+.assert * - AliasPixelLoop <= GSU_CACHE_BYTES - (GSU_CACHE_LINE_BYTES - 1), error, "Alias pixel loop exceeds the FX3 instruction cache"
+.endif
 .if ALIAS_ROW_SOURCE_IN_REGISTER
         lm      R7, (ALIAS_ROW_SOURCE_Y)
 .endif
+        bra     AliasRowPixelsDone
+        nop
+AliasPixelFlatColor:
+.ifdef PLAYABLE_TEXTURELESS_WHITE
+        move    R0, #PLAYABLE_TEXTURELESS_WHITE
+.else
+        move    R0, #63
+.endif
+        bra     AliasPixelColorReady
+        nop
+AliasPixelCallVisibility:
+        GSU_ABSOLUTE_GOTO FlyAliasCallVisibilityCold
 AliasRowPixelsDone:
         lm      R0, (ALIAS_DEST_Y)
         lm      R1, (ALIAS_LAST_Y)
-        with    R0
         cmp     R1
         bne     AliasNextRow
         nop
@@ -502,15 +521,12 @@ AliasNextRow:
         sm      (ALIAS_DEST_Y), R0
         lm      R0, (ALIAS_V_ACCUM)
         lm      R1, (ALIAS_V_STEP)
-        with    R0
         add     R1
 AliasAdvanceSourceY:
         lm      R1, (ALIAS_SPAN_Y_HALF_Q7)
-        with    R0
         cmp     R1
         bcc     AliasClampSourceY
         nop
-        with    R0
         sub     R1
         inc     R7
         bra     AliasAdvanceSourceY
@@ -527,10 +543,6 @@ AliasClampSourceY:
 AliasSourceYReady:
         sm      (ALIAS_V_ACCUM), R0
         GSU_ABSOLUTE_GOTO AliasRowLoop
-.if ALIAS_ROW_SOURCE_IN_REGISTER
-        ; Keep the auxiliary overlay extent after shortening the pixel loop.
-        .res 7, $01
-.endif
 
 ; Prepare one screen-oriented axis. R0 is the first signed Q6 component, R1 is
 ; its positive Q6 sprite extent, and R10 selects ALIAS_X_AXIS or ALIAS_Y_AXIS.
@@ -562,7 +574,6 @@ AliasProjectAxis:
         nop
         GSU_ABSOLUTE_GOTO AliasRenderDone
 AliasProjectAxisRightPlane:
-        with    R0
         cmp     R2
         bcc     AliasProjectAxisIntersects
         nop
@@ -575,10 +586,8 @@ AliasProjectAxisIntersects:
         ; The screen-center terms are multiples of 64 in half-Q7, so omitting
         ; them is exact for both the masked phase and endpoint subtraction.
         move    R0, R3
-        with    R0
         add     R0
 .if BSP_RENDER_SCALE = 2
-        with    R0
         add     R3
 .endif
         movew   (R10), R0
@@ -596,10 +605,8 @@ AliasProjectAxisIntersects:
         jal     ConvexProjectComponentUnsaturated
         nop
         move    R0, R3
-        with    R0
         add     R0
 .if BSP_RENDER_SCALE = 2
-        with    R0
         add     R3
 .endif
         move    R8, R0
@@ -615,7 +622,6 @@ AliasProjectAxisIntersects:
 
         movew   R1, (R10)
         move    R0, R8
-        with    R0
         sub     R1
         with    R10
         add     #6
@@ -631,7 +637,6 @@ AliasProjectAxisIntersects:
         inc     R10
         movew   R1, (R10)
         move    R0, R6
-        with    R0
         sub     R1
         bmi     AliasProjectAxisRejected
         nop
@@ -675,6 +680,48 @@ AliasLoadSpriteDirectory:
 ; Decode the expanded v4 sprite directory outside the crowded auxiliary
 ; renderer. Frame/view/model bytes are offline diagnostics, not hot state.
 AliasLoadSpriteDirectoryROM:
+.ifdef BSP_START_AMBIENT_COUNT
+        lm      R0, (BRUSH_CURRENT_TOKEN)
+        iwt     R1, #$1FFF
+        with    R0
+        and     R1
+        iwt     R10, #GSU_ALIAS_TOKENS_OFFSET
+        with    R10
+        add     R0
+        move    R0, #0
+        moveb   R0, (R10)
+        iwt     R1, #$007F
+        and     R1
+        iwt     R1, #BSP_START_AMBIENT_COUNT
+        cmp     R1
+        bcs     :+
+        nop
+.ifdef BSP_START_TORCH_SMALL_END
+        move    R1, #BSP_START_ZOMBIE_COUNT
+        cmp     R1
+        bcc     AliasStartFrameIndex
+        nop
+        iwt     R1, #BSP_START_TORCH_SMALL_END
+        cmp     R1
+        bcs     AliasStartLargeTorchFrame
+        nop
+        move    R0, #BSP_START_ZOMBIE_COUNT
+        bra     AliasStartFrameIndex
+        nop
+AliasStartLargeTorchFrame:
+        move    R0, #(BSP_START_ZOMBIE_COUNT + 1)
+AliasStartFrameIndex:
+.endif
+        iwt     R10, #GSU_START_AMBIENT_FRAMES
+        with    R10
+        add     R0
+        move    R1, #0
+        moveb   R1, (R10)
+        lm      R0, (ALIAS_SPRITE_ID)
+        add     R1
+        sm      (ALIAS_SPRITE_ID), R0
+:
+.endif
 .if .defined(PLAYABLE_RESIDENT_WORLD) && (BSP_RENDER_SCALE = 2) && !BSP_ALIAS_LIVE_POSES
   .ifndef PLAYABLE_RESIDENT_FIXED_ALIAS
         ; R9 holds the ROM2 bank. A potential billboard write dirties output.
@@ -682,16 +729,16 @@ AliasLoadSpriteDirectoryROM:
   .endif
 .endif
 .if BSP_ALIAS_LIVE_POSES && .defined(QC_IMPACT_ROW)
-        ; MDLs keep eight directional sprites per row. Teleport fog and
-        ; combat impacts share one camera-facing orientation per row.
+        ; MDLs keep eight directional sprites per row (0..QC_EXPLOSION_ROW-1).
+        ; Camera-facing sprites (explosion, teleport fog, combat impacts) encode
+        ; sentinel row $FE with the single-view index in ALIAS_DIRECTIONAL_SIN.
         lm      R0, (ALIAS_SPRITE_ID)
-        iwt     R1, #(QC_TELEPORT_FOG_ROW*8)
-        sub     R1
-        bmi     :+
+        iwt     R1, #($FE*8)
+        cmp     R1
+        bne     :+
         nop
-        lsr
-        lsr
-        lsr
+        lm      R0, (ALIAS_DIRECTIONAL_SIN)
+        iwt     R1, #(QC_EXPLOSION_ROW*8)
         bra     AliasLoadSpriteDirectoryReady
         add     R1
 :
@@ -765,7 +812,6 @@ AliasResolveDirectionalSpriteROM:
         ; load its camera-independent exact Q6 entity facing.
         lm      R0, (BRUSH_CURRENT_TOKEN)
         iwt     R1, #$1FFF
-        with    R0
         and     R1
         iwt     R10, #GSU_ALIAS_TOKENS_OFFSET
         with    R10
@@ -773,9 +819,7 @@ AliasResolveDirectionalSpriteROM:
         move    R0, #0
         moveb   R0, (R10)
         move    R1, #$007F
-        with    R0
         and     R1
-        with    R0
         add     R0
         iwt     R4, #BSP_ALIAS_FLY_FACING_ADDRESS
         with    R4
@@ -784,11 +828,9 @@ AliasResolveDirectionalSpriteROM:
         romb
         GSU_SET_ROM_BUFFER_ADDRESS R4
         BSP_ROM_LOAD_BYTE R0
-        with    R0
         sex
         sm      (ALIAS_DIRECTIONAL_SIN), R0
         BSP_ROM_LOAD_BYTE R0
-        with    R0
         sex
         sm      (ALIAS_DIRECTIONAL_COS), R0
 
@@ -796,20 +838,17 @@ AliasResolveDirectionalSpriteROM:
         ; share the same immutable clock basis staged with this render job.
         lm      R0, (ALIAS_DIRECTIONAL_SIN)
         iwt     R1, #BSP_ALIAS_ROTATION_SENTINEL
-        with    R0
         cmp     R1
         bne     AliasDirectionalBasisReady
         nop
         iwt     R10, #GSU_ALIAS_ROTATION_OFFSET
         move    R0, #0
         moveb   R0, (R10)
-        with    R0
         sex
         sm      (ALIAS_DIRECTIONAL_SIN), R0
         inc     R10
         move    R0, #0
         moveb   R0, (R10)
-        with    R0
         sex
         sm      (ALIAS_DIRECTIONAL_COS), R0
 .endif
@@ -824,7 +863,6 @@ AliasDirectionalBasisReady:
         with    R12
         add     R0
         move    R0, #0
-        with    R0
         sub     R12
         sm      (ALIAS_DIRECTIONAL_FORWARD), R0
 
@@ -837,7 +875,6 @@ AliasDirectionalBasisReady:
         with    R12
         sub     R0
         move    R0, #0
-        with    R0
         sub     R12
         sm      (ALIAS_DIRECTIONAL_RIGHT), R0
 
@@ -850,7 +887,6 @@ AliasDirectionalBasisReady:
         with    R9
         or      #2
         move    R0, #0
-        with    R0
         sub     R7
         moves   R0, R0
         bpl     AliasDirectionalForwardMagnitudePositive
@@ -866,7 +902,6 @@ AliasDirectionalForwardMagnitudeReady:
         with    R9
         or      #1
         move    R0, #0
-        with    R0
         sub     R8
         moves   R0, R0
         bpl     AliasDirectionalRightMagnitudePositive
@@ -876,7 +911,6 @@ AliasDirectionalRightMagnitudePositive:
         move    R8, R0
 AliasDirectionalRightMagnitudeReady:
         move    R0, R7
-        with    R0
         or      R8
         bne     :+
         nop
@@ -901,13 +935,11 @@ AliasDirectionalForwardMajor:
 AliasDirectionalCompareBoundary:
         move    R0, R2
         iwt     R6, #1393
-        with    R0
         lmult
         move    R12, R4
         move    R13, R0
         move    R0, R3
         iwt     R6, #577
-        with    R0
         lmult
         with    R13
         cmp     R0
@@ -922,12 +954,10 @@ AliasDirectionalCompareBoundary:
 
 AliasDirectionalDiagonal:
         move    R0, R9
-        with    R0
         and     #1
         beq     AliasDirectionalDiagonalRightPositive
         nop
         move    R0, R9
-        with    R0
         and     #2
         beq     AliasDirectionalViewSeven
         nop
@@ -936,7 +966,6 @@ AliasDirectionalDiagonal:
         nop
 AliasDirectionalDiagonalRightPositive:
         move    R0, R9
-        with    R0
         and     #2
         beq     AliasDirectionalViewOne
         nop
@@ -949,7 +978,6 @@ AliasDirectionalCardinal:
         bne     AliasDirectionalRightMajor
         nop
         move    R0, R9
-        with    R0
         and     #2
         beq     AliasDirectionalViewZero
         nop
@@ -958,7 +986,6 @@ AliasDirectionalCardinal:
         nop
 AliasDirectionalRightMajor:
         move    R0, R9
-        with    R0
         and     #1
         beq     AliasDirectionalViewTwo
         nop
@@ -999,13 +1026,11 @@ AliasDirectionalViewReady:
 AliasPrepareRasterSteps:
         lm      R1, (ALIAS_WIDTH)
         move    R0, R1
-        with    R0
         umult   R8
         sm      (ALIAS_U_STEP), R0
         dec     R1
         sm      (ALIAS_U_MAX), R1
         lm      R0, (ALIAS_HEIGHT)
-        with    R0
         umult   R8
         sm      (ALIAS_V_STEP), R0
         lm      R2, (ALIAS_U_STEP)
@@ -1036,7 +1061,6 @@ AliasStageVisibleRow:
 ; R1; partial state is retained in the shared alias words.
 AliasPrepareVisibility:
         move    R3, R0
-        with    R0
         add     R0
         iwt     R10, #GSU_ALIAS_VISIBILITY_POINTERS_OFFSET
         with    R10
@@ -1106,11 +1130,9 @@ AliasTestQavVisibility:
         ; byte mask, so load $0080 explicitly before deciding to advance.
         iwt     R3, #$0080
         move    R0, R1
-        with    R0
         cmp     R3
         beq     AliasTestVisibilityNextByte
         nop
-        with    R0
         add     R0
         bra     AliasTestVisibilityAdvanced
         nop
@@ -1144,11 +1166,9 @@ AliasClipInitialXStep:
         lm      R1, (ALIAS_WIDTH)
         with    R1
         umult   R8
-        with    R0
         add     R1
 AliasClipInitialXReduce:
         lm      R1, (ALIAS_SPAN_X_HALF_Q7)
-        with    R0
         cmp     R1
         bcc     AliasClipInitialXReady
         with    R0

@@ -5,18 +5,22 @@
         bne     PacketScanAxialFacePlane
         lsr                             ; 4 * tag becomes a word offset.
         jal     PacketGeneralFacePlaneDot
-        nop
         bra     PacketScanCompareFacePlane
         nop
 PacketScanAxialFacePlane:
+        ; Start the ROM distance fetch before loading the cached camera word to
+        ; hide both 5-cycle SuperFX ROM buffer stalls.
+        to      R14                     ; gsu-lint: allow-r14-rom-buffer
+        from    R4
+        add     #3
         iwt     R9, #GSU_PACKET_FACE_CAMERA_POSITIVE-2
         with    R9
         add     R0
+        getb
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
         movew   R12, (R9)
-        with    R4
-        add     #3
-        GSU_SET_ROM_BUFFER_ADDRESS R4
-        BSP_ROM_LOAD_WORD R10
+        to      R10
+        getbh
 PacketScanCompareFacePlane:
 .else
         GSU_SET_ROM_BUFFER_ADDRESS R4

@@ -23,7 +23,6 @@ BakedForwardEdgeDone:
 
 BakedReverseEdgeDone:
         lm      R1, (CONVEX_MIN_X)
-        with    R0
         cmp     R1
         bpl     @Ordered
         nop

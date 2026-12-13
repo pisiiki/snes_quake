@@ -1,6 +1,6 @@
 """Pack exact-color X2 weapon masks into native SNES OBJ tiles."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 import json
 from pathlib import Path
@@ -9,24 +9,29 @@ from textwrap import wrap
 
 from snes_tooling.quake.export_quake_live_weapon_reference import DESCRIPTOR, decode_production_rows
 from snes_tooling.quake.generate_quake_snes_weapon_sprites import (
-    BOB_OFFSETS, PLAYABLE_WEAPON_HEIGHT, PREFIX, WIDTH, common_opaque_rectangle, encode_frame,
+    BOB_LIMIT, BOB_OFFSETS, PLAYABLE_WEAPON_HEIGHT, PREFIX, WIDTH, common_opaque_rectangle,
 )
 from snes_tooling.quake.quake_scene_palette import flash_palette
 
 
-# Color pairs grouped by their distribution in the shotgun and axe art.
+# Normal/flash color pairs grouped by their co-occurrence in the four weapons.
+# The order gives the densest groups first choice of non-reserved CGRAM slots.
 PALETTES = (
+    (76, 228, 229, 230, 231, 232, 233, 234, 235, 236, 237, 239),
     (8, 22, 23, 114, 117, 118, 119, 120, 121, 122, 123, 124, 165, 166, 167),
-    (16, 17, 18, 19, 20, 21, 49, 141, 168, 169, 170, 171, 172, 173, 174),
-    (48, 2, 3, 4, 5, 6, 7, 32, 33, 34, 35, 36, 139, 234, 235),
-    (65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 116, 142, 231),
-    (37, 78, 232, 233, 236, 237),
+    (2, 16, 17, 18, 19, 20, 21, 141, 168, 169, 170, 171, 172, 173, 174),
+    (48, 1, 3, 4, 5, 6, 32, 33, 34, 35, 36, 49, 142, 191, 222),
+    (40, 74, 96, 97, 98, 226),
+    (7, 37, 38, 39, 139, 227),
+    (65, 66, 67, 68, 69, 70, 71, 72, 73, 75, 78, 116),
 )
 FREE_TILES = tuple(range(128)) + tuple(range(430, 512))
 CHR_CHUNK_BYTES = 1024
 CHR_CHUNKS = 4
 CHR_DESCRIPTOR_BYTES = 6
 OAM_BYTES = 544
+OAM_BOB_GROUPS_OFFSET = 127 * 4
+OAM_PAD = bytes((0, 240, 0, 0)) * 128
 PLACEMENT_BYTES = CHR_DESCRIPTOR_BYTES*CHR_CHUNKS+OAM_BYTES
 
 
@@ -45,14 +50,22 @@ class WeaponPose:
         obj = 0
         for x, y, local_tile, bank in self.objects:
             y += 2*bob
-            if y >= 2*PLAYABLE_WEAPON_HEIGHT:
-                continue
+            # Keep source rows below the world split. Upward bob can
+            # bring them on screen and the HUD covers the margin.
             tile = indices[local_tile]
             image[obj*4:obj*4+4] = bytes((x & 255, y & 255, tile & 255,
                                            0x10 | (bank << 1) | (tile >> 8)))
             image[512+obj//4] |= (x >> 8) << (2*(obj%4))
             obj += 1
+        # Use the X byte of the last hidden sprite to store the copy extent.
+        image[OAM_BOB_GROUPS_OFFSET] = (obj + 7) // 8
         return bytes(image)
+
+    def oam_compact(self, indices, bob):
+        """Encode only active eight-sprite low-OAM groups plus the 32-byte high table."""
+        full = self.oam(indices, bob)
+        groups = full[OAM_BOB_GROUPS_OFFSET]
+        return pack('<H', groups) + full[:groups * 32] + full[512:]
 
 
 def planar_tile(pixels):
@@ -129,23 +142,39 @@ def permute_alias_pixels(payload, ranges, forward, *, source_offset=0):
 
 
 def pack_pose(footprint, slots):
-    # World pixels already carry the producer's horizontal reflection.
-    x0 = min(WIDTH-1-x for x, _ in footprint)
-    y0 = min(y for _, y in footprint)
-    masks = defaultdict(lambda: bytearray(16))
+    # Palette layers use independent sprite origins. Choose the alignment
+    # with the fewest additional tiles, then the fewest objects, while
+    # keeping the same scanline budget as the HUD and weapon uploader.
+    layers = defaultdict(dict)
     for (x, y), color in footprint.items():
-        tx, dx = divmod(WIDTH-1-x-x0, 4)
-        ty, dy = divmod(y-y0, 4)
         bank, nibble = slots[color]
-        masks[tx, ty, bank][4*dy+dx] = nibble
-    tiles, objects, slivers = {}, [], [0]*224
-    for (tx, ty, bank), mask in sorted(masks.items()):
-        tile = tiles.setdefault(planar_tile(mask), len(tiles))
-        x, y = 2*x0+8*tx, 2*y0+8*ty
-        objects.append((x, y, tile, bank))
-        for line in range(y, y+8):
-            slivers[line] += 1
-    if len(objects) > 128 or max(slivers) > 32:
+        layers[bank][WIDTH-1-x, y] = nibble
+    tiles, objects, slivers = {}, [], Counter()
+    for bank, pixels in sorted(layers.items()):
+        min_x = min(x for x, _ in pixels)
+        min_y = min(y for _, y in pixels)
+        candidates = []
+        for x0 in range(min_x, max(-1, min_x-4), -1):
+            for y0 in range(min_y, max(BOB_LIMIT-1, min_y-4), -1):
+                masks = defaultdict(lambda: bytearray(16))
+                for (x, y), nibble in pixels.items():
+                    tx, dx = divmod(x-x0, 4)
+                    ty, dy = divmod(y-y0, 4)
+                    masks[tx, ty][4*dy+dx] = nibble
+                packed = {pos: planar_tile(mask) for pos, mask in masks.items()}
+                lines = Counter(line for _, ty in packed for line in range(2*y0+8*ty, 2*y0+8*(ty+1)))
+                peak = max((slivers+lines).values())
+                if peak <= 32 and max(lines) < 256 - 2*BOB_LIMIT:
+                    rank = (len(set(packed.values()) - tiles.keys()), len(packed), peak, x0, y0)
+                    candidates.append((rank, packed, lines))
+        if not candidates:
+            raise ValueError('weapon OBJ palette layer exceeds its scanline or bob limit')
+        (_, _, _, x0, y0), packed, lines = min(candidates, key=lambda row: row[0])
+        slivers.update(lines)
+        for (tx, ty), mask in sorted(packed.items()):
+            tile = tiles.setdefault(mask, len(tiles))
+            objects.append((2*x0+8*tx, 2*y0+8*ty, tile, bank))
+    if len(objects) > 112:
         raise ValueError('weapon pose exceeds the PPU object budget')
     return WeaponPose(tuple(tiles), tuple(objects))
 
@@ -187,40 +216,44 @@ def pack_weapon(footprints, palette, shotgun_count, *, fixed=()):
 
 
 def build_weapon_assets(weapon, palette, *, fixed):
+    import re
     meta = json.loads(weapon[Path(PREFIX+'.json')])
     include = weapon[Path(PREFIX+'.i')].decode('ascii')
-    starts = [int(offset, 16) for bank, offset, _, _ in DESCRIPTOR.findall(include) if bank == '0']
-    rows = weapon[Path(PREFIX+'Data0.bin')]
-    if len(starts) != len(meta['frames']) or not starts or starts[0] != 0:
+    entries = [(int(bank), int(offset, 16)) for bank, offset, _, _ in DESCRIPTOR.findall(include)]
+    chunk_ids = sorted({bank for bank, _ in entries})
+    if len(entries) != len(meta['frames']) or not entries or chunk_ids != list(range(len(chunk_ids))):
         raise ValueError('OBJ descriptors do not cover the shared live weapon')
-    footprints = [decode_production_rows(rows[a:b])
-                  for a, b in zip(starts, starts[1:]+[len(rows)], strict=True)]
+    chunks = {bank: weapon[Path(f'{PREFIX}Data{bank}.bin')] for bank in chunk_ids}
+    footprints = []
+    for index, (bank, offset) in enumerate(entries):
+        next_offset = (entries[index + 1][1]
+                       if index + 1 < len(entries) and entries[index + 1][0] == bank
+                       else len(chunks[bank]))
+        footprints.append(decode_production_rows(chunks[bank][offset:next_offset]))
     shotgun_count = sum(row['model'] == 'progs/v_shot.mdl' for row in meta['frames'])
-    obj_count = sum(row['model'] in ('progs/v_shot.mdl', 'progs/v_axe.mdl') for row in meta['frames'])
-    if any(row['model'] in ('progs/v_shot.mdl', 'progs/v_axe.mdl') for row in meta['frames'][obj_count:]):
-        raise ValueError('hardware weapon frames must precede staged weapon frames')
-    forward, poses, core = pack_weapon(footprints[:obj_count], palette, shotgun_count, fixed=fixed)
-    if obj_count < len(footprints):
-        # The S-CPU merges these masks directly into the selected WRAM page.
-        # Its colors must use the same hardware permutation as world pixels.
-        encoded = b''.join(encode_frame(footprint, forward) for footprint in footprints[obj_count:])
-        suffix = starts[obj_count]
-        if len(encoded) != len(rows) - suffix:
-            raise ValueError('weapon palette permutation changed its masked row count')
-        # Hardware poses exclusively read OBJ tiles. Only the staged poses
-        # need the software row stream, whose first descriptor now starts at 0.
-        def staged_descriptor(match):
-            start, end = match.span(2)
-            offset = max(0, int(match[2], 16) - suffix)
-            return include[match.start():start] + f'{offset:04X}' + include[end:match.end()]
-
-        weapon[Path(PREFIX+'.i')] = DESCRIPTOR.sub(staged_descriptor, include).encode('ascii')
-        weapon[Path(PREFIX+'Data0.bin')] = encoded
+    forward, poses, core = pack_weapon(footprints, palette, shotgun_count, fixed=fixed)
+    # Keep the shared pose/flash table ABI and its linked data label. The
+    # hardware build needs no eight-plane weapon masks or software row counts.
+    include = DESCRIPTOR.sub(
+        lambda match: (match[0]
+                       .replace(f'QuakeBSPWeaponData{match[1]}', 'QuakeBSPWeaponData0')
+                       .replace(f'${match[2]}), ${match[3]}', '$0000), $0000')),
+        include,
+    )
+    include = re.sub(
+        r'\.segment "BSP_WEAPON_DATA[1-9]\d*"\nQuakeBSPWeaponData[1-9]\d*:\n\s*\.incbin "[^"]+"\n'
+        r'QuakeBSPWeaponData[1-9]\d*End:\n\.assert[^\n]+\n',
+        '', include,
+    )
+    weapon[Path(PREFIX+'.i')] = include.encode('ascii')
+    weapon[Path(PREFIX+'Data0.bin')] = b'\0'
+    for bank in chunk_ids[1:]:
+        weapon.pop(Path(f'{PREFIX}Data{bank}.bin'), None)
     return forward, poses, core
 
 
 def encode_display_tints(palettes):
-    """Precompute native flashes and the stock Quad and Biosuit shifts for CGRAM."""
+    """Precompute CGRAM flashes, artifact shifts, and the stock lava contents color."""
     payload = bytearray()
     for palette in palettes:
         words = tuple(word for word, in iter_unpack('<H', palette))
@@ -239,6 +272,17 @@ def encode_display_tints(palettes):
                 shifted = [source + ((target - source) * strength // 256)
                            for source, target in zip(rgb, color, strict=True)]
                 payload += pack('<H', shifted[0] | shifted[1] << 5 | shifted[2] << 10)
+    # WinQuake's view.c applies the contents shift before the other effects.
+    for palette in palettes:
+        words = tuple(word for word, in iter_unpack('<H', palette))
+        for flash in ((0, 0, 0), (80, 0, 0), (64, 32, 0)):
+            for word in words:
+                channels = []
+                for shift, dest, add in zip((0, 5, 10), (255, 80, 0), flash, strict=True):
+                    source = ((word >> shift) & 31) * 8
+                    blended = source + (dest - source) * 150 // 256
+                    channels.append((min(248, blended + add) // 8) << shift)
+                payload += pack('<H', sum(channels))
     return bytes(payload)
 
 
@@ -276,36 +320,36 @@ def encode_centerprints(messages, *, line_capacity=4, pickup_rows=False):
 
 
 def encode_obj_assets(poses):
-    """Build ROM graphics and two placements per pose for double buffering."""
-    graphics, metadata = bytearray(), bytearray()
+    """Build ROM graphics and two compact placements per pose for double buffering."""
+    graphics, pages = bytearray(), []
     for pose in poses:
         offset = len(graphics)
         graphics.extend(b''.join(pose.tiles))
         count = len(pose.tiles)
-        for indices in (FREE_TILES[:count], FREE_TILES[-count:]):
+        for indices in (FREE_TILES[:count], FREE_TILES[len(FREE_TILES)-count:]):
             chunks = []
             for start in range(count):
                 tile = indices[start]
                 vram = (0x8000 if tile < 256 else 0xc000) + (tile & 255)*32
                 if (not chunks or chunks[-1][0] + chunks[-1][2] != vram
                         or chunks[-1][2] == CHR_CHUNK_BYTES):
-                    chunks.append([vram, offset+32*start, 0])
+                    chunks.append([vram, (offset+32*start)//2, 0])
                 chunks[-1][2] += 32
             if len(chunks) > CHR_CHUNKS:
                 raise ValueError('OBJ pose exceeds the staged VRAM upload budget')
             chunks += [[0, 0, 0]]*(CHR_CHUNKS-len(chunks))
-            metadata += b''.join(pack('<3H', *chunk) for chunk in chunks)
-            metadata.extend(pose.oam(indices, 0))
-    return bytes(graphics), bytes(metadata)
+            pages.append(b''.join(pack('<3H', *chunk) for chunk in chunks) + pose.oam_compact(indices, 0))
+    return bytes(graphics), tuple(pages)
 
 
-def assembly_include(offsets, *, centerprint_lines=4):
+def assembly_include(offsets, *, chr_seek, centerprint_lines=4):
     from snes_tooling.quake.quake_playable_layout import cpu_address
-    lines = [f"WEAPON_OBJ_CHR = ${cpu_address(offsets[1]):06X}",
+    lines = [f"WEAPON_OBJ_CHR_SEEK = ${chr_seek:08X}",
              f"WEAPON_OBJ_CHUNKS = {CHR_CHUNKS}",
              f"WEAPON_OBJ_CHR_DESC = {CHR_DESCRIPTOR_BYTES}",
              "WEAPON_OBJ_POINTER_BYTES = 3",
              f"WEAPON_OBJ_CENTERPRINT_LINES = {centerprint_lines}",
+             f"WEAPON_OBJ_OAM_PAD = ${cpu_address(offsets[-4]):06X}",
              f"WEAPON_OBJ_TINTS = ${cpu_address(offsets[-2]):06X}",
              f"WEAPON_OBJ_CENTERPRINTS = ${cpu_address(offsets[-1]):06X}"]
     lines += [f"WeaponObjPoseAddresses = ${cpu_address(offsets[-3]):06X}"]

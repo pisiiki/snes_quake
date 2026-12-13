@@ -1,9 +1,29 @@
 ; Keep the first 64 exact walk-distance rows for active monster and gib
 ; traces. The rest can hold both results overlays until the next map.
-.ifdef PLAYABLE_LARGE_DISTANCE_CACHE
+.if .defined(PLAYABLE_LARGE_DISTANCE_CACHE) || .defined(QC_TERMINAL_EPISODE_EXIT)
+.ifdef QC_TERMINAL_EPISODE_EXIT
+; Cache one panel format at a time. Both formats fit the same checked extent.
+INTER_CACHE_BYTES = $1900
+.pushseg
+.if .defined(PLAYABLE_MAP_ID) && .defined(PLAYABLE_WEAPON_OBJ)
+; Hardware sprites leave room after the relocated frame staging slots.
+.segment "HIRAM"
+INTER_CACHE_BANK = $7e
+.else
+; Standalone size probe still stages the larger software frame buffers.
+.segment "EXRAM"
+INTER_CACHE_BANK = $7f
+.endif
+IntermissionResultCache: .res INTER_CACHE_BYTES
+.assert ^IntermissionResultCache = INTER_CACHE_BANK && ^(IntermissionResultCache + INTER_CACHE_BYTES - 1) = INTER_CACHE_BANK, lderror, "Intermission cache must stay within its WRAM bank"
+.popseg
+INTER_CACHE = IntermissionResultCache
+.else
 INTER_CACHE = $7F0000 + w_distance_cache
 INTER_CACHE_HALF = WALK_DISTANCE_CACHE_BYTES/2
 INTER_THINKER_CACHE = 1024
+INTER_CACHE_BANK = $7f
+.endif
 .ifdef PLAYABLE_MAP_ID
 INTER_SEEK_VAR = playable_archive_seek
 .else
@@ -40,14 +60,24 @@ IntermissionPrepare:
         stx     a:.loword(intermission_digits)+6
         sta     a:.loword(intermission_digits)+8
         ldy     #10
+.ifdef QC_TERMINAL_EPISODE_EXIT
+        lda     #0
+        jsr     IntermissionThree
+        lda     #QC_INTERMISSION_TOTAL_SECRETS
+.else
         lda     f:quakec_found_secrets
         jsr     IntermissionThree
         lda     #QC_SECRET_COUNT
+.endif
         jsr     IntermissionThree
         lda     f:intermission_kills
         jsr     IntermissionThree
         lda     f:intermission_monsters
         jsr     IntermissionThree
+.ifdef QC_TERMINAL_EPISODE_EXIT
+        lda     f:active_render_scale
+        jsr     IntermissionFormatScale
+.else
         stz     a:.loword(intermission_stream_base)
         lda     #(INTER_THINKER_CACHE/2)-8
         sta     f:intermission_walk_cache_mask
@@ -59,7 +89,21 @@ IntermissionPrepare:
         lda     #INTER_CACHE_HALF
         sta     a:.loword(intermission_cache_end)
         jsr     IntermissionFormat
+.endif
         rtl
+
+.ifdef QC_TERMINAL_EPISODE_EXIT
+; A holds the scale of the frame producer requesting the panel.
+IntermissionFormatScale:
+        sta     a:.loword(intermission_cached_scale)
+        cmp     #3
+        lda     #0
+        bcc     :+
+        lda     #INTER_PACKET_COUNT
+:       sta     a:.loword(intermission_stream_base)
+        stz     a:.loword(intermission_cache_end)
+        jmp     IntermissionFormat
+.endif
 
 ; Original three-place Sbar numbers are right-aligned and discard excess leading digits.
 IntermissionThree:
@@ -212,38 +256,73 @@ IntermissionBad:
 ; immutable GSU world and both distance caches used during gameplay are separate.
 IntermissionStage:
         RW_assume a16i16
+.ifdef QC_TERMINAL_EPISODE_EXIT
+        cmp     f:intermission_cached_scale
+        beq     @FormatReady
+        ; After a menu scale change the producer has completed its GSU work.
+        ; Reload the other format before composing the new frame.
         phb
         pea     $7f7f
         plb
         plb
+        jsr     IntermissionFormatScale
+        plb
+@FormatReady:
+.endif
+        phb
+        pea     INTER_CACHE_BANK * $0101
+        plb
+        plb
+.ifdef QC_TERMINAL_EPISODE_EXIT
+        ldy     #0
+.else
         ldy     #INTER_THINKER_CACHE
         cmp     #3
         bne     :+
         ldy     #INTER_CACHE_HALF
-:       lda     f:producer_slot
+:
+.endif
+        lda     f:producer_slot
         beq     :+
         lda     #.loword(StagedFrame1)
         bra     :++
 :       lda     #.loword(StagedFrame0)
-:       sta     a:.loword(intermission_slot)
-@Cell:  lda     a:w_distance_cache,y
+:
+.if INTER_CACHE_BANK = $7e
+        sta     f:intermission_slot
+.else
+        sta     a:.loword(intermission_slot)
+.endif
+@Cell:  lda     a:.loword(INTER_CACHE),y
         bpl     :+
         plb
         rtl
 :       clc
+.if INTER_CACHE_BANK = $7e
+        adc     f:intermission_slot
+.else
         adc     a:.loword(intermission_slot)
+.endif
         tax
         iny
         iny
         RW      a8
-        lda     a:w_distance_cache,y
+        lda     a:.loword(INTER_CACHE),y
         eor     #$ff
+.if INTER_CACHE_BANK = $7e
+        sta     f:intermission_byte
+.else
         sta     a:.loword(intermission_byte)
+.endif
         iny
         .repeat 8,I
         lda     f:$7E0000+((I/2)*16)+(I .mod 2),x
+.if INTER_CACHE_BANK = $7e
+        and     f:intermission_byte
+.else
         and     a:.loword(intermission_byte)
-        ora     a:w_distance_cache,y
+.endif
+        ora     a:.loword(INTER_CACHE),y
         sta     f:$7E0000+((I/2)*16)+(I .mod 2),x
         iny
         .endrepeat

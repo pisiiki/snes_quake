@@ -229,6 +229,8 @@ void GameplaySession::Impl::grunt_tick(unsigned elapsed_units)
         field(512, "NEXTTHINK") = rebase_time(field(512, "NEXTTHINK"));
     }
     global("TIME") = clock;
+    if (!start_lava_nodes.empty())
+        start_hazards_tick(int(elapsed_units));
     if (intermission_phase != 2 && constant("QC_POWERUP_COUNT"))
         powerup_tick();
     if (!has_actors)
@@ -620,11 +622,13 @@ GameWord GameplaySession::Impl::patrol_word(GameWord token, unsigned offset)
 
 void GameplaySession::Impl::dog_advance(GameWord actor)
 {
-    if ((field(actor, "FLAGS") & 512) || !field(actor, "TOUCH") ||
-        !(field(actor, "VELOCITY", 0) | field(actor, "VELOCITY", 1) | field(actor, "VELOCITY", 2)))
+    if ((field(actor, "FLAGS") & 512) || !field(actor, "MODEL"))
         return;
     global("SELF") = actor;
-    field(actor, "VELOCITY", 2) = gw(field(actor, "VELOCITY", 2) - 40 * 8);
+    auto vel_z = gs(field(actor, "VELOCITY", 2) - 40 * 8);
+    if (vel_z < -2000 * 8)
+        vel_z = -2000 * 8;
+    field(actor, "VELOCITY", 2) = gw(vel_z);
     GamePoint from{}, to{};
     for (unsigned axis = 0; axis < 3; ++axis)
     {
@@ -632,8 +636,10 @@ void GameplaySession::Impl::dog_advance(GameWord actor)
         to[axis] = gs(from[axis] + gs(field(actor, "VELOCITY", axis)) / 10);
     }
     const auto sweep = trace(from, to);
-    const bool hit_player = !grunt_clear_of_player(actor, sweep.result);
+    const bool hit_player = field(actor, "SOLID") != 0 && !grunt_clear_of_player(actor, sweep.result);
     const bool landed = !hit_player && sweep.hit && sweep.normal[2] >= 11469;
+    const bool hit_world = !hit_player && sweep.hit && sweep.normal[2] < 11469;
+    const bool hit_ceiling = !hit_player && sweep.hit && sweep.normal[2] < 0;
     if (!hit_player)
     {
         GamePoint position{};
@@ -643,14 +649,17 @@ void GameplaySession::Impl::dog_advance(GameWord actor)
     }
     if (landed)
         field(actor, "FLAGS") |= 512;
-    if (landed || hit_player)
+    if (landed || hit_player || hit_world)
     {
-        global("OTHER") = hit_player ? gw(constant("QC_ENTITY_STRIDE")) : 0;
-        budget = 4096;
-        invoke(field(actor, "TOUCH"));
+        if (const auto touch = field(actor, "TOUCH"))
+        {
+            global("OTHER") = hit_player ? gw(constant("QC_ENTITY_STRIDE")) : 0;
+            budget = 4096;
+            invoke(touch);
+        }
         field(actor, "VELOCITY", 0) = 0;
         field(actor, "VELOCITY", 1) = 0;
-        if (landed)
+        if (landed || (hit_ceiling && gs(field(actor, "VELOCITY", 2)) >= 0))
             field(actor, "VELOCITY", 2) = 0;
     }
 }
@@ -668,7 +677,10 @@ void GameplaySession::Impl::grunt_move_to_goal(GameWord actor, GameWord distance
     const auto dx = delta(0), dy = delta(1);
     if (!patrol)
     {
-        const auto close = gw((distance >> 3) + 272);
+        auto close = gw((distance >> 3) + 272);
+        if (assets().constants.contains("QC_DOG_FIRST") &&
+            goal == constant("QC_ENTITY_STRIDE") && actor >= constant("QC_DOG_FIRST"))
+            close = gw(close + 128);
         auto dz = delta(2);
         dz = dz < 0 && goal == 512 ? gs(-dz - 192) : gs(abs_word(gw(dz)) - 256);
         if (abs_word(gw(dx)) <= close && abs_word(gw(dy)) <= close && (dz < 0 || gw(dz) <= close))

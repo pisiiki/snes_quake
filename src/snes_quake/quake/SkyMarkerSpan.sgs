@@ -4,11 +4,9 @@
 .segment "GSUCODE"
 
 TexturePrepareFaceEndpointBatchOrSky:
-        ; Called only by the fixed technique-4 row replay. The actual selected
-        ; sampler already excludes disabled Sky, mode 4 and technique 7.
+        ; The live sampler already excludes disabled Sky and non-marker modes.
         lm      R0, (TEXTURE_SAMPLE_ROUTINE)
         iwt     R1, #SkyMarkerSampler
-        with    R0
         cmp     R1
         beq     SkyMarkerReplayRows
         nop
@@ -41,28 +39,29 @@ SkyMarkerReplayRow:
         sm      (CONVEX_FORWARD_PTR), R10
 
         ; Byte-for-byte equations from the original raw replay conversion.
-        iwt     R0, #59
-        with    R1
+        ibt     R0, #59
+        add     R1
+        bpl     SkyMarkerReplayFirstPos
         add     R0
-        BSP_ARITH_SHIFT7 R1, R2
-        moves   R1, R1
-        bpl     SkyMarkerReplayFirstReady
-        nop
-        move    R1, #0
-SkyMarkerReplayFirstReady:
-        iwt     R0, #60
-        with    R3
         sub     R0
-        BSP_ARITH_SHIFT7 R3, R4
-        move    R0, #BSP_VIEW_WIDTH-1
-        to      R4
+SkyMarkerReplayFirstPos:
+        to      R1
+        hib
+SkyMarkerReplayFirstReady:
+        ibt     R0, #60
+        from    R3
+        sub     R0
+        bmi     SkyMarkerReplayNextRow
+        add     R0
+        to      R3
+        hib
+        ibt     R0, #BSP_VIEW_WIDTH-1
         sub     R3
         bpl     SkyMarkerReplayLastReady
         nop
-        move    R3, R0
+        ibt     R3, #BSP_VIEW_WIDTH-1
 SkyMarkerReplayLastReady:
-        move    R0, R3
-        with    R0
+        from    R3
         sub     R1
         bmi     SkyMarkerReplayNextRow
         nop
@@ -80,8 +79,15 @@ SkyMarkerReplayNextRow:
         nop
         GSU_ABSOLUTE_GOTO SkyMarkerReplayRow
 SkyMarkerReplayComplete:
-        ; Preserve endpoint clearing and the existing tall-face chunk resume.
+        ; Continue in the row stream's owning raster after the last row.
+.export SkyMarkerReplayCompleteCall
+SkyMarkerReplayCompleteCall:
+.if .defined(PLAYABLE_E1M1_X3_WORLD_CLIP) && (BSP_RENDER_SCALE = 3)
+        GSU_ABSOLUTE_GOTO X3TextureSkyRowsCompleted
+.else
         GSU_ABSOLUTE_GOTO T4TextureSkyRowsCompleted
+.endif
+.assert * - SkyMarkerReplayCompleteCall = 4, error, "Sky marker completion goto contract changed"
 
 ; R1/R3 are the exact nonempty covered logical interval; R2 is logical Y.
 ; All working registers are volatile, matching the ordinary prepared span.

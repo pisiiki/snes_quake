@@ -5,54 +5,11 @@
 .if BSP_RENDER_SCALE = 2
 .segment "GSU_TEXTURE_GENERAL_ROM_CODE"
 GSU_CACHE_KERNEL_BEGIN TextureLoadShadedContourROM
-        lm      R10, (CONVEX_INDEX_PTR)
-        lm      R9, (CONVEX_FACE_VERTICES)
-        sm      (CONVEX_OUTPUT_COUNT), R9
-        iwt     R8, #TEXTURE_VIEW_A
-        move    R7, #0
-TextureLoadShadedContourVertex:
-        movew   R3, (R10)
-        inc     R10
-        inc     R10
-        move    R0, R3
-        add     R0
-        add     R0
-        add     R0
-        iwt     R4, #PACKET_VIEW_CACHE
-        with    R4
-        add     R0
-  .repeat 3
-        movew   R0, (R4)
-        movew   (R8), R0
-        inc     R4
-        inc     R4
-        inc     R8
-        inc     R8
-  .endrepeat
-        movew   R2, (R4)
-        with    R7
-        or      R2
-        BSP_ROM_LOAD_WORD R5
-        movew   (R8), R5
-        inc     R8
-        inc     R8
-        BSP_ROM_LOAD_WORD R6
-        movew   (R8), R6
-        inc     R8
-        inc     R8
-        dec     R9
-        bne     TextureLoadShadedContourVertex
-        nop
+        CopyShadedViewContour
 
         ; Publish the same continuation state as the per-vertex helper.
 TexturePublishShadedContourROM:
-        sm      (CONVEX_INDEX_PTR), R10
-        sm      (CONVEX_OUTPUT_CURSOR), R8
-        sm      (CONVEX_EDGE_COUNT), R9
-        sm      (TEXTURE_CLIP_OUTCODE), R7
-        sm      (CLIP_VERTEX_INDEX), R3
-        sm      (TEXTURE_CUR_S), R5
-        sm      (TEXTURE_CUR_T), R6
+        PublishShadedViewContour
         move    R12, #$70
         from    R13
         ljmp    R12
@@ -76,106 +33,10 @@ WORLD_RAW_CONTOUR_MARKER = 127
   .endif
 .endif
 
-; The high two source-face bits select checked stream, XY, XZ or YZ.
-; On E1M1 bit 5 selects four additional exact bias pairs.
-; Preserve R11 from the RAM gate. R6 survives a checked stream STOP.
-TextureLookupAffineWorldCoordinatesROM:
-        lm      R0, (PACKET_SOURCE_INDEX)
-        add     R0
-        move    R1, R0
-        add     R0
-        add     R1
-        iwt     R4, #WORLD_FACES_ROM_ADDRESS+5
-        with    R4
-        add     R0
-        ibt     R0, #WORLD_FACES_ROM_BANK
-        romb
-        GSU_SET_ROM_BUFFER_ADDRESS R4
-        getb
-        swap
-        rol
-        rol
-        rol
-  .ifdef PLAYABLE_WORLD_AFFINE_UV_VARIANTS_CODE
-        rol
-  .endif
-        ibt     R12, #$70
-  .ifdef PLAYABLE_WORLD_AFFINE_UV_VARIANTS_CODE
-        and     #7
-        lsr
-        bcc     :+
-        nop
-        add     #4
-:
-  .else
-        and     #3
-  .endif
-        move    R6, R0
-        beq     TextureAffineUseCoordinateStream
-        nop
-        from    R11
-        ljmp    R12
-        nop
-TextureAffineUseCoordinateStream:
-  .ifdef PLAYABLE_WORLD_AFFINE_UV_DESCRIPTOR_CODE
-        .assert BSP_WORLD_MAX_FACE_VERTICES <= $1F, error, "Affine descriptor overlaps world face count"
-        ; Low descriptor bits live above the count, high bits above flat color.
-        ; R4 still holds the address of this face's flags.
-        with    R4
-        sub     #3
-        GSU_SET_ROM_BUFFER_ADDRESS R4
-        BSP_ROM_LOAD_BYTE R1
-        from    R1
-        lsr
-        lsr
-        lsr
-        lsr
-        lsr
-        move    R1, R0
-        getb
-        ibt     R2, #$F0
-        and     R2
-        lsr
-        or      R1
-        beq     TextureAffineUseCheckedStream
-        nop
-        ibt     R1, #WORLD_RAW_CONTOUR_MARKER
-        cmp     R1
-        bne     TextureAffineDescriptorBiases
-        nop
-        GSU_ABSOLUTE_GOTO TextureLookupRawContourROM
-TextureAffineDescriptorBiases:
-
-        ; One mode byte and two bias words. Leave R11/R12 on the return route.
-        move    R1, R0
-        add     R0
-        add     R0
-        add     R1
-        iwt     R4, #.loword(WORLD_AFFINE_DESCRIPTOR_ROM_ADDRESS-5)
-        with    R4
-        add     R0
-        ibt     R0, #WORLD_AFFINE_DESCRIPTOR_ROM_BANK
-        romb
-        GSU_SET_ROM_BUFFER_ADDRESS R4
-        BSP_ROM_LOAD_BYTE R6
-        BSP_ROM_LOAD_WORD R1
-        BSP_ROM_LOAD_WORD R2
-        sm      (TEXTURE_CUR_S), R1
-        sm      (TEXTURE_CUR_T), R2
-        from    R11
-        ljmp    R12
-        nop
-TextureAffineUseCheckedStream:
-  .endif
-        iwt     R0, #.loword(TextureBeginCoordinateStream)
-        from    R0
-        ljmp    R12
-        nop
-
 ; A packed Q2 vertex stores signed x/y/z bases and two residual bits per
 ; axis. Multiplication by 64 produces base<<8 | residual<<6 modulo 65536.
 ; R5 is the packed X/Y word and R6 the Z/residual word.
-.macro TEX_READ_AFFINE_UV first_shift, second_shift, s_bias, t_bias, table_mode, swapped
+.macro TEX_READ_AFFINE_UV first_shift, second_shift, s_bias, t_bias, table_mode, swapped, short_ret
         from    R6
   .repeat first_shift
         lsr
@@ -217,7 +78,12 @@ TextureAffineUseCheckedStream:
         to      R6
         sub     R2
         move    R5, R1
+    .ifnblank short_ret
+        bra     TextureAffineContourWriteCoordinates
+        nop
+    .else
         GSU_ABSOLUTE_GOTO TextureAffineContourWriteCoordinates
+    .endif
   .else
         lm      R0, (TEXTURE_CUR_T)
     .if swapped
@@ -229,7 +95,12 @@ TextureAffineUseCheckedStream:
         sub     R2
         move    R5, R1
     .endif
+    .ifnblank short_ret
+        bra     TextureDescriptorContourWriteCoordinates
+        nop
+    .else
         GSU_ABSOLUTE_GOTO TextureDescriptorContourWriteCoordinates
+    .endif
   .endif
 .endmacro
 
@@ -242,16 +113,15 @@ TextureAffineUseCheckedStream:
         iwt     R11, #$00C0
 vertex_loop:
         movew   R3, (R10)
-        inc     R10
-        inc     R10
-        move    R0, R3
+        from    R3
+        add     R3
         add     R0
-        add     R0
+        move    R3, R0
         add     R0
         iwt     R4, #PACKET_VIEW_CACHE
         with    R4
         add     R0
-  .repeat 3
+  .repeat 2
         movew   R0, (R4)
         movew   (R8), R0
         inc     R4
@@ -259,43 +129,138 @@ vertex_loop:
         inc     R8
         inc     R8
   .endrepeat
+        movew   R0, (R4)
+        inc     R4
+        inc     R4
         movew   R2, (R4)
+        movew   (R8), R0
         with    R7
         or      R2
-        move    R0, R3
-        add     R0
-        add     R0
+        inc     R8
         iwt     R4, #VERTICES
         with    R4
-        add     R0
+        add     R3
         movew   R5, (R4)
         inc     R4
         inc     R4
         movew   R6, (R4)
         jmp     R12
-        nop
+        inc     R8
 write_coordinates:
         movew   (R8), R5
         inc     R8
         inc     R8
+        inc     R10
+        inc     R10
         movew   (R8), R6
-        inc     R8
         inc     R8
         dec     R9
         bne     vertex_loop
+        inc     R8
+        PublishShadedViewContour
+        move    R12, #$70
+        from    R13
+        ljmp    R12
         nop
-        GSU_ABSOLUTE_GOTO TexturePublishShadedContourROM
 .endmacro
 
-GSU_CACHE_KERNEL_BEGIN TextureLoadShadedAffineContourROM
-  .ifdef PLAYABLE_WORLD_AFFINE_UV_DESCRIPTOR_CODE
-        ibt     R0, #7
-        cmp     R6
-        bcs     :+
-        nop
-        GSU_ABSOLUTE_GOTO TextureLoadShadedDescriptorContourROM
-:
+; The high two source-face bits select checked stream, XY, XZ or YZ.
+; On E1M1 bit 5 selects four additional exact bias pairs.
+; Keep this lookup uncached before TextureLoadShadedAffineContourROM so R6==0
+; descriptor/raw/stream faces never fill extra cache lines before branching.
+; Preserve R11 from the RAM gate. R6 survives a checked stream STOP.
+TextureLookupAffineWorldCoordinatesROM:
+        lm      R0, (PACKET_SOURCE_INDEX)
+        add     R0
+        move    R1, R0
+        add     R0
+        add     R1
+        iwt     R4, #WORLD_FACES_ROM_ADDRESS+5
+        with    R4
+        add     R0
+        ibt     R0, #WORLD_FACES_ROM_BANK
+        romb
+        GSU_SET_ROM_BUFFER_ADDRESS R4
+        getb
+        swap
+        rol
+        rol
+        rol
+  .ifdef PLAYABLE_WORLD_AFFINE_UV_VARIANTS_CODE
+        rol
   .endif
+  .ifdef PLAYABLE_WORLD_AFFINE_UV_VARIANTS_CODE
+        and     #7
+        lsr
+        bcc     :+
+        nop
+        add     #4
+:
+  .else
+        and     #3
+  .endif
+        move    R6, R0
+        bne     TextureLoadShadedAffineContourROM
+        nop
+TextureAffineUseCoordinateStream:
+  .ifdef PLAYABLE_WORLD_AFFINE_UV_DESCRIPTOR_CODE
+        .assert BSP_WORLD_MAX_FACE_VERTICES <= $1F, error, "Affine descriptor overlaps world face count"
+        ; Low descriptor bits live above the count, high bits above flat color.
+        ; R4 still holds the address of this face's flags.
+        with    R4
+        sub     #3
+        GSU_SET_ROM_BUFFER_ADDRESS R4
+        BSP_ROM_LOAD_BYTE R1
+        from    R1
+        lsr
+        lsr
+        lsr
+        lsr
+        lsr
+        move    R1, R0
+        getb
+        ibt     R2, #$F0
+        and     R2
+        lsr
+        or      R1
+        beq     TextureAffineUseCheckedStream
+        nop
+  .ifdef WORLD_RAW_CONTOUR_DIRECTORY_BANK
+        ibt     R1, #WORLD_RAW_CONTOUR_MARKER
+        cmp     R1
+        bne     TextureAffineDescriptorBiases
+        nop
+        GSU_ABSOLUTE_GOTO TextureLookupRawContourROM
+TextureAffineDescriptorBiases:
+  .endif
+
+        ; One mode byte and two bias words. Jump directly into the cached
+        ; descriptor contour kernel (R13 already holds TransformDone).
+        move    R1, R0
+        add     R0
+        add     R0
+        add     R1
+        iwt     R4, #.loword(WORLD_AFFINE_DESCRIPTOR_ROM_ADDRESS-5)
+        with    R4
+        add     R0
+        ibt     R0, #WORLD_AFFINE_DESCRIPTOR_ROM_BANK
+        romb
+        GSU_SET_ROM_BUFFER_ADDRESS R4
+        BSP_ROM_LOAD_BYTE R6
+        BSP_ROM_LOAD_WORD R1
+        BSP_ROM_LOAD_WORD R2
+        sm      (TEXTURE_CUR_S), R1
+        sm      (TEXTURE_CUR_T), R2
+        GSU_ABSOLUTE_GOTO TextureLoadShadedDescriptorContourROM
+TextureAffineUseCheckedStream:
+  .endif
+        ibt     R12, #$70
+        iwt     R0, #.loword(TextureBeginCoordinateStream)
+        from    R0
+        ljmp    R12
+        nop
+
+GSU_CACHE_KERNEL_BEGIN TextureLoadShadedAffineContourROM
         iwt     R12, #.loword(TextureAffineReadXY)
         dec     R6
         beq     TextureAffineContourSetup
@@ -327,9 +292,9 @@ TextureAffineContourSetup:
         TEXTURE_AFFINE_CONTOUR_LOOP TextureLoadShadedAffineVertex, TextureAffineContourWriteCoordinates
 
 TextureAffineReadXY:
-        TEX_READ_AFFINE_UV 2, 4, WORLD_AFFINE_UV_S_X, WORLD_AFFINE_UV_T_Y
+        TEX_READ_AFFINE_UV 2, 4, WORLD_AFFINE_UV_S_X, WORLD_AFFINE_UV_T_Y, , , 1
 TextureAffineReadXZ:
-        TEX_READ_AFFINE_UV 2, 6, WORLD_AFFINE_UV_S_X, WORLD_AFFINE_UV_T_Z
+        TEX_READ_AFFINE_UV 2, 6, WORLD_AFFINE_UV_S_X, WORLD_AFFINE_UV_T_Z, , , 1
 TextureAffineReadYZ:
         TEX_READ_AFFINE_UV 4, 6, WORLD_AFFINE_UV_S_Y, WORLD_AFFINE_UV_T_Z
   .ifdef PLAYABLE_WORLD_AFFINE_UV_VARIANTS_CODE
@@ -377,9 +342,9 @@ GSU_CACHE_KERNEL_BEGIN TextureLoadShadedDescriptorContourROM
 TextureDescriptorContourSetup:
         TEXTURE_AFFINE_CONTOUR_LOOP TextureLoadShadedDescriptorVertex, TextureDescriptorContourWriteCoordinates
 TextureDescriptorReadXY:
-        TEX_READ_AFFINE_UV 2, 4, 0, 0, 1, 0
+        TEX_READ_AFFINE_UV 2, 4, 0, 0, 1, 0, 1
 TextureDescriptorReadXZ:
-        TEX_READ_AFFINE_UV 2, 6, 0, 0, 1, 0
+        TEX_READ_AFFINE_UV 2, 6, 0, 0, 1, 0, 1
 TextureDescriptorReadYZ:
         TEX_READ_AFFINE_UV 4, 6, 0, 0, 1, 0
 TextureDescriptorReadSwappedXY:
@@ -390,6 +355,7 @@ TextureDescriptorReadSwappedYZ:
         TEX_READ_AFFINE_UV 4, 6, 0, 0, 1, 1
 GSU_CACHE_KERNEL_END TextureLoadShadedDescriptorContourROM
 
+  .ifdef WORLD_RAW_CONTOUR_DIRECTORY_BANK
 ; Bucket (face XOR (face >> 6)) & 63. Within that bucket, the upper
 ; face bits uniquely identify its offset. R6 is still zero, so the
 ; normal sequential contour kernel consumes the selected ROM bytes.
@@ -440,9 +406,11 @@ TextureRawContourFound:
         with    R4
         add     R0
         GSU_SET_ROM_BUFFER_ADDRESS R4
+        ibt     R12, #$70
         from    R11
         ljmp    R12
         nop
+  .endif
   .endif
 .assert .bankbyte(TextureLookupAffineWorldCoordinatesROM) = ($80+BSP_GSU_ROM3_BANK), lderror, "Affine coordinates left ROM3"
 .assert .bankbyte(*-1) = ($80+BSP_GSU_ROM3_BANK), lderror, "Affine coordinates cross ROM3"

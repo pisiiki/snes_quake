@@ -1,55 +1,135 @@
 
-GSU_CACHE_KERNEL_BEGIN PacketAdmissionCopyLoop
-PacketAdmissionCopyLoopCached:
-  .if BSP_RENDER_SCALE = 2
-        iwt     R11, #PacketAdmissionIndexReady
-        BSP_PACKET_DECODE_WORLD_INDEX
-  .else
-        jal     PacketLoadWorldIndex
-  .endif
-PacketAdmissionIndexReady:
+GSU_CACHE_KERNEL_BEGIN PacketAdmissionCapacityReady
+.if PACKET_BATCH_SELECTOR
+        GSU_ABSOLUTE_GOTO PacketAdmissionFromCount
+PacketBatchAdmitNext:
+        cache
+.assert (PacketBatchAdmitNext - PacketAdmissionCapacityReady) < GSU_CACHE_LINE_BYTES, error, "PacketBatchAdmitNext left PacketAdmissionCapacityReady cache line"
+        lm      R10, (PACKET_BATCH_READ_PTR)
+        lm      R1, (PACKET_ADMIT_WRITE_PTR)
+        from    R10
+        cmp     R1
+        beq     PacketBatchAdmitDone
         nop
-        lm      R0, (PACKET_SOURCE_INDEX)
-        with    R0
+        movew   R0, (R10)
+        sm      (PACKET_FACE_ID), R0
+        inc     R10
+        inc     R10
+        movew   R5, (R10)
+        inc     R10
+        inc     R10
+        movew   R12, (R10)
+        inc     R10
+        inc     R10
+        sm      (PACKET_BATCH_READ_PTR), R10
+        lm      R0, (PACKET_FACE_COUNT)
+        iwt     R1, #PACKET_FACE_CAPACITY
+        cmp     R1
+        bcs     PacketBatchAdmitSlowCap
+        nop
+        lm      R0, (PACKET_VERTEX_COUNT)
+        iwt     R2, #PACKET_VERTEX_CAPACITY-BSP_WORLD_MAX_FACE_VERTICES+1
+        cmp     R2
+        bcs     PacketBatchAdmitSlowCap
+        nop
+        lm      R0, (PACKET_INDEX_COUNT)
+        iwt     R2, #PACKET_INDEX_CAPACITY-BSP_WORLD_MAX_FACE_VERTICES+1
+        cmp     R2
+        bcs     PacketBatchAdmitSlowCap
+        nop
+        sm      (PACKET_FACE_VERTICES), R12
+        bra     PacketAdmissionFastEntry
+        nop
+PacketBatchAdmitDone:
+        GSU_ABSOLUTE_GOTO PacketBatchCheckResume
+PacketBatchAdmitSlowCap:
+        sm      (PACKET_FACE_FIRST), R5
+        sm      (PACKET_FACE_VERTICES), R12
+        GSU_ABSOLUTE_GOTO PacketAdmissionBeginBody
+.endif
+.include "quake/PacketAdmissionCapacityEntry.i"
+PacketAdmissionIndexReady:
         add     R0
         iwt     R4, #WORLD_VERTEX_REMAP
         with    R4
         add     R0
         movew   R1, (R4)
+.if PACKET_SELECTOR_FAN_CACHE && .defined(PLAYABLE_MAP_ID)
+        ; High-byte-only clear sets UNSEEN to $FFxx (>= $E000); all valid entries are <= $C000.
+        iwt     R2, #$E000
+        with    R1
+        cmp     R2
+        bcc     PacketAdmissionProjectionReady
+        nop
+.else
         iwt     R2, #PACKET_REMAP_UNSEEN
         with    R1
         cmp     R2
         bne     PacketAdmissionProjectionReady
         nop
-        ; A fan can admit a face before projecting its last vertices. The
-        ; fresh projector returns the tagged cached or transient entry in R1.
+.endif
 PacketAdmissionProjectTail:
+.ifdef PLAYABLE_MAP_ID
+        sm      (PACKET_INDEX_CURSOR), R5
+        sm      (PACKET_INDEX_POINTER), R9
+        sm      (PACKET_FAN_ORDINAL), R12
         jal     PacketProjectWorldVertex
+        move    R4, R13
+        lm      R5, (PACKET_INDEX_CURSOR)
+        lm      R9, (PACKET_INDEX_POINTER)
+        lm      R12, (PACKET_FAN_ORDINAL)
+        bra     PacketAdmissionCopyNew
         nop
+.else
+        jal     PacketProjectWorldVertex
         bra     PacketAdmissionCopyNew
         nop
         .res $12 - (* - PacketAdmissionProjectTail), $01
+.endif
 PacketAdmissionProjectionReady:
+.ifdef PLAYABLE_MAP_ID
+        from    R1
+        add     R1
+        bcs     PacketAdmissionCopyNew
+        nop
+        bmi     PacketAdmissionCopyNew
+        nop
+PacketAdmissionEmitReusedIndex:
+        movew   (R9), R1
+        inc     R9
+        inc     R9
+        dec     R12
+        beq     PacketAdmissionCopyDone
+        inc     R5
+        ; Reused vertices never touch ROMB or R14; stay on the index stream
+        ; unless R14 wrapped from $FFFF to $0000 across the $4000 bank split.
+        moves   R0, R14
+        bmi     PacketAdmissionReadNextIndexHi
+        getb
+        bra     PacketAdmissionCopyLoopCached
+        nop
+PacketAdmissionCopyDone:
+        lm      R0, (PACKET_INDEX_COUNT)
+        lm      R1, (PACKET_FACE_VERTICES)
+        sm      (PACKET_INDEX_POINTER), R9
+        add     R1
+        sm      (PACKET_INDEX_COUNT), R0
+        GSU_ABSOLUTE_GOTO PacketAdmissionFinishBody
+PacketAdmissionCopyNew:
+        move    R8, R1
+.else
         move    R3, R1
         iwt     R2, #PACKET_REMAP_STATE_MASK
         with    R3
         and     R2
-        moves   R3, R3
         bne     PacketAdmissionCopyNew
         nop
         sm      (PACKET_LOCAL_VERTEX), R1
         GSU_ABSOLUTE_GOTO PacketAdmissionEmitIndex
 PacketAdmissionCopyNew:
-        sm      (PACKET_CACHE_ENTRY), R1
+        move    R8, R1
         GSU_ABSOLUTE_GOTO PacketAdmissionCopyNewVertex
 
-; Convert one tagged projection-cache entry into an accepted packet vertex.
-; The compact Q2 world record is retained for the cold sub-world near clipper;
-; ordinary rendering consumes the already-computed projected/state arrays.
-; The public index reader owns CBR=$C910. Put the per-index tail
-; before the less frequent new-vertex body so both the reader and
-; common tail fit its unchanged512-byte window. Every block keeps
-; the same operations, branches and unconditional exit.
 PacketAdmissionEmitIndex:
         lm      R1, (PACKET_LOCAL_VERTEX)
         lm      R10, (PACKET_INDEX_POINTER)
@@ -60,7 +140,6 @@ PacketAdmissionEmitIndex:
         lm      R0, (PACKET_INDEX_COUNT)
         inc     R0
         sm      (PACKET_INDEX_COUNT), R0
-
         lm      R0, (PACKET_INDEX_CURSOR)
         inc     R0
         sm      (PACKET_INDEX_CURSOR), R0
@@ -68,33 +147,37 @@ PacketAdmissionEmitIndex:
         inc     R0
         sm      (PACKET_FAN_ORDINAL), R0
         lm      R1, (PACKET_FACE_VERTICES)
-        with    R0
         cmp     R1
         beq     PacketAdmissionCopyDone
         nop
         GSU_ABSOLUTE_GOTO PacketAdmissionCopyLoopCached
 PacketAdmissionCopyDone:
-        GSU_ABSOLUTE_GOTO PacketAdmissionFinish
+        GSU_ABSOLUTE_GOTO PacketAdmissionFinishBody
+.endif
 PacketAdmissionCopyNewVertex:
         lm      R1, (PACKET_VERTEX_COUNT)
+.ifdef PLAYABLE_MAP_ID
+        movew   (R4), R1
+.else
         sm      (PACKET_LOCAL_VERTEX), R1
         lm      R0, (PACKET_SOURCE_INDEX)
-        with    R0
         add     R0
         iwt     R4, #WORLD_VERTEX_REMAP
         with    R4
         add     R0
         movew   (R4), R1
+.endif
 
-        ; Copy cached x/y into the packet-local projection array.
-        lm      R3, (PACKET_CACHE_ENTRY)
-        iwt     R2, #PACKET_REMAP_SLOT_MASK
-        with    R3
-        and     R2
-        move    R0, R3
-        with    R0
-        add     R0
-        with    R0
+        ; Copy cached x/y into the packet-local projection array. R8 holds the
+        ; tagged entry and R1 holds PACKET_LOCAL_VERTEX through the finish.
+.ifdef PLAYABLE_MAP_ID
+        ; Direct-tagged behind-near ($8000/$8001) and far ($C000) entries carry
+        ; their exact projection state inline without using PROJECTION_CACHE.
+        ; 2*R8 puts bit 15 in C and bit 14 in N; 4*R8 mod 65536 == 4*(R8 & $3FFF).
+        from    R8
+        add     R8
+        bcs     PacketAdmissionNonValid
+        nop
         add     R0
         iwt     R10, #PROJECTION_CACHE
         with    R10
@@ -103,10 +186,93 @@ PacketAdmissionCopyNewVertex:
         inc     R10
         inc     R10
         movew   R7, (R10)
-        lm      R0, (PACKET_LOCAL_VERTEX)
-        with    R0
+        move    R0, #PACKET_PROJECTION_VALID
+PacketAdmissionStateReady:
+        ; Interleave the 4 ROM vertex byte loads with VALID/PROJECTED/VERTICES
+        ; RAM stores to hide the 5-cycle SuperFX ROM buffer fetch latency.
+        move    R8, R0
+        move    R0, #WORLD_VERTICES_ROM_BANK
+        romb
+        iwt     R0, #WORLD_VERTEX_REMAP
+        from    R4
+        sub     R0                       ; 2v
+        add     R0                       ; 4v
+        iwt     R4, #WORLD_VERTICES_ROM_ADDRESS
+        to      R14                      ; gsu-lint: allow-r14-rom-buffer
+        add     R4
+        iwt     R10, #VALID
+        with    R10
+        add     R1
+        moveb   (R10), R8
+        from    R1
+        add     R1
+        to      R2
+        add     R0                       ; 4 * local_vertex
+        iwt     R10, #PROJECTED
+        with    R10
+        add     R2
+        getb
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        movew   (R10), R6
+        inc     R10
+        inc     R10
+        getbh
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        movew   (R10), R7
+        iwt     R10, #VERTICES
+        with    R10
+        add     R2
+        movew   (R10), R0
+        getb
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        inc     R10
+        inc     R10
+        movew   (R9), R1
+        inc     R9
+        inc     R9
+        move    R8, R1
+        inc     R8
+        sm      (PACKET_VERTEX_COUNT), R8
+        getbh
+        movew   (R10), R0
+        dec     R12
+        bne     PacketAdmissionNewNext
+        inc     R5
+        GSU_ABSOLUTE_GOTO PacketAdmissionCopyDone
+PacketAdmissionNewNext:
+        GSU_ABSOLUTE_GOTO PacketAdmissionCopyLoopCached
+PacketAdmissionNonValid:
+        bmi     PacketAdmissionStateFar
+        nop
+        from    R8
+        to      R6
+        and     #1
+        ibt     R7, #0
+        move    R0, #PACKET_PROJECTION_BEHIND
+        bra     PacketAdmissionStateReady
+        nop
+PacketAdmissionStateFar:
+        ibt     R6, #0
+        ibt     R7, #0
+        bra     PacketAdmissionStateReady
+        sub     R0
+.else
+        iwt     R2, #PACKET_REMAP_SLOT_MASK
+        from    R8
+        to      R3
+        and     R2
+        from    R3
+        add     R3
         add     R0
-        with    R0
+        iwt     R10, #PROJECTION_CACHE
+        with    R10
+        add     R0
+        movew   R6, (R10)
+        inc     R10
+        inc     R10
+        movew   R7, (R10)
+        from    R1
+        add     R1
         add     R0
         iwt     R10, #PROJECTED
         with    R10
@@ -118,9 +284,9 @@ PacketAdmissionCopyNewVertex:
 
         ; Store 0=far/unprojectable, 1=projectable, 2=behind-near. Renderer
         ; validity accepts only state 1; state 2 selects precise near clipping.
-        lm      R3, (PACKET_CACHE_ENTRY)
         iwt     R2, #PACKET_REMAP_STATE_MASK
-        with    R3
+        from    R8
+        to      R3
         and     R2
         iwt     R2, #PACKET_REMAP_PROJECTABLE
         with    R3
@@ -142,22 +308,20 @@ PacketAdmissionStateValid:
 PacketAdmissionStateBehind:
         move    R0, #PACKET_PROJECTION_BEHIND
 PacketAdmissionStateReady:
-        lm      R1, (PACKET_LOCAL_VERTEX)
         iwt     R10, #VALID
         with    R10
         add     R1
         moveb   (R10), R0
+.endif
 
+.ifndef PLAYABLE_MAP_ID
         ; Copy the first occurrence's compact <bbbB> Q2 source record.
         lm      R0, (PACKET_SOURCE_INDEX)
-        move    R2, R0
-        with    R2
-        add     R2                       ; 2v
-        with    R2
-        add     R2                       ; 4v
+        add     R0                       ; 2v
+        add     R0                       ; 4v
         iwt     R4, #WORLD_VERTICES_ROM_ADDRESS
         with    R4
-        add     R2
+        add     R0
         move    R0, #WORLD_VERTICES_ROM_BANK
         romb
         GSU_SET_ROM_BUFFER_ADDRESS R4
@@ -175,33 +339,33 @@ PacketAdmissionStateReady:
         moveb   (R10), R0
         inc     R10
         sm      (PACKET_VERTEX_POINTER), R10
-        lm      R1, (PACKET_VERTEX_COUNT)
         inc     R1
         sm      (PACKET_VERTEX_COUNT), R1
         GSU_ABSOLUTE_GOTO PacketAdmissionEmitIndex
+.endif
 
-GSU_CACHE_KERNEL_END PacketAdmissionCopyLoop
+GSU_CACHE_KERNEL_END PacketAdmissionCapacityReady
 
 ; R1 is the bit index. Return an unsigned byte mask in R2.
 .macro PACKET_LOAD_BIT_MASK
         iwt     R2, #GSU_PACKET_BIT_MASK_OFFSET
         with    R1
         add     R2
-        move    R2, #0
         moveb   R2, (R1)
 .endmacro
 
+.if PACKET_BATCH_SELECTOR
+PacketAdmissionFinish:
+.else
 GSU_CACHE_KERNEL_BEGIN PacketAdmissionFinish
+.endif
+PacketAdmissionFinishBody:
         ; Set the accepted world-face bit without modifying the retained PVS.
         lm      R0, (PACKET_FACE_ID)
-        move    R1, R0
-        with    R1
+        to      R1
         and     #7
-        with    R0
         lsr
-        with    R0
         lsr
-        with    R0
         lsr
         iwt     R10, #SELECTED_FACE_BITS
         with    R10
@@ -222,40 +386,39 @@ PacketAdmissionMaskLoop:
         nop
 .endif
 PacketAdmissionMaskReady:
-        move    R0, #0
         moveb   R0, (R10)
-        with    R0
         or      R2
         moveb   (R10), R0
+.if !PACKET_BATCH_SELECTOR
         GSU_ABSOLUTE_GOTO PacketMarkPainterAncestorsBody
 .if BSP_QUAKEC_GAMEPLAY
         ; Keep the original cache kernel extent for standalone manifests.
         .res $0D - (PacketAdmissionMaskReady - PacketAdmissionMaskRead), $01
 .endif
 GSU_CACHE_KERNEL_END PacketAdmissionFinish
+.endif
 
 ; Mark the accepted face's owning node and its ancestors. The generated parent
 ; table uses $ffff only for the root and unreachable submodel nodes; stopping at
 ; an already-marked ancestor makes total work proportional to the induced tree.
+.if PACKET_BATCH_SELECTOR
+PacketMarkPainterAncestors:
+.else
 GSU_CACHE_KERNEL_BEGIN PacketMarkPainterAncestors
+.endif
 PacketMarkPainterAncestorsBody:
         PACKET_LOAD_FACE_OWNER
 
 PacketMarkPainterNode:
         move    R0, R3
-        move    R1, R0
-        with    R1
+        to      R1
         and     #7
-        with    R0
         lsr
-        with    R0
         lsr
-        with    R0
         lsr
         iwt     R10, #PAINTER_NODE_BITS
         with    R10
         add     R0
-        move    R0, #0
         moveb   R0, (R10)
         move    R4, R0
 .if BSP_QUAKEC_GAMEPLAY
@@ -274,7 +437,6 @@ PacketMarkPainterMaskLoop:
         nop
 .endif
 PacketMarkPainterMaskReady:
-        with    R0
         and     R2
         bne     PacketMarkPainterDone
         nop
@@ -286,7 +448,6 @@ PacketMarkPainterMaskReady:
         nop
 
         move    R0, R3
-        with    R0
         add     R0
         iwt     R4, #WORLD_NODE_PARENTS_ROM_ADDRESS
         with    R4
@@ -310,12 +471,22 @@ PacketMarkPainterDone:
         lm      R0, (PACKET_FACE_COUNT)
         inc     R0
         sm      (PACKET_FACE_COUNT), R0
-        GSU_ABSOLUTE_GOTO PacketScanNextBit
+.if PACKET_BATCH_SELECTOR
+        GSU_ABSOLUTE_GOTO PacketBatchAdmitNext
+.assert * - PacketAdmissionCapacityReady <= GSU_CACHE_BYTES, error, "Admission capacity + copy + finish + painter exceeds one cache window"
+PacketAdmissionFromCount:
+        lm      R5, (PACKET_FACE_FIRST)
+        lm      R12, (PACKET_FACE_VERTICES)
+        GSU_ABSOLUTE_GOTO PacketAdmissionFastEntry
+.else
+        GSU_ABSOLUTE_GOTO PacketScanNextBitReturn
 .if BSP_QUAKEC_GAMEPLAY
         ; Keep the original cache kernel extent for standalone manifests.
         .res $0D - (PacketMarkPainterMaskReady - PacketMarkPainterMaskRead), $01
 .endif
 GSU_CACHE_KERNEL_END PacketMarkPainterAncestors
+.assert * - PacketAdmissionCapacityReady <= GSU_CACHE_BYTES, error, "Admission capacity + copy + finish + painter exceeds one cache window"
+.endif
 
 ; Admission no longer needs the world-vertex remap.  Reuse its first 10 KiB
 ; as an exact world-face -> packet-first-index map so painter emission stays
@@ -324,9 +495,8 @@ GSU_CACHE_KERNEL_BEGIN PacketBuildFaceLookup
         iwt     R10, #PACKET_SIDECARS
         lm      R12, (PACKET_FACE_COUNT)
         moves   R12, R12
-        bne     PacketBuildFaceLookupLoop
+        beq     PacketPainterBeginBody
         nop
-        GSU_ABSOLUTE_GOTO PacketPainterBegin
 PacketBuildFaceLookupLoop:
         movew   R0, (R10)               ; World face ID.
         inc     R10
@@ -334,7 +504,6 @@ PacketBuildFaceLookupLoop:
         movew   R1, (R10)               ; Packet-local first index.
         inc     R10
         inc     R10
-        with    R0
         add     R0
         iwt     R4, #WORLD_VERTEX_REMAP
         with    R4
@@ -343,62 +512,7 @@ PacketBuildFaceLookupLoop:
         dec     R12
         bne     PacketBuildFaceLookupLoop
         nop
-        GSU_ABSOLUTE_GOTO PacketPainterBegin
-GSU_CACHE_KERNEL_END PacketBuildFaceLookup
-
-; Load the packed 10-byte world node named by PACKET_PAINTER_NODE.
-GSU_CACHE_KERNEL_BEGIN PacketLoadPainterNode
-PacketLoadPainterNodeBody:
-        lm      R0, (PACKET_PAINTER_NODE)
-        move    R1, R0
-        with    R1
-        add     R1                       ; 2n
-        move    R2, R1
-        with    R1
-        add     R1                       ; 4n
-        with    R1
-        add     R1                       ; 8n
-        with    R1
-        add     R2                       ; 10n
-        iwt     R4, #WORLD_NODES_ROM_ADDRESS
-        with    R4
-        add     R1
-        move    R0, #WORLD_NODES_ROM_BANK
-        romb
-        GSU_SET_ROM_BUFFER_ADDRESS R4
-.ifdef PLAYABLE_AXIAL_NODE_RECORDS
-        BSP_ROM_LOAD_WORD R2
-        sm      (PACKET_NODE_PLANE), R2
-.else
-        BSP_ROM_LOAD_WORD R0
-        sm      (PACKET_NODE_PLANE), R0
-.endif
-        BSP_ROM_LOAD_WORD R0
-        sm      (PACKET_NODE_FRONT), R0
-        BSP_ROM_LOAD_WORD R0
-        sm      (PACKET_NODE_BACK), R0
-        BSP_ROM_LOAD_WORD R0
-        sm      (PACKET_PAINTER_FACE), R0
-        BSP_ROM_LOAD_WORD R1
-.ifdef PLAYABLE_AXIAL_NODE_RECORDS
-        iwt     R3, #$C000
-        with    R2
-        and     R3
-        beq     PacketPainterNodeCountReady
-        nop
-        ibt     R3, #31
-        with    R1
-        and     R3
-PacketPainterNodeCountReady:
-.endif
-        with    R1
-        add     R0
-        sm      (PACKET_PAINTER_FACE_END), R1
-        ret
-        nop
-GSU_CACHE_KERNEL_END PacketLoadPainterNode
-
-GSU_CACHE_KERNEL_BEGIN PacketPainterBegin
+PacketPainterBegin:
 PacketPainterBeginBody:
         iwt     R0, #FACES
         sm      (PACKET_FACE_OUTPUT), R0
@@ -414,473 +528,20 @@ PacketPainterBeginBody:
         sm      (PACKET_PAINTER_SP), R10
         move    R0, #0
         sm      (PACKET_EMITTED_COUNT), R0
-        GSU_ABSOLUTE_GOTO PacketPainterNextFrameBody
-GSU_CACHE_KERNEL_END PacketPainterBegin
+        GSU_ABSOLUTE_GOTO PacketPainterNextFrame
+GSU_CACHE_KERNEL_END PacketBuildFaceLookup
 
-GSU_CACHE_KERNEL_BEGIN PacketPainterNextFrame
-PacketPainterNextFrameBody:
-        lm      R10, (PACKET_PAINTER_SP)
-        iwt     R0, #PACKET_PAINTER_STACK
-        move    R1, R10
-        with    R1
-        cmp     R0
-        beq     PacketPainterDone
-        nop
-        dec     R10
-        dec     R10
-        movew   R0, (R10)
-        sm      (PACKET_PAINTER_SP), R10
-        moves   R0, R0
-        bmi     PacketPainterNextFrameBody
-        nop                              ; Negative child encodes a leaf.
-        iwt     R2, #$4000
-        move    R1, R0
-        with    R1
-        and     R2
-        bne     PacketPainterEmitPhase
-        nop
-        sm      (PACKET_PAINTER_NODE), R0
+; Keep the entire BSP painter traversal (frame pop, 10-byte world-node ROM
+; load, plane-side visit, and face-bitset emission) in one <= 512-byte cache
+; window primed once per frame by PacketPainterBegin.
+.include "quake/PacketPainterTraversal.i"
 
-        ; Reject inactive child subtrees before loading their node or plane.
-        move    R3, R0
-        move    R1, R0
-        with    R1
-        and     #7
-        with    R0
-        lsr
-        with    R0
-        lsr
-        with    R0
-        lsr
-        iwt     R10, #PAINTER_NODE_BITS
-        with    R10
-        add     R0
-        move    R0, #0
-        moveb   R0, (R10)
-.if BSP_QUAKEC_GAMEPLAY
-PacketPainterNodeMaskRead:
-        PACKET_LOAD_BIT_MASK
-.else
-        move    R2, #1
-PacketPainterNodeMaskLoop:
-        moves   R1, R1
-        beq     PacketPainterNodeMaskReady
-        nop
-        with    R2
-        add     R2
-        dec     R1
-        bra     PacketPainterNodeMaskLoop
-        nop
-.endif
-PacketPainterNodeMaskReady:
-        with    R0
-        and     R2
-        beq     PacketPainterNextFrameBody
-        nop
-        move    R0, R3
-        sm      (PACKET_PAINTER_NODE), R0
-        GSU_ABSOLUTE_GOTO PacketPainterVisitNodeBody
-PacketPainterEmitPhase:
-        iwt     R2, #$3FFF
-        with    R0
-        and     R2
-        sm      (PACKET_PAINTER_NODE), R0
-        ; The visit phase placed this node's face range immediately below its
-        ; emit token, avoiding a second 10-byte world-node ROM load.
-        dec     R10
-        dec     R10
-        movew   R1, (R10)
-        sm      (PACKET_PAINTER_FACE_END), R1
-        dec     R10
-        dec     R10
-        movew   R1, (R10)
-        sm      (PACKET_PAINTER_FACE), R1
-        sm      (PACKET_PAINTER_SP), R10
-        GSU_ABSOLUTE_GOTO PacketPainterEmitNodeBody
-PacketPainterDone:
-        GSU_ABSOLUTE_GOTO PacketFinalizeBody
-.if BSP_QUAKEC_GAMEPLAY
-        ; Keep the original cache kernel extent for standalone manifests.
-        .res $0D - (PacketPainterNodeMaskReady - PacketPainterNodeMaskRead), $01
-.endif
-GSU_CACHE_KERNEL_END PacketPainterNextFrame
-
-; Push near, face start/end, emit-phase, far. LIFO processing therefore matches
-; the oracle's recursive far/node/near traversal while carrying the node face
-; range into the emit phase without another ROM read.
-GSU_CACHE_KERNEL_BEGIN PacketPainterVisitNode
-PacketPainterVisitNodeBody:
-        jal     PacketLoadPainterNodeBody
-        nop
-        lm      R0, (PACKET_NODE_PLANE)
-.ifdef PLAYABLE_AXIAL_NODE_RECORDS
-        jal     PlayableCameraNodePlaneSide
-        nop
-.else
-        move    R1, R0
-        with    R1
-        add     R1                       ; 2p
-        with    R1
-        add     R1                       ; 4p
-        with    R1
-        add     R0                       ; 5p
-        iwt     R4, #WORLD_PLANES_ROM_ADDRESS
-        with    R4
-        add     R1
-        move    R0, #WORLD_PLANES_ROM_BANK
-        romb
-        GSU_SET_ROM_BUFFER_ADDRESS R4
-        BSP_ROM_LOAD_SIGNED_BYTE R7
-        BSP_ROM_LOAD_SIGNED_BYTE R8
-        BSP_ROM_LOAD_SIGNED_BYTE R9
-        BSP_ROM_LOAD_WORD R10
-.if BSP_QUAKEC_GAMEPLAY
-        jal     PlayableCameraPlaneSide
-        nop
-.else
-        lm      R0, (PACKET_CAMERA_X)
-        move    R6, R0
-        with    R6
-        mult    R7
-        lm      R0, (PACKET_CAMERA_Y)
-        move    R1, R0
-        with    R1
-        mult    R8
-        with    R6
-        add     R1
-        lm      R0, (PACKET_CAMERA_Z)
-        move    R1, R0
-        with    R1
-        mult    R9
-        with    R6
-        add     R1
-        with    R6
-        sub     R10
-.endif
-.endif
-        bmi     PacketPainterCameraBack
-        nop
-        lm      R7, (PACKET_NODE_FRONT)  ; near
-        lm      R8, (PACKET_NODE_BACK)   ; far
-        bra     PacketPainterChildrenReady
-        nop
-.ifdef PLAYABLE_AXIAL_NODE_RECORDS
-        .res $41 - (* - PacketPainterVisitNodeBody), $01
-.endif
-PacketPainterCameraBack:
-        lm      R7, (PACKET_NODE_BACK)   ; near
-        lm      R8, (PACKET_NODE_FRONT)  ; far
-PacketPainterChildrenReady:
-        lm      R10, (PACKET_PAINTER_SP)
-        movew   (R10), R7                ; near: processed last
-        inc     R10
-        inc     R10
-        lm      R0, (PACKET_PAINTER_FACE)
-        movew   (R10), R0
-        inc     R10
-        inc     R10
-        lm      R0, (PACKET_PAINTER_FACE_END)
-        movew   (R10), R0
-        inc     R10
-        inc     R10
-        lm      R0, (PACKET_PAINTER_NODE)
-        iwt     R1, #$4000
-        with    R0
-        or      R1
-        movew   (R10), R0                ; emit this node after far subtree
-        inc     R10
-        inc     R10
-        movew   (R10), R8                ; far: processed next
-        inc     R10
-        inc     R10
-        sm      (PACKET_PAINTER_SP), R10
-        iwt     R0, #PACKET_PAINTER_STACK_END+1
-        move    R1, R10
-        with    R1
-        cmp     R0
-        bcs     PacketPainterStackError
-        nop
-        GSU_ABSOLUTE_GOTO PacketPainterNextFrameBody
-PacketPainterStackError:
-        move    R0, #1
-        sm      (GSU_TELEMETRY_ERROR), R0
-        GSU_ABSOLUTE_GOTO PacketFinalizeBody
-GSU_CACHE_KERNEL_END PacketPainterVisitNode
-
-GSU_CACHE_KERNEL_BEGIN PacketPainterEmitNode
-PacketPainterEmitNodeBody:
-        lm      R0, (PACKET_PAINTER_FACE)
-        lm      R1, (PACKET_PAINTER_FACE_END)
-        with    R0
-        cmp     R1
-        beq     PacketPainterNodeDone
-        nop
-PacketPainterFaceLoop:
-        ; Test this source face in the accepted-face bitset.
-        lm      R3, (PACKET_PAINTER_FACE)
-        move    R0, R3
-        move    R1, R0
-        with    R1
-        and     #7
-        with    R0
-        lsr
-        with    R0
-        lsr
-        with    R0
-        lsr
-        iwt     R10, #SELECTED_FACE_BITS
-        with    R10
-        add     R0
-        move    R0, #0
-        moveb   R0, (R10)
-.if BSP_QUAKEC_GAMEPLAY
-PacketPainterTestRead:
-        PACKET_LOAD_BIT_MASK
-.else
-        move    R2, #1
-PacketPainterTestMask:
-        moves   R1, R1
-        beq     PacketPainterTestReady
-        nop
-        with    R2
-        add     R2
-        dec     R1
-        bra     PacketPainterTestMask
-        nop
-.endif
-PacketPainterTestReady:
-        with    R0
-        and     R2
-        beq     PacketPainterNextFace
-        nop
-        move    R0, R3
-        with    R0
-        add     R0
-        iwt     R10, #WORLD_VERTEX_REMAP
-        with    R10
-        add     R0
-        movew   R5, (R10)               ; Packet-local first index.
-        sm      (PACKET_SOURCE_INDEX), R3
-        sm      (PACKET_FACE_FIRST), R5
-        GSU_ABSOLUTE_GOTO PacketPainterCopyFaceBody
-PacketPainterNextFace:
-        lm      R0, (PACKET_PAINTER_FACE)
-        inc     R0
-        sm      (PACKET_PAINTER_FACE), R0
-        lm      R1, (PACKET_PAINTER_FACE_END)
-        with    R0
-        cmp     R1
-        bne     PacketPainterFaceLoop
-        nop
-PacketPainterNodeDone:
-        GSU_ABSOLUTE_GOTO PacketPainterNextFrameBody
-.if BSP_QUAKEC_GAMEPLAY
-        .res $0D - (PacketPainterTestReady - PacketPainterTestRead), $01
-.endif
-GSU_CACHE_KERNEL_END PacketPainterEmitNode
-
-; Five-byte packet records alternate first-index alignment. Store the canonical
-; adjacent little-endian bytes in the existing gap before the copy kernel, then
-; tail-jump back so the pinned kernel and every following entry remain fixed.
-StorePacketFaceFirstIndex:
-        moveb   (R10), R5
-        inc     R10
-        with    R5
-        hib
-        moveb   (R10), R5
-        inc     R10
-        GSU_ABSOLUTE_GOTO PacketPainterCopyFaceAfterFirstIndex
-
-GSU_CACHE_KERNEL_BEGIN PacketPainterCopyFace
-PacketPainterCopyFaceBody:
-        lm      R3, (PACKET_SOURCE_INDEX)
-        lm      R5, (PACKET_FACE_FIRST)
-        lm      R10, (PACKET_FACE_OUTPUT)
-        GSU_ABSOLUTE_GOTO StorePacketFaceFirstIndex
-PacketPainterCopyFaceAfterFirstIndex:
-        ; Source vertex count follows its unused world first-index word.
-        move    R1, R3
-        with    R1
-        add     R1
-        move    R2, R1
-        with    R1
-        add     R1
-        with    R1
-        add     R2
-        with    R1
-        add     #2
-        iwt     R4, #WORLD_FACES_ROM_ADDRESS
-        with    R4
-        add     R1
-        move    R0, #WORLD_FACES_ROM_BANK
-        romb
-        GSU_SET_ROM_BUFFER_ADDRESS R4
-        BSP_ROM_LOAD_BYTE R0
-  .ifdef PLAYABLE_WORLD_AFFINE_UV_DESCRIPTOR_CODE
-        ibt     R1, #$1F
-        and     R1
-  .endif
-        moveb   (R10), R0
-        inc     R10
-        sm      (PACKET_FACE_OUTPUT), R10
-
-PacketShadeFaceBody:
-        ; Load signed map-centered centroid xyz and packed family/base light.
-        lm      R3, (PACKET_SOURCE_INDEX)
-        move    R1, R3
-        with    R1
-        add     R1
-        with    R1
-        add     R1
-        iwt     R4, #WORLD_SHADING_ROM_ADDRESS
-        with    R4
-        add     R1
-        move    R0, #WORLD_SHADING_ROM_BANK
-        romb
-        GSU_SET_ROM_BUFFER_ADDRESS R4
-        BSP_ROM_LOAD_SIGNED_BYTE R5
-        BSP_ROM_LOAD_SIGNED_BYTE R6
-        BSP_ROM_LOAD_SIGNED_BYTE R7
-        BSP_ROM_LOAD_BYTE R11
-
-        BSP_ABS_CAMERA_DISTANCE R5, PACKET_CAMERA_X
-        BSP_ABS_CAMERA_DISTANCE R6, PACKET_CAMERA_Y
-        BSP_ABS_CAMERA_DISTANCE R7, PACKET_CAMERA_Z
-
-        ; Sum, maximum, and minimum recover the middle axis without sorting.
-        move    R9, R5
-        with    R9
-        add     R6
-        with    R9
-        add     R7
-        move    R8, R5
-        move    R0, R6
-        with    R0
-        sub     R8
-        bmi     PacketShadeMaxYReady
-        nop
-        move    R8, R6
-PacketShadeMaxYReady:
-        move    R0, R7
-        with    R0
-        sub     R8
-        bmi     PacketShadeMaxReady
-        nop
-        move    R8, R7
-PacketShadeMaxReady:
-        move    R4, R5
-        move    R0, R6
-        with    R0
-        sub     R4
-        bpl     PacketShadeMinYReady
-        nop
-        move    R4, R6
-PacketShadeMinYReady:
-        move    R0, R7
-        with    R0
-        sub     R4
-        bpl     PacketShadeMinReady
-        nop
-        move    R4, R7
-PacketShadeMinReady:
-        ; max + middle/2 + min/4, then clamp to the 128-byte bucket LUT.
-        with    R9
-        sub     R8
-        with    R9
-        sub     R4
-        with    R9
-        lsr
-        with    R4
-        lsr
-        with    R4
-        lsr
-        with    R8
-        add     R9
-        with    R8
-        add     R4
-        iwt     R0, #BSP_VIEW_WIDTH-1
-        move    R1, R8
-        with    R1
-        cmp     R0
-        bmi     PacketShadeDistanceReady
-        nop
-        move    R8, R0
-PacketShadeDistanceReady:
-        iwt     R4, #WORLD_SHADING_ROM_ADDRESS+BSP_WORLD_SHADING_DISTANCE_LUT_OFFSET
-        with    R4
-        add     R8
-        GSU_SET_ROM_BUFFER_ADDRESS R4
-        BSP_ROM_LOAD_BYTE R9
-
-        ; Lookup index = (family*9 + base light)*8 + distance bucket.
-        ; Each two-byte result is the packet's existing flat/checker pair.
-        move    R1, R11
-        with    R1
-        add     R1
-        with    R1
-        add     R1
-        with    R1
-        add     R1
-        with    R1
-        add     R1
-        move    R2, R9
-        with    R2
-        add     R2
-        with    R1
-        add     R2
-        iwt     R4, #WORLD_SHADING_ROM_ADDRESS+BSP_WORLD_SHADING_TABLE_OFFSET
-        with    R4
-        add     R1
-        GSU_SET_ROM_BUFFER_ADDRESS R4
-        lm      R10, (PACKET_FACE_OUTPUT)
-        BSP_ROM_LOAD_BYTE R0
-        moveb   (R10), R0
-        inc     R10
-        BSP_ROM_LOAD_BYTE R0
-        moveb   (R10), R0
-        inc     R10
-        sm      (PACKET_FACE_OUTPUT), R10
-
-PacketPainterCopyPlaneBody:
-        lm      R3, (PACKET_SOURCE_INDEX)
-        ; Copy its aligned five-byte oriented plane.
-        move    R1, R3
-        with    R1
-        add     R1
-        with    R1
-        add     R1
-        with    R1
-        add     R3
-        iwt     R4, #WORLD_FACE_PLANES_ROM_ADDRESS
-        with    R4
-        add     R1
-        move    R0, #WORLD_FACE_PLANES_ROM_BANK
-        romb
-        GSU_SET_ROM_BUFFER_ADDRESS R4
-        lm      R10, (PACKET_PLANE_OUTPUT)
-        .repeat 5
-                BSP_ROM_LOAD_BYTE R0
-                moveb   (R10), R0
-                inc     R10
-        .endrepeat
-        sm      (PACKET_PLANE_OUTPUT), R10
-        lm      R3, (PACKET_SOURCE_INDEX)
-        lm      R10, (PACKET_SOURCE_FACE_OUTPUT)
-        movew   (R10), R3
-        inc     R10
-        inc     R10
-        sm      (PACKET_SOURCE_FACE_OUTPUT), R10
-        lm      R0, (PACKET_EMITTED_COUNT)
-        inc     R0
-        sm      (PACKET_EMITTED_COUNT), R0
-        GSU_ABSOLUTE_GOTO PacketPainterNextFace
-GSU_CACHE_KERNEL_END PacketPainterCopyFace
+.include "quake/PacketPainterCopyFace.i"
 
 GSU_CACHE_KERNEL_BEGIN PacketFinalize
 PacketFinalizeBody:
         lm      R0, (PACKET_EMITTED_COUNT)
         lm      R1, (PACKET_FACE_COUNT)
-        with    R0
         cmp     R1
         beq     PacketFinalizeCounts
         nop
@@ -903,42 +564,34 @@ PacketFinalizeCounts:
 
         iwt     R1, #PACKET_GUARD_VALUE
         lm      R0, (PACKET_REMAP_GUARD)
-        with    R0
         cmp     R1
         bne     PacketGuardBad
         nop
         lm      R0, (PACKET_SELECTED_GUARD)
-        with    R0
         cmp     R1
         bne     PacketGuardBad
         nop
         lm      R0, (PACKET_SIDECAR_GUARD)
-        with    R0
         cmp     R1
         bne     PacketGuardBad
         nop
         lm      R0, (PACKET_VERTEX_GUARD)
-        with    R0
         cmp     R1
         bne     PacketGuardBad
         nop
         lm      R0, (PACKET_INDEX_GUARD)
-        with    R0
         cmp     R1
         bne     PacketGuardBad
         nop
         lm      R0, (PACKET_PLANE_GUARD)
-        with    R0
         cmp     R1
         bne     PacketGuardBad
         nop
         lm      R0, (PACKET_PAINTER_NODE_GUARD)
-        with    R0
         cmp     R1
         bne     PacketGuardBad
         nop
         lm      R0, (PACKET_PROJECTION_GUARD)
-        with    R0
         cmp     R1
         bne     PacketGuardBad
         nop
@@ -969,10 +622,8 @@ GSU_CACHE_KERNEL_END PacketFinalize
 ; uint16 result. R6 and R11 are scratch. This 14-byte helper occupies the
 ; alignment gap before GSU_Code, so pinned cache-kernel addresses do not move.
 LoadPacketFaceFirstIndex:
-        moveb   R0, (R10)
-        lob
+        moveb   R6, (R10)
         inc     R10
-        move    R6, R0
         moveb   R0, (R10)
         swap
         or      R6
@@ -988,7 +639,6 @@ GSU_CACHE_KERNEL_BEGIN GSU_Code
         iwt     R10, #COMMAND+5
         move    R0, #0
         moveb   R0, (R10)
-        with    R0
         sex
         beq     FlatColorMode
         nop
@@ -1045,8 +695,16 @@ GSU_CACHE_KERNEL_BEGIN GSU_TextureCode
         nop
 GSU_CACHE_KERNEL_END GSU_TextureCode
 
-; Preserve the qualified technique-4 overlay addresses while the retired
-; standalone shade kernel's former cache line remains intentionally vacant.
+.if .defined(PLAYABLE_E1M1_X3_WORLD_CLIP) && (BSP_RENDER_SCALE = 2)
+.include "quake/ViewDotArithmetic.i"
+ClipTransformQ2UpPitched:
+        BSP_VIEW_DOT_AXIS3 GSU_VIEW_MATRIX_UX, GSU_VIEW_MATRIX_UY, GSU_VIEW_MATRIX_UZ, CLIP_UP
+        GSU_ABSOLUTE_GOTO ClipTransformQ2DepthOnly
+.endif
+.ifdef VISIBILITY_STREAM_REMAP
+        .include "PacketRemapPages.sgs"
+.endif
+; Preserve the qualified technique-4 overlay addresses.
 .res $1170 - (* - GSU_SelectVisibility)
 
 ; Static BSP29 lightmap experiment. Q12 perspective edges and eight-pixel span
@@ -1092,7 +750,6 @@ TextureFaceLoop:
         move    R1, #0
         moveb   R1, (R10)
         sm      (CONVEX_FACE_VERTICES), R1
-        with    R0
         add     R0
         iwt     R10, #INDICES
         with    R10
@@ -1144,15 +801,20 @@ TextureFaceComposedMiss:
         add     R3
         move    R0, #WORLD_TEXTURE_AUX_ROM_BANK
         romb
+.ifdef BSP_WORLD_SLIPGATE_FRAME_0
+        link    #4
+        GSU_ABSOLUTE_GOTO LoadAnimatedStartWorldTextureId
+.else
         GSU_SET_ROM_BUFFER_ADDRESS R4
         BSP_ROM_LOAD_BYTE R0
+.endif
         sm      (TEXTURE_ID), R0
         iwt     R1, #$00FF
-        with    R0
         cmp     R1
         bne     TextureFaceTextureReady
         nop
         GSU_ABSOLUTE_GOTO TextureFaceAdvance
+        .res $123E - (* - GSU_SelectVisibility), $01 ; Unreachable; preserve TextureFaceProjectiveAlbedo ($12A7).
 TextureFaceTextureReady:
 
         ; Directory record: ROM bank, address, width, height, flags.
@@ -1173,26 +835,18 @@ TextureFaceTextureReady:
         sm      (TEXTURE_ROM_ADDRESS), R0
         BSP_ROM_LOAD_WORD R0
         sm      (TEXTURE_WIDTH), R0
-        with    R0
         add     R0
-        with    R0
         add     R0
-        with    R0
         add     R0
-        with    R0
         add     R0
         sm      (TEXTURE_WIDTH_Q4), R0
         dec     R0
         sm      (TEXTURE_WRAP_MASK_S), R0
         BSP_ROM_LOAD_WORD R0
         sm      (TEXTURE_HEIGHT), R0
-        with    R0
         add     R0
-        with    R0
         add     R0
-        with    R0
         add     R0
-        with    R0
         add     R0
         sm      (TEXTURE_HEIGHT_Q4), R0
         dec     R0
@@ -1218,7 +872,6 @@ TextureFaceProjectiveAlbedo:
         nop
 TextureFaceAdvance:
         lm      R0, (FACE_POINTER)
-        with    R0
         add     #BSP_FACE_RECORD_BYTES
         sm      (FACE_POINTER), R0
         lm      R0, (FACES_LEFT)
@@ -1260,7 +913,6 @@ FaceLoop:
         move    R1, #0
         moveb   R1, (R10)
         sm      (CONVEX_FACE_VERTICES), R1
-        with    R0
         add     R0
         iwt     R10, #INDICES
         with    R10
@@ -1301,7 +953,6 @@ FaceLoop:
         BSP_ROM_LOAD_BYTE R0
         sm      (TEXTURE_ID), R0
         iwt     R1, #$00FF
-        with    R0
         cmp     R1
         beq     FaceAdvance
         nop
@@ -1323,13 +974,9 @@ FaceLoop:
         sm      (TEXTURE_ROM_ADDRESS), R0
         BSP_ROM_LOAD_WORD R0
         sm      (TEXTURE_WIDTH), R0
-        with    R0
         add     R0
-        with    R0
         add     R0
-        with    R0
         add     R0
-        with    R0
         add     R0
         sm      (TEXTURE_WIDTH_Q4), R0
   .if projective_sampler
@@ -1338,13 +985,9 @@ FaceLoop:
   .endif
         BSP_ROM_LOAD_WORD R0
         sm      (TEXTURE_HEIGHT), R0
-        with    R0
         add     R0
-        with    R0
         add     R0
-        with    R0
         add     R0
-        with    R0
         add     R0
         sm      (TEXTURE_HEIGHT_Q4), R0
   .if projective_sampler
@@ -1359,7 +1002,6 @@ FaceLoop:
         nop
 FaceAdvance:
         lm      R0, (FACE_POINTER)
-        with    R0
         add     #BSP_FACE_RECORD_BYTES
         sm      (FACE_POINTER), R0
         lm      R0, (FACES_LEFT)
@@ -1416,6 +1058,36 @@ PacketInvalidateViewCache:
 .endif
         GSU_ABSOLUTE_GOTO PacketScanLoadByte
 .endif
+.if .defined(PLAYABLE_E1M1_X3_WORLD_CLIP) && (BSP_RENDER_SCALE = 3)
+; The original pitched transform fits the resident packet hook's spare tail.
+.include "quake/ViewDotArithmetic.i"
+ClipTransformQ2UpPitched:
+        BSP_VIEW_DOT_AXIS3 GSU_VIEW_MATRIX_UX, GSU_VIEW_MATRIX_UY, GSU_VIEW_MATRIX_UZ, CLIP_UP
+        GSU_ABSOLUTE_GOTO ClipTransformQ2DepthOnly
+
+; The ROM scan passes the admitted raw link in R1 and its address in R7.
+FlyBrushMaskLoadX3Link:
+        move    R10, R7
+        sm      (BRUSH_FRAGMENT_LOAD_RETURN), R11
+        GSU_ABSOLUTE_GOTO BrushLoadCurrentFragmentLinked
+        .res $23 - (* - FlyBrushMaskLoadX3Link), $01
+.include "quake/FlyBrushMaskProject.sgs"
+.endif
+.if .defined(PLAYABLE_SWITCHED_LIGHTS) && (BSP_RENDER_SCALE = 2)
+.include "quake/SwitchedGridCache.sgs"
+.endif
+.ifdef BSP_WORLD_SLIPGATE_FRAME_0
+LoadAnimatedStartWorldTextureId:
+        GSU_SET_ROM_BUFFER_ADDRESS R4
+        BSP_ROM_LOAD_BYTE R0
+        ibt     R1, #BSP_WORLD_SLIPGATE_FRAME_0
+        cmp     R1
+        bne     @Done
+        nop
+        lm      R0, (GSU_START_SLIPGATE_TEXTURE_OFFSET)
+@Done:  ret
+        nop
+.endif
 .res $F9 - (* - PacketCapacityHookSlot)
 
 .ifdef PLAYABLE_WORLD_LIGHTMAP_STREAM
@@ -1427,52 +1099,53 @@ WorldLightmapStreamWidth = $710000 + LIGHTMAP_WIDTH
 WorldLightmapStreamHeight = $710000 + LIGHTMAP_HEIGHT
 .endif
 TextureLoadFaceLightmap:
-        sm      (LIGHTMAP_LOAD_RETURN), R11
         lm      R3, (PACKET_SOURCE_INDEX)
-        move    R1, R3
-        with    R1
-        add     R1                       ; 2f
-        with    R1
-        add     R1                       ; 4f
-        with    R1
-        add     R1                       ; 8f
-        with    R1
-        sub     R3                       ; 7f
-        iwt     R4, #BSP_WORLD_LIGHTMAP_DIRECTORY_GSU_ROM_ADDRESS
-        with    R4
-        add     R1
         move    R0, #BSP_WORLD_LIGHTMAP_DIRECTORY_GSU_ROM_BANK
         romb
-        GSU_SET_ROM_BUFFER_ADDRESS R4
+        from    R3
+        add     R3                       ; 2f
+        add     R0                       ; 4f
+        add     R0                       ; 8f
+        sub     R3                       ; 7f
+        iwt     R4, #BSP_WORLD_LIGHTMAP_DIRECTORY_GSU_ROM_ADDRESS
+        to      R14                      ; gsu-lint: allow-r14-rom-buffer
+        add     R4
+        sm      (LIGHTMAP_LOAD_RETURN), R11
         ; Signed loading maps the $ff "no lightmap" sentinel to -1. Valid bank
         ; bits 7:6 carry the first packed sample's phase; retain them in R7
         ; until the byte count has been calculated, then publish the masked
         ; physical bank for the established sampler sign tests.
-        BSP_ROM_LOAD_SIGNED_BYTE R0
-        move    R7, R0
-        sm      (LIGHTMAP_ROM_BANK), R0
-        BSP_ROM_LOAD_WORD R0
+        to      R7
+        getbs
+        inc     R14                      ; gsu-lint: allow-r14-rom-buffer
+        getb
+        inc     R14                      ; gsu-lint: allow-r14-rom-buffer
+        sm      (LIGHTMAP_ROM_BANK), R7
+        getbh
+        inc     R14                      ; gsu-lint: allow-r14-rom-buffer
         sm      (LIGHTMAP_ROM_ADDRESS), R0
-        BSP_ROM_LOAD_BYTE R0
+        getb
+        inc     R14                      ; gsu-lint: allow-r14-rom-buffer
         sm      (LIGHTMAP_WIDTH), R0
-        BSP_ROM_LOAD_BYTE R0
+        getb
+        inc     R14                      ; gsu-lint: allow-r14-rom-buffer
         sm      (LIGHTMAP_HEIGHT), R0
-        BSP_ROM_LOAD_SIGNED_BYTE R0
+        getbs
+        inc     R14                      ; gsu-lint: allow-r14-rom-buffer
         sm      (LIGHTMAP_MIN_BLOCK_S), R0
-        BSP_ROM_LOAD_SIGNED_BYTE R0
+        getbs
         sm      (LIGHTMAP_MIN_BLOCK_T), R0
         QuakeRouteWorldLightmap TextureLoadFaceLightmapDone, TextureLoadResidentWorldLightmap
 .ifdef PLAYABLE_WORLD_LIGHTMAP_STREAM
         move    R0, R7
         iwt     R4, #WORLD_LIGHTMAP_REQUEST_TAG
-        with    R0
         or      R4
         sm      (LIGHTMAP_ROM_BANK), R0
         stop
         nop
 WorldLightmapStreamResume:
         move    R0, #0
-.if .defined(PLAYABLE_PAIRED_WORLD_CODE) && (BSP_RENDER_SCALE = 2)
+.if .defined(PLAYABLE_PAIRED_WORLD_CODE) && ((BSP_RENDER_SCALE = 2) || ((BSP_RENDER_SCALE = 3) && .defined(PLAYABLE_E1M1_SHADED_PROJECTOR)))
         ; The CPU filled a new raw grid, bypassing the GSU unpacker.
         sm      (TEXTURE_SIGN_SHADE), R0
 .endif
@@ -1487,7 +1160,6 @@ TextureLoadFaceLightmapAddressReady:
         ; adjusted address used by every positive-bank interior sample.
         lm      R7, (LIGHTMAP_LOAD_RETURN)
         jal     LightmapPublishAdjustedAddress
-        nop
         with    R7
         to      R11
         ret
@@ -1504,14 +1176,15 @@ TextureLoadFaceLightmapDone:
 ; R13, which the former raw-copy loop already treated as scratch, then cross to
 ; the cache-resident decoder in ROM36's packed-lightmap tail. It returns directly
 ; to R13 after restoring bank $70, leaving caller-owned R8 and R9 untouched.
-GSU_CACHE_KERNEL_BEGIN TextureLoadFaceLightmapCache
+; Run this 10-byte LJMP trampoline uncached: CACHE before LJMP wastes a full
+; 16-byte refill (6.87x cache/inst) that LJMP immediately flushes.
+TextureLoadFaceLightmapCache:
         move    R13, R11
         move    R11, #BSP_LIGHTMAP_UNPACK_ROM_BANK
         iwt     R0, #.loword(TextureUnpackLightmapSamplesROM)
         from    R0
         ljmp    R11
         nop
-GSU_CACHE_KERNEL_END TextureLoadFaceLightmapCache
 
 ; E1M3 face-coordinate runs never cross an 8K-record ROM bank. Establish the
 ; sequential stream once per face, then consume its signed Q4 s,t words.
@@ -1523,7 +1196,11 @@ WorldCoordinateStreamIndex = $710000 + TEXTURE_WORLD_INDEX
 WorldCoordinateStreamCount = $710000 + CONVEX_FACE_VERTICES
 WorldCoordinateStreamBuffer = $710000 + TEXTURE_VIEW_B
 ; Reuse the alias request word before the opaque pass hands scratch to aliases.
+.if BSP_START_LARGE_PACKET
+WorldCoordinateStreamRequest = $710000 + $BD20
+.else
 WorldCoordinateStreamRequest = $710000 + ALIAS_STATE + $90
+.endif
 .assert BSP_WORLD_MAX_FACE_VERTICES*4 <= CONVEX_VERTEX_CAPACITY*TEXTURE_VIEW_RECORD_BYTES, error, "Coordinate rows exceed inactive clip scratch"
         move    R0, #WORLD_COORDINATE_REQUEST_TAG
         sm      (.loword(WorldCoordinateStreamRequest)), R0
@@ -1626,7 +1303,6 @@ TexturePlaneLoop:
         nop
         lm      R0, (CONVEX_OUTPUT_COUNT)
         move    R1, #3
-        with    R0
         cmp     R1
         bcs     TexturePlaneHasPolygon
         nop
@@ -1642,17 +1318,29 @@ TexturePlaneHasPolygon:
         inc     R0
         sm      (CONVEX_PLANE), R0
         move    R1, #4
-        with    R0
         cmp     R1
         bne     TexturePlaneLoop
         nop
 TextureClipFaceProject:
         jal     TextureProjectPolygonShaded
         nop
+TextureClipFaceProjected:
         moves   R0, R0
         beq     TextureFaceDone
         nop
+  .ifdef START_X3_BAKED_GENERAL
+        jal     TextureRasterBakedWorld
+  .else
+    .ifdef PLAYABLE_MAP_ID
+      .if (BSP_RENDER_SCALE = 3) && (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID)
+        jal     FlatX3WorldRaster
+      .else
         jal     TextureRasterPolygon
+      .endif
+    .else
+        jal     TextureRasterPolygon
+    .endif
+  .endif
         nop
 TextureFaceDone:
         lm      R11, (TEXTURE_FACE_RETURN)
@@ -1670,23 +1358,14 @@ TextureFaceDone:
         .local FaceDone
 entry:
         sm      (TEXTURE_FACE_RETURN), R11
-  .if (BSP_RENDER_SCALE = 2) && .xmatch({entry}, {TextureRenderConvexFaceShaded})
-        jal     TextureBeginWorldCoordinates
-  .else
-        jal     TextureBeginCoordinateStream
+  .if .defined(PLAYABLE_WORLD_AFFINE_UV) && (((BSP_RENDER_SCALE = 2) && .xmatch({entry}, {TextureRenderConvexFaceShaded})) || (.defined(PLAYABLE_E1M1_X3_WORLD_CLIP) && (BSP_RENDER_SCALE = 3)))
+        iwt     R13, #TransformDone
   .endif
-        nop
+        BEGIN_TEXTURE_SHADED_COORDINATES entry, ContourEntry
   .if (BSP_RENDER_SCALE = 2) && .xmatch({entry}, {TextureRenderConvexFaceShaded})
 ContourEntry:
         iwt     R13, #TransformDone
         iwt     R0, #.loword(TextureLoadShadedContourROM)
-    .ifdef PLAYABLE_WORLD_AFFINE_UV
-        moves   R6, R6
-        beq     :+
-        nop
-        iwt     R0, #.loword(TextureLoadShadedAffineContourROM)
-:
-    .endif
         move    R12, #BSP_GSU_ROM3_BANK
         from    R0
         ljmp    R12
@@ -1714,8 +1393,39 @@ PacketScreenTail:
         GSU_ABSOLUTE_GOTO TextureShadeProjectVerticesDone, shared_delay
         cache
     .endif
+    .if .defined(PLAYABLE_WORLD_SCREEN_CACHE) && !.defined(PLAYABLE_WORLD_SCREEN_CACHE_FLAT_ONLY)
+ProjectUnclipped:
+        lm      R0, (GSU_TEXTURE_COMPOSED_ALLOWED_OFFSET)
+        dec     R0
+        bne     @ProjectFallback
+        nop
+        move    R12, R1
+        sm      (CONVEX_SCREEN_COUNT), R1
+        iwt     R0, #WorldScreenShadedProjectResult
+        sm      (TEXTURE_PROJECT_RETURN), R0
+        GSU_ABSOLUTE_GOTO ReplayWorldScreenShadedRAM
+@ProjectFallback:
+        GSU_ABSOLUTE_GOTO Project
+    .endif
         ; Keep the projector, clipper and following overlays at their pins.
-        .res $40 - (* - ContourEntry), $01
+        .res $49 - (* - entry), $01
+  .elseif .defined(PLAYABLE_E1M1_X3_WORLD_CLIP) && (BSP_RENDER_SCALE = 3)
+        COPY_TEXTURE_X3_SHADED_CONTOUR ContourEntry, TransformDone
+    .if .defined(PLAYABLE_WORLD_SCREEN_CACHE) && .xmatch({entry}, {TextureRenderConvexFaceShaded})
+ProjectUnclipped:
+        lm      R0, (GSU_TEXTURE_COMPOSED_ALLOWED_OFFSET)
+        dec     R0
+        bne     @ProjectFallback
+        nop
+        move    R12, R1
+        sm      (CONVEX_SCREEN_COUNT), R1
+        iwt     R0, #WorldScreenShadedProjectResult
+        sm      (TEXTURE_PROJECT_RETURN), R0
+        GSU_ABSOLUTE_GOTO ReplayWorldScreenShadedRAM
+@ProjectFallback:
+        GSU_ABSOLUTE_GOTO Project
+    .endif
+        .res $49 - (* - entry), $01
   .else
         iwt     R0, #TEXTURE_VIEW_A
         sm      (CONVEX_OUTPUT_CURSOR), R0
@@ -1747,12 +1457,12 @@ TransformLoop:
 TransformDone:
 
         iwt     R0, #TEXTURE_VIEW_A
+        lm      R1, (CONVEX_OUTPUT_COUNT)
+        lm      R2, (TEXTURE_CLIP_OUTCODE)
         sm      (CONVEX_INPUT_PTR), R0
-        lm      R0, (CONVEX_OUTPUT_COUNT)
-        sm      (CONVEX_COUNT), R0
-        lm      R0, (TEXTURE_CLIP_OUTCODE)
-        moves   R0, R0
-  .if .defined(PLAYABLE_PACKET_SCREEN_REUSE) && (BSP_RENDER_SCALE = 2) && .xmatch({entry}, {TextureRenderConvexFaceShaded})
+        sm      (CONVEX_COUNT), R1
+        moves   R0, R2
+  .if (.defined(PLAYABLE_PACKET_SCREEN_REUSE) && (BSP_RENDER_SCALE = 2) && .xmatch({entry}, {TextureRenderConvexFaceShaded})) || (.defined(PLAYABLE_WORLD_SCREEN_CACHE) && !.defined(PLAYABLE_WORLD_SCREEN_CACHE_FLAT_ONLY) && .xmatch({entry}, {TextureRenderConvexFaceShaded}))
         beq     ProjectUnclipped
         nop
   .else
@@ -1765,7 +1475,6 @@ TransformDone:
         sm      (CONVEX_PLANE), R0
 PlaneLoop:
         lm      R0, (TEXTURE_CLIP_OUTCODE)
-        with    R0
         lsr
         sm      (TEXTURE_CLIP_OUTCODE), R0
         bcc     PlaneNext
@@ -1773,7 +1482,6 @@ PlaneLoop:
         jal     TextureClipPlane
         lm      R0, (CONVEX_OUTPUT_COUNT)
         move    R1, #3
-        with    R0
         cmp     R1
         bcs     PlaneHasPolygon
         nop
@@ -1790,20 +1498,21 @@ PlaneNext:
         inc     R0
         sm      (CONVEX_PLANE), R0
         move    R1, #4
-        with    R0
         cmp     R1
         bne     PlaneLoop
         nop
 Project:
         jal     TextureProjectPolygonShaded
 ProjectResult:
+  .if .xmatch({entry}, {TextureRenderConvexFaceShaded})
+WorldScreenShadedProjectResult = ProjectResult
+  .endif
         moves   R0, R0
         beq     FaceDone
         nop
   .ifnblank alternate_raster
         lm      R0, (TEXTURE_RENDER_MODE)
         move    R1, #4
-        with    R0
         cmp     R1
         beq     AlternateRaster
         nop
@@ -1830,179 +1539,133 @@ WorldLightmapRasterReturn = FaceDone
 .export WorldLightmapRasterCall, WorldLightmapRasterTarget, TextureRasterPolygonShaded
 DEFINE_TEXTURE_SHADED_FACE TextureRenderConvexFaceShaded, WorldLightmapRasterTarget
 
+TextureClipPlaneSlotStart:
+.ifdef PLAYABLE_MAP_ID
+        .align  GSU_CACHE_LINE_BYTES, $01
+.endif
 TextureClipPlane:
-        sm      (TEXTURE_CLIP_RETURN), R11
-        move    R0, #0
-        sm      (CONVEX_OUTPUT_COUNT), R0
-        lm      R0, (CONVEX_OUTPUT_PTR)
-        sm      (CONVEX_OUTPUT_CURSOR), R0
-
+        cache
+.ifndef PLAYABLE_MAP_ID
+        bra     TextureClipSetup
+        nop
+TextureClipReprimeAdvance:
+        cache
+        GSU_ABSOLUTE_GOTO TextureClipAdvance
+TextureClipReprimeEmit:
+        cache
+        GSU_ABSOLUTE_GOTO TextureClipEmitInside
+.endif
+TextureClipSetup:
         lm      R0, (CONVEX_COUNT)
-        dec     R0
-        move    R1, R0
-        with    R1
-        add     R1                       ; 2n
-        move    R2, R1
-        with    R1
-        add     R1                       ; 4n
-        with    R1
-        add     R1                       ; 8n
-        with    R1
-        add     R2                       ; 10n
         lm      R10, (CONVEX_INPUT_PTR)
-        with    R10
-        add     R1
-        TEXTURE_LOAD_VIEW R10, CONVEX_PREV_RIGHT, CONVEX_PREV_UP, CONVEX_PREV_DEPTH, TEXTURE_PREV_S, TEXTURE_PREV_T
-        lm      R1, (CONVEX_PREV_RIGHT)
-        lm      R2, (CONVEX_PREV_UP)
-        lm      R3, (CONVEX_PREV_DEPTH)
-        jal     ConvexComputeDistance
-        sm      (CONVEX_PREV_MAG), R0
-        sm      (CONVEX_PREV_INSIDE), R1
-
-        lm      R0, (CONVEX_INPUT_PTR)
-        sm      (CONVEX_CURRENT_PTR), R0
-        lm      R0, (CONVEX_COUNT)
-        sm      (CONVEX_EDGE_COUNT), R0
-TextureClipEdgeLoop:
-        lm      R10, (CONVEX_CURRENT_PTR)
-        TEXTURE_LOAD_VIEW R10, CONVEX_CUR_RIGHT, CONVEX_CUR_UP, CONVEX_CUR_DEPTH, TEXTURE_CUR_S, TEXTURE_CUR_T
-        inc     R10
-        inc     R10
-        sm      (CONVEX_CURRENT_PTR), R10
-        lm      R1, (CONVEX_CUR_RIGHT)
-        lm      R2, (CONVEX_CUR_UP)
-        lm      R3, (CONVEX_CUR_DEPTH)
-        jal     ConvexComputeDistance
-        sm      (CONVEX_CUR_MAG), R0
-        sm      (CONVEX_CUR_INSIDE), R1
-
-        lm      R0, (CONVEX_PREV_INSIDE)
-        lm      R1, (CONVEX_CUR_INSIDE)
-        with    R0
-        xor     R1
-        bne     TextureClipTransition
-        nop
-        GSU_ABSOLUTE_GOTO TextureClipNoTransition
-TextureClipTransition:
-        moves   R1, R1
-        beq     TextureClipPreviousInside
-        nop
-        BSP_CLIP_COPY_VIEW CONVEX_CUR_RIGHT, CONVEX_CUR_UP, CONVEX_CUR_DEPTH, CONVEX_IN_RIGHT, CONVEX_IN_UP, CONVEX_IN_DEPTH
-        BSP_CLIP_COPY_VIEW CONVEX_PREV_RIGHT, CONVEX_PREV_UP, CONVEX_PREV_DEPTH, CONVEX_OUT_RIGHT, CONVEX_OUT_UP, CONVEX_OUT_DEPTH
-        lm      R0, (TEXTURE_CUR_S)
-        sm      (TEXTURE_IN_S), R0
-        lm      R0, (TEXTURE_CUR_T)
-        sm      (TEXTURE_IN_T), R0
-        lm      R0, (TEXTURE_PREV_S)
-        sm      (TEXTURE_OUT_S), R0
-        lm      R0, (TEXTURE_PREV_T)
-        sm      (TEXTURE_OUT_T), R0
-        lm      R0, (CONVEX_CUR_MAG)
-        sm      (CONVEX_INSIDE_MAG), R0
-        lm      R0, (CONVEX_PREV_MAG)
-        sm      (CONVEX_OUTSIDE_MAG), R0
-        bra     TextureClipInterpolate
-        nop
-TextureClipPreviousInside:
-        BSP_CLIP_COPY_VIEW CONVEX_PREV_RIGHT, CONVEX_PREV_UP, CONVEX_PREV_DEPTH, CONVEX_IN_RIGHT, CONVEX_IN_UP, CONVEX_IN_DEPTH
-        BSP_CLIP_COPY_VIEW CONVEX_CUR_RIGHT, CONVEX_CUR_UP, CONVEX_CUR_DEPTH, CONVEX_OUT_RIGHT, CONVEX_OUT_UP, CONVEX_OUT_DEPTH
-        lm      R0, (TEXTURE_PREV_S)
-        sm      (TEXTURE_IN_S), R0
-        lm      R0, (TEXTURE_PREV_T)
-        sm      (TEXTURE_IN_T), R0
-        lm      R0, (TEXTURE_CUR_S)
-        sm      (TEXTURE_OUT_S), R0
-        lm      R0, (TEXTURE_CUR_T)
-        sm      (TEXTURE_OUT_T), R0
-        lm      R0, (CONVEX_PREV_MAG)
-        sm      (CONVEX_INSIDE_MAG), R0
-        lm      R0, (CONVEX_CUR_MAG)
-        sm      (CONVEX_OUTSIDE_MAG), R0
-TextureClipInterpolate:
-        jal     TextureInterpolateEdge
-        TEXTURE_EMIT_VIEW CONVEX_INTER_RIGHT, CONVEX_INTER_UP, CONVEX_INTER_DEPTH, TEXTURE_INTER_S, TEXTURE_INTER_T
-TextureClipNoTransition:
-        lm      R0, (CONVEX_CUR_INSIDE)
-        moves   R0, R0
-        beq     TextureClipAdvance
-        nop
-        TEXTURE_EMIT_VIEW CONVEX_CUR_RIGHT, CONVEX_CUR_UP, CONVEX_CUR_DEPTH, TEXTURE_CUR_S, TEXTURE_CUR_T
-TextureClipAdvance:
-        BSP_CLIP_COPY_VIEW CONVEX_CUR_RIGHT, CONVEX_CUR_UP, CONVEX_CUR_DEPTH, CONVEX_PREV_RIGHT, CONVEX_PREV_UP, CONVEX_PREV_DEPTH
-        lm      R0, (TEXTURE_CUR_S)
-        sm      (TEXTURE_PREV_S), R0
-        lm      R0, (TEXTURE_CUR_T)
-        sm      (TEXTURE_PREV_T), R0
-        lm      R0, (CONVEX_CUR_MAG)
-        sm      (CONVEX_PREV_MAG), R0
-        lm      R0, (CONVEX_CUR_INSIDE)
-        sm      (CONVEX_PREV_INSIDE), R0
-        lm      R0, (CONVEX_EDGE_COUNT)
+        lm      R6, (CONVEX_PLANE)
+        lm      R8, (CONVEX_OUTPUT_PTR)
+        sm      (TEXTURE_CLIP_RETURN), R11
+        move    R11, R0
         dec     R0
-        sm      (CONVEX_EDGE_COUNT), R0
-        beq     TextureClipDone
+        mult    #10                      ; CONVEX_COUNT <= 28 <= 127.
+        to      R9
+        add     R10
+        sm      (CONVEX_PREV_RIGHT), R9  ; PREV_PTR = last input record.
+        ; Encode CONVEX_PLANE (0..3) into R13 while hiding CONVEX_PREV_RIGHT write latency.
+        ; Bit 15 = axis (0=R,1=U), bit 8 = sub (0=Add,1=Sub), bit 0 = prev_in (0 on init).
+        from    R6
+        lsr
+        to      R5
+        xor     R6
+        lsr
+        to      R13
+        ror
+        from    R5
+        swap
+        to      R13
+        or      R13
+        movew   R7, (R9)
+        inc     R9
+        inc     R9
+        movew   R2, (R9)
+        inc     R9
+        inc     R9
+        movew   R3, (R9)
+        with    R10
+        sub     #4
+        move    R12, #0
+        bra     TextureClipComputeDist
+        inc     R11                      ; R11 = CONVEX_COUNT + 1 marks initial vertex.
+.include "quake/TextureClipPlane.i"
+.if .defined(PLAYABLE_WORLD_SCREEN_CACHE) && (BSP_RENDER_SCALE = 2)
+; Uncached X2 Flat world-screen header + cold count >= 5 / nonmonotone fallback
+; inside the $D7F8/$D818 RAM NOP gap (no `cache`, keeping CBR pinned to $3530..$372F).
+; Entry: R0=resolved baked color, R10=CONVEX_INDEX_PTR, R12=CONVEX_FACE_VERTICES, R11=return.
+FlatX2WorldScreenHeader:
+        color
+        sm      (TEXTURE_RASTER_RETURN), R11
+        move    R11, R10
+        iwt     R5, #TEXTURE_SCREEN
+        iwt     R2, #24576
+        sm      (CONVEX_SCREEN_COUNT), R12
+        iwt     R3, #-8192
+        iwt     R8, #$8000
+        iwt     R13, #GSU_WORLD_SCREEN_CACHE_OFFSET
+        GSU_ABSOLUTE_GOTO FlatX2PrimeCache
+FlatX2WorldScreenNonmonotone:
+        sm      (CONVEX_RASTER_Y), R2
+        lm      R0, (CONVEX_TOP_PTR)
+        add     R0
+        hib
+        sm      (CONVEX_TOP_PTR), R0
+        iwt     R1, #BakedFaceSampler
+        sm      (TEXTURE_SAMPLE_ROUTINE), R1
+        move    R12, #BSP_GSU_ROM3_BANK
+        iwt     R0, #.loword(TextureGeneralRasterROM)
+        from    R0
+        ljmp    R12
         nop
-        GSU_ABSOLUTE_GOTO TextureClipEdgeLoop
-TextureClipDone:
-        lm      R11, (TEXTURE_CLIP_RETURN)
-        ret
-        nop
-
+.endif
+.ifndef PLAYABLE_MAP_ID
+  .if .defined(PLAYABLE_E1M1_X3_WORLD_CLIP) && (BSP_RENDER_SCALE = 3)
+        .res $01E0 - (* - TextureClipPlane), $01
+  .endif
 TextureInterpolateEdge:
         sm      (TEXTURE_INTERPOLATE_RETURN), R11
         jal     ConvexInterpolateEdge
+        lm      R8, (CONVEX_FACTOR)
         lm      R0, (CONVEX_INSIDE_MAG)
         lm      R1, (CONVEX_OUTSIDE_MAG)
-        move    R2, R0
-        with    R2
         sub     R1
         bpl     TextureInterpolateOutsideBase
         nop
         lm      R5, (TEXTURE_IN_S)
         lm      R7, (TEXTURE_OUT_S)
-        with    R7
-        sub     R5
-        bra     TextureInterpolateS
+        lm      R9, (TEXTURE_IN_T)
+        lm      R10, (TEXTURE_OUT_T)
+        bra     TextureInterpolateST
         nop
 TextureInterpolateOutsideBase:
         lm      R5, (TEXTURE_OUT_S)
         lm      R7, (TEXTURE_IN_S)
+        lm      R9, (TEXTURE_OUT_T)
+        lm      R10, (TEXTURE_IN_T)
+TextureInterpolateST:
+        ; CONVEX_FACTOR (R8) is guaranteed in [0,2048], so R6 = R8*8 <= 16384.
+        from    R8
+        add     R8
+        add     R0
+        to      R6
+        add     R0
         with    R7
         sub     R5
-TextureInterpolateS:
-        lm      R8, (CONVEX_FACTOR)
-        BSP_SIGNED_MUL_SHIFT_TRUNC12 R2, R7, R8
-        with    R5
-        add     R2
-        sm      (TEXTURE_INTER_S), R5
-
-        lm      R0, (CONVEX_INSIDE_MAG)
-        lm      R1, (CONVEX_OUTSIDE_MAG)
-        move    R2, R0
-        with    R2
-        sub     R1
-        bpl     TextureInterpolateTOutsideBase
-        nop
-        lm      R5, (TEXTURE_IN_T)
-        lm      R7, (TEXTURE_OUT_T)
-        with    R7
-        sub     R5
-        bra     TextureInterpolateT
-        nop
-TextureInterpolateTOutsideBase:
-        lm      R5, (TEXTURE_OUT_T)
-        lm      R7, (TEXTURE_IN_T)
-        with    R7
-        sub     R5
-TextureInterpolateT:
-        lm      R8, (CONVEX_FACTOR)
-        BSP_SIGNED_MUL_SHIFT_TRUNC12 R2, R7, R8
-        with    R5
-        add     R2
-        sm      (TEXTURE_INTER_T), R5
+        BSP_SIGNED_MUL_SCALED8_SHIFT_TRUNC12 R7
+        add     R5
+        sm      (TEXTURE_INTER_S), R0
+        with    R10
+        sub     R9
+        BSP_SIGNED_MUL_SCALED8_SHIFT_TRUNC12 R10
+        add     R9
+        sm      (TEXTURE_INTER_T), R0
         lm      R11, (TEXTURE_INTERPOLATE_RETURN)
         ret
         nop
-
+.endif
+        .res $0282 - (* - TextureClipPlaneSlotStart), $01
 .include "quake/TexturePolygonProjection.sgs"

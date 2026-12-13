@@ -54,6 +54,8 @@ void GameplaySession::Impl::hub_init()
         destination = "e1m3";
     else if (assets().map == "e1m3" && basic())
         destination = "e1m4";
+    else if (assets().map == "e1m4" && basic())
+        destination = "e1m5";
     if (!start && (!gameplay.contains("hub") || gameplay.at("hub").is_null()))
         return;
     const auto& hub = gameplay.at("hub");
@@ -247,7 +249,8 @@ void GameplaySession::Impl::hub_init()
         const auto& target = hub_exits[i].target;
         if (target != destination)
             throw std::runtime_error("authored exit has an unsupported destination");
-        if (std::ranges::none_of(maps, [&](const auto& entry) { return entry.map == target; }))
+        if (!constant("QC_TERMINAL_EPISODE_EXIT") &&
+            std::ranges::none_of(maps, [&](const auto& entry) { return entry.map == target; }))
         {
             if (start)
                 throw std::runtime_error("hub exit destination assets are unavailable");
@@ -329,6 +332,8 @@ bool GameplaySession::Impl::intermission_service()
         pending_yaw = spot.at("yaw").get<GameWord>();
         pending_yaw_valid = walk.pending = true;
         intermission_phase = 2;
+        // The HUD can change TM during the panel upload, before arming its timer.
+        checkpoint("intermission.show");
         intermission_wait = 120;
         intermission_kills = global("KILLED_MONSTERS") / 64;
         intermission_monsters = table.at("monsters").at(skill_active).get<GameWord>();
@@ -353,7 +358,7 @@ bool GameplaySession::Impl::intermission_service()
             return true;
         }
     }
-    if (gameplay_buttons() & 0x30)
+    if (!constant("QC_TERMINAL_EPISODE_EXIT") && (gameplay_buttons() & 0x30))
     {
         pending_map = hub_exits.at(0).target;
         campaign_exit = assets().map == "e1m1" && pending_map == "e1m2";
@@ -362,6 +367,43 @@ bool GameplaySession::Impl::intermission_service()
     else
         qc_step();
     return true;
+}
+
+void GameplaySession::Impl::start_zombie_tick(unsigned elapsed_units)
+{
+    const auto& meta = assets().manifest.at("metadata").at("gameplay");
+    const auto& actors = meta.at("staticAmbientMdls");
+    const auto random_byte = [&] {
+        start_zombie_rng = std::uint16_t((start_zombie_rng >> 1) ^ ((start_zombie_rng & 1) ? 0xb400 : 0));
+        return unsigned(start_zombie_rng >> 8);
+    };
+    const auto voice = [&](const Json& actor) {
+        if (random_byte() >= 26U)
+            return;
+        const auto origin = actor.at("origin").get<std::array<double, 3>>();
+        ++sounds;
+        play_sound("zombie/idle_w2.wav", actor.at("entityNumber").get<GameWord>(), 2, 255, 192,
+                   Vec3{origin[0], origin[1], origin[2]});
+    };
+    for (unsigned i = 0; i < start_zombie_pose.size(); ++i)
+    {
+        if (start_zombie_initial)
+            voice(actors.at(i));
+        auto& wait = start_zombie_wait[i];
+        if (wait > elapsed_units)
+        {
+            wait -= elapsed_units;
+            continue;
+        }
+        auto& pose = start_zombie_pose[i];
+        pose = (pose + 1) % 6;
+        wait = 6;
+        if (pose == 0)
+            voice(actors.at(i));
+        else
+            wait += 6 * random_byte() / 256;
+    }
+    start_zombie_initial = false;
 }
 
 void GameplaySession::Impl::hub_tick()

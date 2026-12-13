@@ -28,6 +28,44 @@ def console_font(wad):
     raise ValueError("missing shareware CONCHARS")
 
 
+# Map CONCHARS palette indices (0, 2, 4..10) to BG2 subpalette 0 indices so
+# subtracting COLDATA RGB5(10,10,10) reproduces shades 4..10 (RGB5 7..19)
+# bit-exactly and turns shade 2 (RGB5 3,3,3) into a crisp black outline.
+CONCHARS_TO_BG2_PAL0 = {
+    0: 0,
+    2: 8,
+    4: 1,
+    5: 2,
+    6: 3,
+    7: 4,
+    8: 5,
+    9: 6,
+    10: 7,
+}
+
+
+def encode_pickup_glyph_4bpp(font, origin):
+    """Encode one 8x8 CONCHARS glyph into SNES 4bpp planar format using BG2 pal 0."""
+    planes = [[0] * 8 for _ in range(4)]
+    for y in range(8):
+        for x in range(8):
+            raw = font[origin + 128 * y + x]
+            color = CONCHARS_TO_BG2_PAL0.get(raw)
+            if color is None:
+                color = 8 if raw <= 3 else min(7, max(1, raw - 3))
+            bit = 1 << (7 - x)
+            for p in range(4):
+                if color & (1 << p):
+                    planes[p][y] |= bit
+    tile = bytearray(32)
+    for y in range(8):
+        tile[y * 2] = planes[0][y]
+        tile[y * 2 + 1] = planes[1][y]
+        tile[16 + y * 2] = planes[2][y]
+        tile[16 + y * 2 + 1] = planes[3][y]
+    return bytes(tile)
+
+
 def build_pickup_display(pak_path=None):
     font = console_font(PakArchive(locate_quake_pak(pak_path)).read("gfx.wad"))
     rows = [""] + [row for message in MESSAGES for row in wrap(message, width=30, break_on_hyphens=False)]
@@ -39,9 +77,7 @@ def build_pickup_display(pak_path=None):
     for char in chars:
         tiles[char] = 0x2000 + (FONT_VRAM - 0x6000 + len(graphics)) // 32
         origin = (ord(char) // 16) * 8 * 128 + (ord(char) % 16) * 8
-        mask = [sum(int(bool(font[origin + 128*y + x])) << (7-x) for x in range(8)) for y in range(8)]
-        graphics.extend(value for row in mask for value in (0, row))
-        graphics.extend(value for row in mask for value in (row, row))
+        graphics.extend(encode_pickup_glyph_4bpp(font, origin))
     if FONT_VRAM + len(graphics) > 0xC000:
         raise ValueError("pickup glyphs overlap the HUD atlas tail")
     maps = b"".join(pack("<32H", *(tiles[c] for c in (" " + row).ljust(32))) for row in rows)

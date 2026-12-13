@@ -8,7 +8,7 @@ FlatBrushFragmentPatch:
         nop
 FlatBrushFragmentPatchEnd:
 
-.if .defined(PLAYABLE_MAP_ID) && .defined(PLAYABLE_BRUSH_FRAGMENT_AFFINE) && (BSP_RENDER_SCALE = 2)
+.if .defined(PLAYABLE_MAP_ID) && .defined(PLAYABLE_BRUSH_FRAGMENT_AFFINE) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_E1M1_X3_WORLD_CLIP))
         .export FlatBrushSkipAffinePatch, FlatBrushSkipAffinePatchEnd
 FlatBrushSkipAffinePatch:
         ret

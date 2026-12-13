@@ -1,0 +1,110 @@
+; Both display scales use this one postprocess. R6/R7 hold the initial
+; source Q8 coordinates. R8 is width, R9/R5 bound this chunk's y range,
+; and R12/R13 replace the remaining source offset at each row boundary.
+.include "quake/DeathView.i"
+.export DeathViewReadGSU, DeathViewWriteGSU
+
+.pushseg
+.segment "GSU_MATERIAL_SAMPLER_ROM_CODE"
+GSU_CACHE_KERNEL_BEGIN DeathViewReadGSU
+        ibt     R0, #$11               ; Standard OBJ planar layout, including zero.
+        cmode
+        moves   R9, R9
+        bne     @BeginRead
+        nop
+        iwt     R10, #GSU_TEXTURE_COORD_MAP_OFFSET
+        iwt     R11, #DEATH_VIEW_SWIZZLE
+        iwt     R3, #DEATH_VIEW_SWIZZLE+128
+@CopySwizzle:
+        ibt     R0, #1
+        ramb
+        movew   R2, (R10)
+        ibt     R0, #0
+        ramb
+        movew   (R11), R2
+        inc     R10
+        inc     R10
+        inc     R11
+        inc     R11
+        from    R11
+        cmp     R3
+        bne     @CopySwizzle
+        nop
+
+@BeginRead:
+        iwt     R3, #DEATH_VIEW_PIXELS
+        move    R11, R9
+@ReadRow:
+        ibt     R4, #0
+@ReadPixel:
+        iwt     R10, #DEATH_VIEW_SWIZZLE
+        from    R6
+        hib
+        with    R10
+        add     R0
+        moveb   R1, (R10)
+        iwt     R10, #DEATH_VIEW_SWIZZLE
+        from    R7
+        hib
+        with    R10
+        add     R0
+        moveb   R2, (R10)
+        rpix
+        moveb   (R3), R0
+        inc     R3
+        ibt     R0, #DEATH_VIEW_COS
+        with    R6
+        add     R0
+        iwt     R0, #DEATH_VIEW_SIN
+        with    R7
+        sub     R0
+        inc     R4
+        from    R4
+        cmp     R8
+        bne     @ReadPixel
+        nop
+        with    R6
+        add     R12
+        with    R7
+        add     R13
+        inc     R11
+        from    R11
+        cmp     R5
+        bne     @ReadRow
+        nop
+        stop
+        nop
+GSU_CACHE_KERNEL_END DeathViewReadGSU
+
+GSU_CACHE_KERNEL_BEGIN DeathViewWriteGSU
+        iwt     R3, #DEATH_VIEW_PIXELS
+        move    R11, R9
+@WriteRow:
+        iwt     R10, #DEATH_VIEW_SWIZZLE
+        with    R10
+        add     R11
+        moveb   R2, (R10)
+        ibt     R4, #0
+        iwt     R10, #DEATH_VIEW_SWIZZLE
+@WritePixel:
+        moveb   R1, (R10)
+        moveb   R0, (R3)
+        color
+        plot
+        inc     R3
+        inc     R10
+        inc     R4
+        from    R4
+        cmp     R8
+        bne     @WritePixel
+        nop
+        inc     R11
+        from    R11
+        cmp     R5
+        bne     @WriteRow
+        nop
+        rpix                           ; Drain both PLOT buffers before STOP.
+        stop
+        nop
+GSU_CACHE_KERNEL_END DeathViewWriteGSU
+.popseg

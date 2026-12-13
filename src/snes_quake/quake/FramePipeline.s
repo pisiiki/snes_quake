@@ -46,8 +46,13 @@ CheckRenderedRevision:
         lda     frame_ready
         beq     @QueueReady
 @QueueService:
+.ifdef PLAYABLE_E1M1_PREFETCH_GAMEPLAY
+        jsl     ServiceQueueWaitGameplay
+        bra     @WaitForQueue
+.else
         lda     frame_ready
         bne     @WaitForQueue
+.endif
 @QueueReady:
         lda     runtime_menu_open
         beq     :+
@@ -68,7 +73,37 @@ CheckRenderedRevision:
         ; Preserve the flat-render overlap through queue and snapshot work,
         ; then close it before publishing the next selector command.
         BSP_SOUND_FX3_JOB_JOIN BSP_RENDER_SCALE
+.ifdef PLAYABLE_MAP_ID
+        lda     render_death_view
+        beq     :+
+        lda     render_camera+10
+        and     #$00FF
+        cmp     #2
+        bcc     :+
+        lda     #BSP_RENDER_SCALE
+        jsl     DeathViewRotate
+        inc     staging_death_view
+:
+.endif
 RendererOutputReady:
+.ifdef PLAYABLE_E1M1_PREFETCH_GAMEPLAY
+        ; Give an overdue live step or a released action tap a turn after
+        ; the painter joins and before the next selector takes ownership.
+        lda     camera_input_buttons
+        eor     #$FFFF
+        and     qc_sample_actions
+        ora     qc_live_input_overdue
+        beq     :+
+        lda     qc_input_tick
+        cmp     f:quakec_last_tick
+        beq     :+
+        lda     render_camera+10
+        and     #$00FF
+        cmp     #BSP_TECHNIQUE_TEXTURED_LIGHTMAP
+        bne     :+
+        jsl     QuakeCService
+:
+.endif
 .if BSP_RENDER_SCALE = 2
   .ifdef PLAYABLE_WEAPON_OBJ
         nop
@@ -77,12 +112,25 @@ RendererOutputReady:
   .endif
 .endif
 RendererCompositeReady:
+.ifdef PLAYABLE_MAP_ID
+        ; The death page borrows the hot mirror until its WRAM copy commits.
+        lda     staging_death_view
+        bne     :+
+.endif
         jsr     TryStartOverlappedSelector
+.ifdef PLAYABLE_MAP_ID
+:
+.endif
         RW      a8
         lda     temporal_stage_metadata_only
         bne     @StagingGateReady
+.ifdef PLAYABLE_MAP_ID
+        jsl     WaitForSafeStagingFrame
+.else
         jsr     WaitForSafeStagingFrame
+.endif
 @StagingGateReady:
+        sei
         VBL_off
         RW      a16
         lda     demo_schedule_revision
@@ -103,8 +151,21 @@ FrameReadyPublished:
         RW_forced a8i16
         lda     RDNMI                   ; Discard any VBlank deferred by DMA.
         VBL_on
+        cli
         RW_forced a16i16
+.ifdef X3_SELECTOR_YIELD_ARMED
+        lda     overlap_selector_active
+        beq     :+
+        lda     #X3_SELECTOR_YIELD_ARMED
+        sta     overlap_selector_active
+:
+.endif
         jsr     JoinOverlappedSelector
+.ifdef X3_SELECTOR_YIELD_ARMED
+        lda     overlap_selector_active
+        cmp     #X3_PAINTER_PRELAUNCHED
+        beq     JoinPrelaunchedPainter
+.endif
 .if BSP_RENDER_SCALE = 2 && !.defined(PLAYABLE_WEAPON_OBJ)
         jsr     RestoreStagingWorld
 .endif
@@ -117,6 +178,7 @@ DiscardStaleStage:
         RW      a8
         lda     RDNMI
         VBL_on
+        cli
         RW      a16
         jsr     JoinOverlappedSelector
 .if BSP_RENDER_SCALE = 2 && !.defined(PLAYABLE_WEAPON_OBJ)
@@ -125,6 +187,27 @@ DiscardStaleStage:
         stz     prefetched_selector_valid
         stz     stage_frame_required
         jmp     MainLoop
+.ifdef X3_SELECTOR_YIELD_ARMED
+JoinPrelaunchedPainter:
+        RW_forced a16i16
+        jsr     PrelaunchedRenderCurrent
+        bcc     @Join
+        jsr     DeferPrefetchedGameplay
+@Join:
+        jsr     RenderTextureJoin
+        stz     overlap_selector_active
+        jsr     PrelaunchedRenderCurrent
+        bcc     @Discard
+        lda     #1
+        sta     stage_frame_required
+        jmp     RenderFrameComplete
+@Discard:
+        stz     stage_frame_required
+        lda     deferred_gameplay_tick
+        beq     :+
+        jsr     ServiceDeferredGameplay
+:       jmp     MainLoop
+.endif
 .include "quake/FrameStaging.s"
 StageCommand:
         RW_forced a16i16
@@ -143,6 +226,9 @@ StageCommandLiveCamera:
         lda     camera_y
         sta     render_camera_q8+2
         lda     camera_z
+.ifdef PLAYABLE_MAP_ID
+        jsl     DeathViewEye
+.endif
         sta     render_camera_q8+4
         lda     yaw_index
         and     #CAMERA_ANGLE_MASK
@@ -162,7 +248,11 @@ StageCommandLiveCamera:
         xba
         and     #$00FF
         sta     render_camera+6
+.ifdef PLAYABLE_MAP_ID
+        lda     render_camera_q8+4
+.else
         lda     camera_z
+.endif
         sec
         sbc     #BSP_WORLD_START_Z_Q8
         xba
@@ -307,6 +397,16 @@ StageCommandSnapshotReady:
 .ifdef PLAYABLE_SWITCHED_LIGHTS
         jsr     SwitchedStageFlat
 .endif
+.ifdef PLAYABLE_E1M1_SHADED_PROJECTOR
+  .if (BSP_RENDER_SCALE = 2) && (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID)
+        lda     render_camera+10
+        and     #$00FF
+        cmp     #$0003
+        bne     :+
+        jsr     SyncFlatMonotoneOverlay
+:
+  .endif
+.endif
 
         RW      a8
         lda     render_camera+0
@@ -366,7 +466,16 @@ StageCommandSnapshotReady:
 .endif
         lda     render_camera+14
         sta     f:GSU_DATA_BASE+GSU_ALIAS_RENDER_ROW_OFFSET
+.ifdef BSP_START_FIREBALL_SPRITE
+        jsl     StartFireballPose
+.endif
         RW_forced a16i16
+.ifdef BSP_START_TORCH_SMALL_END
+        lda     f:start_torch_clock
+        cmp     f:start_torch_staged_clock
+        beq     StageCommandFrozen
+        jmp     StageCommandRetry
+.endif
 StageCommandFrozen:
         jmp     StageAliasVisibilityArchive
 .include "quake/AliasVisibilityArchive.s"
@@ -418,6 +527,9 @@ RenderRunSelector:
         ; Force the runtime mode back to 8-bit before the immediate below;
         ; relying on assembler width tracking across JSR would misdecode it.
         RW_forced a16i16
+.ifdef VISIBILITY_STREAM_HAS_CONTACTS
+        jsr     VisibilityStreamSelectBank
+.endif
         inc     gsu_job_counter
         RW_forced a8i16
         FX3_JOB_START FX3_SCMR_128X128_4BPP_ROM, .loword(GSU_SelectVisibility), set

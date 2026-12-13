@@ -85,11 +85,48 @@ class SourceLine:
     text: str
 
 
+_EMPTY_FROZENSET: frozenset[str] = frozenset()
+_ANNOTATION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (
+        name,
+        re.compile(rf"\bgsu-lint:\s*{re.escape(policy.annotation)}\b", re.IGNORECASE),
+    )
+    for name, policy in REGISTER_POLICIES.items()
+    if policy.annotation
+)
+
+
 @dataclass(frozen=True)
 class Macro:
     name: str
     parameters: tuple[str, ...]
     body: tuple[SourceLine, ...]
+    param_patterns: tuple[tuple[str, re.Pattern[str], re.Pattern[str]], ...] = ()
+
+    @classmethod
+    def create(
+        cls,
+        name: str,
+        parameters: tuple[str, ...],
+        body: tuple[SourceLine, ...],
+    ) -> "Macro":
+        patterns = tuple(
+            (
+                parameter,
+                re.compile(r"\{" + re.escape(parameter) + r"\}", re.IGNORECASE),
+                re.compile(
+                    r"(?<![A-Za-z0-9_@.])" + re.escape(parameter) + r"(?![A-Za-z0-9_@.])",
+                    re.IGNORECASE,
+                ),
+            )
+            for parameter in parameters
+        )
+        return cls(
+            name=name,
+            parameters=parameters,
+            body=body,
+            param_patterns=patterns,
+        )
 
 
 @dataclass(frozen=True)
@@ -152,6 +189,11 @@ class _ScanState:
 
 
 def _split_comment(text: str) -> tuple[str, str]:
+    if ";" not in text:
+        return text, ""
+    if '"' not in text and "'" not in text:
+        head, _, tail = text.partition(";")
+        return head, tail
     quote: str | None = None
     escaped = False
     for index, character in enumerate(text):
@@ -176,19 +218,31 @@ def _strip_comment(text: str) -> str:
 
 
 def _annotations(text: str) -> frozenset[str]:
-    comment = _split_comment(text)[1].lower()
-    return frozenset(
-        name
-        for name, policy in REGISTER_POLICIES.items()
-        if policy.annotation
-        and re.search(
-            rf"\bgsu-lint:\s*{re.escape(policy.annotation)}\b",
-            comment,
-        )
-    )
+    if "gsu-lint" not in text and "GSU-LINT" not in text and "gsu-lint" not in text.lower():
+        return _EMPTY_FROZENSET
+    comment = _split_comment(text)[1]
+    if not comment:
+        return _EMPTY_FROZENSET
+    matched = [
+        name for name, pattern in _ANNOTATION_PATTERNS if pattern.search(comment)
+    ]
+    return frozenset(matched) if matched else _EMPTY_FROZENSET
 
 
 def _split_operands(text: str) -> list[str]:
+    if not text:
+        return []
+    if "," not in text:
+        stripped = text.strip()
+        return [stripped] if stripped else []
+    if (
+        '"' not in text
+        and "'" not in text
+        and "(" not in text
+        and "[" not in text
+        and "{" not in text
+    ):
+        return [part.strip() for part in text.split(",")]
     operands: list[str] = []
     current: list[str] = []
     quote: str | None = None
@@ -250,23 +304,41 @@ def _macro_parameters(text: str) -> tuple[str, ...]:
     return tuple(value.lower() for value in text.split())
 
 
-def _read_lines(path: Path) -> list[SourceLine]:
-    return [
+def _read_lines(
+    path: Path, line_cache: dict[Path, tuple[SourceLine, ...]] | None = None
+) -> tuple[SourceLine, ...]:
+    if line_cache is not None and path in line_cache:
+        return line_cache[path]
+    lines = tuple(
         SourceLine(path=path, number=index, text=text)
         for index, text in enumerate(
             path.read_text(encoding="utf-8", errors="replace").splitlines(), start=1
         )
-    ]
+    )
+    if line_cache is not None:
+        line_cache[path] = lines
+    return lines
 
 
-def _resolve_include(name: str, source: Path, include_dirs: Sequence[Path]) -> Path:
+def _resolve_include(
+    name: str,
+    source: Path,
+    include_dirs: Sequence[Path],
+    include_cache: dict[tuple[Path, str], Path] | None = None,
+) -> Path:
+    cache_key = (source.parent, name)
+    if include_cache is not None and cache_key in include_cache:
+        return include_cache[cache_key]
     candidates = (
         source.parent / name,
         *(directory / name for directory in include_dirs),
     )
     for candidate in candidates:
         if candidate.is_file():
-            return candidate.resolve()
+            resolved = candidate.resolve()
+            if include_cache is not None:
+                include_cache[cache_key] = resolved
+            return resolved
     raise FileNotFoundError(f"{source}: unable to resolve include {name!r}")
 
 
@@ -276,12 +348,14 @@ def _collect_macros(
     macros: dict[str, Macro],
     defines: dict[str, str],
     visited: set[Path],
+    line_cache: dict[Path, tuple[SourceLine, ...]] | None = None,
+    include_cache: dict[tuple[Path, str], Path] | None = None,
 ) -> None:
     path = path.resolve()
     if path in visited:
         return
     visited.add(path)
-    lines = _read_lines(path)
+    lines = _read_lines(path, line_cache)
     index = 0
 
     while index < len(lines):
@@ -289,8 +363,12 @@ def _collect_macros(
         code = _strip_comment(line.text)
         include = INCLUDE_PATTERN.match(code)
         if include:
-            included = _resolve_include(include.group(1), path, include_dirs)
-            _collect_macros(included, include_dirs, macros, defines, visited)
+            included = _resolve_include(
+                include.group(1), path, include_dirs, include_cache
+            )
+            _collect_macros(
+                included, include_dirs, macros, defines, visited, line_cache, include_cache
+            )
             index += 1
             continue
 
@@ -321,7 +399,7 @@ def _collect_macros(
             index += 1
         if index >= len(lines):
             raise ValueError(f"{path}:{line.number}: unterminated macro {name!r}")
-        macros[name.lower()] = Macro(
+        macros[name.lower()] = Macro.create(
             name=name,
             parameters=_macro_parameters(macro_start.group(2)),
             body=tuple(body),
@@ -330,18 +408,33 @@ def _collect_macros(
 
 
 def _substitute_macro(text: str, macro: Macro, arguments: Sequence[str]) -> str:
+    if not macro.parameters:
+        return text
     output = text
+    lower = output.lower()
+    if macro.param_patterns:
+        for index, (parameter, brace_re, word_re) in enumerate(macro.param_patterns):
+            if parameter not in lower:
+                continue
+            value = arguments[index] if index < len(arguments) else ""
+            output = brace_re.sub(lambda _m, v=value: v, output)
+            output = word_re.sub(lambda _m, v=value: v, output)
+            lower = output.lower()
+        return output
     for index, parameter in enumerate(macro.parameters):
+        if parameter not in lower:
+            continue
         value = arguments[index] if index < len(arguments) else ""
         output = re.sub(
-            r"\{" + re.escape(parameter) + r"\}", value, output, flags=re.IGNORECASE
+            r"\{" + re.escape(parameter) + r"\}", lambda _m, v=value: v, output, flags=re.IGNORECASE
         )
         output = re.sub(
             r"(?<![A-Za-z0-9_@.])" + re.escape(parameter) + r"(?![A-Za-z0-9_@.])",
-            value,
+            lambda _m, v=value: v,
             output,
             flags=re.IGNORECASE,
         )
+        lower = output.lower()
     return output
 
 
@@ -593,6 +686,65 @@ def _check_loop_contract(
     state.loop_target_seen = False
 
 
+def _macros_with_annotations(macros: dict[str, Macro]) -> frozenset[str]:
+    """Return macros whose body (or transitive callees) contains a gsu-lint annotation."""
+
+    result: set[str] = set()
+    callers: dict[str, set[str]] = {}
+    for name, macro in macros.items():
+        for line in macro.body:
+            if _annotations(line.text):
+                result.add(name)
+            parsed = _statement(line.text)
+            if parsed and parsed[0] in macros:
+                callers.setdefault(parsed[0], set()).add(name)
+    pending = list(result)
+    while pending:
+        callee = pending.pop()
+        for caller in callers.get(callee, ()):
+            if caller not in result:
+                result.add(caller)
+                pending.append(caller)
+    return frozenset(result)
+
+
+def _macros_writing_any_destination(
+    macros: dict[str, Macro], defines: dict[str, str]
+) -> frozenset[str]:
+    """Return macros whose closure emits at least one destination/selector/mutation op."""
+
+    result: set[str] = set()
+    callers: dict[str, set[str]] = {}
+    for name, macro in macros.items():
+        for line in macro.body:
+            parsed = _statement(line.text)
+            if not parsed:
+                continue
+            opcode, operands = parsed
+            visited: set[str] = set()
+            while opcode in defines and opcode not in visited:
+                visited.add(opcode)
+                suffix = ", ".join(operands)
+                replacement = _statement(f"{defines[opcode]} {suffix}".rstrip())
+                if not replacement:
+                    break
+                opcode, operands = replacement
+            normalized = OPCODE_ALIASES.get(opcode, opcode)
+            if operands and normalized in DESTINATION_OPS | SELECTOR_OPS | MUTATION_OPS:
+                result.add(name)
+            if opcode in macros:
+                callers.setdefault(opcode, set()).add(name)
+
+    pending = list(result)
+    while pending:
+        callee = pending.pop()
+        for caller in callers.get(callee, ()):
+            if caller not in result:
+                result.add(caller)
+                pending.append(caller)
+    return frozenset(result)
+
+
 def _macros_writing_register(
     register: str,
     macros: dict[str, Macro],
@@ -600,6 +752,7 @@ def _macros_writing_register(
 ) -> frozenset[str]:
     """Find macros whose emitted closure can write one fixed register."""
 
+    writers = _macros_writing_any_destination(macros, defines)
     result: set[str] = set()
     callers: dict[str, set[str]] = {}
     for name, macro in macros.items():
@@ -622,7 +775,10 @@ def _macros_writing_register(
                     normalized in DESTINATION_OPS | SELECTOR_OPS | MUTATION_OPS
                     and _register(operands[0], defines) == register
                 )
-                or any(_register(operand, defines) == register for operand in operands)
+                or (
+                    opcode in writers
+                    and any(_register(operand, defines) == register for operand in operands)
+                )
             ):
                 result.add(name)
             if opcode in macros:
@@ -766,17 +922,20 @@ def _scan_file(
     expanded_macros: frozenset[str],
     r14_macros: frozenset[str],
     r15_macros: frozenset[str],
+    kernel_expand_macros: frozenset[str],
     state: _ScanState,
     kernels: list[str],
     violations: list[LintViolation],
     include_stack: tuple[Path, ...],
+    line_cache: dict[Path, tuple[SourceLine, ...]] | None = None,
+    include_cache: dict[tuple[Path, str], Path] | None = None,
 ) -> None:
     path = path.resolve()
     if path in include_stack:
         chain = " -> ".join(str(value) for value in (*include_stack, path))
         raise ValueError(f"recursive include while scanning cache kernel: {chain}")
 
-    lines = _read_lines(path)
+    lines = _read_lines(path, line_cache)
     index = 0
     while index < len(lines):
         line = lines[index]
@@ -787,7 +946,9 @@ def _scan_file(
 
         include = INCLUDE_PATTERN.match(code)
         if include:
-            included = _resolve_include(include.group(1), path, include_dirs)
+            included = _resolve_include(
+                include.group(1), path, include_dirs, include_cache
+            )
             _scan_file(
                 included,
                 include_dirs,
@@ -796,10 +957,13 @@ def _scan_file(
                 expanded_macros,
                 r14_macros,
                 r15_macros,
+                kernel_expand_macros,
                 state,
                 kernels,
                 violations,
                 (*include_stack, path),
+                line_cache,
+                include_cache,
             )
             index += 1
             continue
@@ -852,6 +1016,7 @@ def _scan_file(
                 macros,
                 defines,
                 violations,
+                expand_macros=kernel_expand_macros,
             )
         else:
             normalized = OPCODE_ALIASES.get(opcode, opcode)
@@ -942,10 +1107,15 @@ def lint_gsu_special_registers(
     include_paths = tuple(Path(path).resolve() for path in include_dirs)
     macros: dict[str, Macro] = {}
     defines: dict[str, str] = {}
-    _collect_macros(source, include_paths, macros, defines, set())
+    line_cache: dict[Path, tuple[SourceLine, ...]] = {}
+    include_cache: dict[tuple[Path, str], Path] = {}
+    _collect_macros(
+        source, include_paths, macros, defines, set(), line_cache, include_cache
+    )
     romb_macros = _macros_containing_romb(macros, defines)
     r14_macros = _macros_writing_register("r14", macros, defines)
     r15_macros = _macros_writing_register("r15", macros, defines)
+    kernel_expand_macros = r14_macros | r15_macros | _macros_with_annotations(macros)
     expanded_macros = (
         romb_macros
         | _macros_containing_loop(macros, defines)
@@ -962,10 +1132,13 @@ def lint_gsu_special_registers(
         expanded_macros,
         r14_macros,
         r15_macros,
+        kernel_expand_macros,
         state,
         kernels,
         violations,
         (),
+        line_cache,
+        include_cache,
     )
     if state.kernel:
         raise ValueError(f"{source}: cache kernel {state.kernel!r} has no matching end")

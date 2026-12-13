@@ -1,4 +1,4 @@
-.if (.defined(QUAKE_MSU_WORLD_KEEP) || .defined(PLAYABLE_SHORT_LIGHTMAP_CARRY)) && (BSP_RENDER_SCALE = 2)
+.if .defined(PLAYABLE_SHORT_LIGHTMAP_CARRY) || (.defined(QUAKE_MSU_WORLD_KEEP) && (BSP_RENDER_SCALE = 2))
 .include "quake/MsuShortCarry.sgs"
 .ifdef QUAKE_MSU_WORLD_KEEP
 .pushseg

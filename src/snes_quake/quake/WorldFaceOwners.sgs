@@ -14,7 +14,6 @@
 .endif
         iwt     R4, #BSP_WORLD_FACE_OWNERS_ROM_ADDRESS + PLAYABLE_FACE_OWNER_HEADER
 .else
-        with    R0
         add     R0
         iwt     R4, #BSP_WORLD_FACE_OWNERS_ROM_ADDRESS
 .endif

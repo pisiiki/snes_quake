@@ -140,6 +140,7 @@ def alias_payloads_for_map(bundle, manifest):
         mdlWorldUnitsPerTexel=density,
         packedWorld=packed,
         cameraPositionUnits=row.get("cameraPositionUnits", 16),
+        **({"allWeaponsObj": True} if row.get("allWeaponsObj") is True else {}),
         aliasMetadata=identity(outputs[Path("QuakeBSPAliasAssets.json")]),
         palette=identity(outputs[Path("QuakeBSPTexturePalette.bin")]),
     )

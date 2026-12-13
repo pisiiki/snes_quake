@@ -89,7 +89,7 @@ PickupBuildPalette:
         pha
         plb
         RW      a16
-.ifdef PICKUP_BLEND_PACKED
+.if .defined(PICKUP_BLEND_PACKED) || (.defined(PLAYABLE_E1M1_TRACE_LAYOUT) && .defined(PLAYABLE_MAP_ID))
         jsl     PickupBuildDryColors
 .else
         PICKUP_COLOR_LOOP PICKUP_BLEND, 90*32
@@ -101,7 +101,7 @@ PickupBuildPalette:
         plb
         rtl
 
-.ifdef PICKUP_BLEND_PACKED
+.if .defined(PICKUP_BLEND_PACKED) || (.defined(PLAYABLE_E1M1_TRACE_LAYOUT) && .defined(PLAYABLE_MAP_ID))
 .include "quake/PickupDryColors.s"
 .endif
 

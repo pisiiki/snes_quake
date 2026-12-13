@@ -71,7 +71,8 @@ class QuakeAudioSession
     explicit QuakeAudioSession(const QuakeSoundAssets* assets);
     explicit QuakeAudioSession(std::span<const std::uint8_t> gameplay_pak);
     void play_live(std::string_view sound, std::uint16_t entity, std::uint8_t channel,
-                   std::uint8_t volume, std::uint8_t attenuation, Vec3 origin);
+                   std::uint8_t volume, std::uint8_t attenuation, Vec3 origin, bool stationary = false);
+    void set_live_leaf_ambience(const std::array<std::uint8_t, 2>& volumes);
     void reset_live();
     ~QuakeAudioSession();
 

@@ -145,7 +145,7 @@ T4RestoreTemplateSampleAbsolutePowerOfTwoSingleBankRegisters:
         ; Keep the established general row router byte-for-byte: moving the
         ; uncommon-width continuation out of this cache window costs more on
         ; those faces than fixing the dominant width saves.
-.if .defined(PLAYABLE_RECTANGULAR_POT_SAMPLER) && (BSP_RENDER_SCALE = 2)
+.ifdef PLAYABLE_RECTANGULAR_POT_SAMPLER
         lm      R1, (TEXTURE_WRAP_MASK_S)
 .else
         lm      R1, (TEXTURE_SPAN_SHADE_Q8)
@@ -158,7 +158,7 @@ T4RestoreTemplateSampleAbsolutePowerOfTwoSingleBankRegisters:
   .endrepeat
         to      R5
         lsr
-.if .defined(PLAYABLE_RECTANGULAR_POT_SAMPLER) && (BSP_RENDER_SCALE = 2)
+.ifdef PLAYABLE_RECTANGULAR_POT_SAMPLER
         lm      R1, (TEXTURE_SPAN_SHADE_Q8)
 .endif
         with    R6
@@ -166,7 +166,7 @@ T4RestoreTemplateSampleAbsolutePowerOfTwoSingleBankRegisters:
         lm      R12, (TEXTURE_STEP_SHADE_Q8)
         jmp     R12
         with    R6
-.if .defined(PLAYABLE_RECTANGULAR_POT_SAMPLER) && (BSP_RENDER_SCALE = 2)
+.ifdef PLAYABLE_RECTANGULAR_POT_SAMPLER
         ; The second mask load occupies the old three-byte padding.
 .else
   .repeat 3

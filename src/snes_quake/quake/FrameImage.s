@@ -44,6 +44,7 @@ LoadFramePipelineImage:
 .endif
         ; Clear the tile rows that back the active viewport.
 .ifdef QC_HEALTH_COUNT
+        ldy     #BSP_VIEW_STAGE_BYTES-3
         jsr     QuakeCClearVisibleOutput
 .else
         lda     #0

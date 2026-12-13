@@ -26,7 +26,11 @@ ShotObliqueSafeSide:
         tay                            ; Keep the directory entry across the lookup.
         and     #$003e
         tax
+.ifdef PLAYABLE_E1M1_TRACE_LAYOUT
+        lda     z:w_biased_from_dp,x
+.else
         lda     a:w_biased_from,x
+.endif
         xba
         and     #$00f8
         lsr
@@ -66,8 +70,13 @@ ShotObliqueSafeSide:
 ShotObliqueDiagonalSide:
         RW_assume a16i16
         tax
+.if .defined(PLAYABLE_E1M1_TRACE_LAYOUT) .and .defined(PLAYABLE_MAP_ID)
+        lda     z:w_axial_span
+        ora     z:w_axial_span+2
+.else
         lda     a:w_axial_span
         ora     a:w_axial_span+2
+.endif
         bmi     @Unknown
         txa
         and     #$3fff

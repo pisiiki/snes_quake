@@ -16,7 +16,6 @@ SkyFloatAdd24:
         lm      R10, (SF_ASIGN)
         lm      R12, (SF_BSIGN)
         move    R0, R4
-        with    R0
         or      R5
         bne     @ANonzero
         nop
@@ -27,14 +26,12 @@ SkyFloatAdd24:
         GSU_ABSOLUTE_GOTO @Publish
 @ANonzero:
         move    R0, R6
-        with    R0
         or      R7
         bne     @BothNonzero
         nop
         GSU_ABSOLUTE_GOTO @Publish
 @BothNonzero:
         move    R0, R8
-        with    R0
         sub     R9
         bmi     @Swap
         nop

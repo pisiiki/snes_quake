@@ -2,7 +2,8 @@
 ; chunks. OAM is published with the final world page.
 .segment "ZEROPAGE"
 weapon_obj_pointer: .res 3
-weapon_obj_bob: .res 1
+weapon_obj_bob_groups: .res 2
+weapon_obj_bob_shift: .res 2
 
 .segment "LORAM"
 weapon_obj_resident: .res 2
@@ -18,6 +19,7 @@ weapon_obj_short_upload: .res 2
 weapon_obj_menu_shadow_dirty: .res 1
 weapon_obj_tint_effect: .res 1
 weapon_obj_palette_key: .res 1
+weapon_obj_shifted_oam: .res 1
 WEAPON_OBJ_DAMAGE_TINT = 4
 WEAPON_OBJ_SHOT_TINT = 8
 WEAPON_OBJ_QUAD_TINT = 12
@@ -32,7 +34,7 @@ WeaponObjOam = RuntimeMenuOAM
 .assert WEAPON_OBJ_CHUNKS = BSP_TEXTURE_UPLOAD_CHUNKS, error, "World and OBJ upload chunk counts differ"
 WeaponObjChunkOffsets:
 .repeat WEAPON_OBJ_CHUNKS, i
-        .word i*WEAPON_OBJ_CHR_DESC
+        .word i*WEAPON_OBJ_CHR_DESC+4
 .endrepeat
 
 .segment "CODE"
@@ -73,16 +75,15 @@ WeaponObjBoot:
 
 WeaponObjBootPresent:
         RW_assume a8i16
+        jsr     PlayableEnsureArchive
         RW      a16
         lda     staging_weapon_frame
         beq     @Done
         sta     presented_weapon_frame
         stz     upload_slot
+        ldx     #$1801
+        stx     DMAP7
         RW      a8
-        lda     #1
-        sta     DMAP7
-        lda     #$18
-        sta     BBAD7
         lda     #$80
         sta     VMAINC
         RW      a16
@@ -109,6 +110,10 @@ WeaponObjPrepareWorld:
         RW_assume a16i16
         stz     weapon_obj_frozen
 .if !.defined(QC_HUB_WARNING_COUNT) .or .defined(QC_E1M1_HINTS)
+.ifdef PLAYABLE_MAP_ID
+        lda     render_death_view
+        bne     @Publish
+.endif
         lda     weapon_obj_menu_pending
         bne     @Publish
         lda     render_camera+10
@@ -185,10 +190,6 @@ WeaponObjUploadChunk:
         lda     slot_weapon_frame,x
         and     #$00ff
         beq     @Done
-.if .defined(QC_NAIL_COUNT) || .defined(QC_CAMPAIGN_ITEMS)
-        cmp     #BSP_WEAPON_NAIL_IDLE
-        bcs     @Done
-.endif
         cmp     weapon_obj_resident
         beq     @Done
         cmp     weapon_obj_alternate
@@ -208,26 +209,40 @@ WeaponObjUploadChunk:
         lda     f:WeaponObjChunkOffsets,x
         tay
         lda     [weapon_obj_pointer],y
+        beq     @Done
+        sta     DAS7L
+        dey
+        dey
+        dey
+        dey
+        lda     [weapon_obj_pointer],y
         lsr
         sta     VMADDL
         iny
         iny
         lda     [weapon_obj_pointer],y
-        clc
-        adc     #.loword(WEAPON_OBJ_CHR)
+        asl                             ; Word offset -> 17-bit byte offset; C = bit 16.
+        ldx     #.hiword(WEAPON_OBJ_CHR_SEEK)
+        bcc     :+
+        inx
+:       clc
+        adc     #.loword(WEAPON_OBJ_CHR_SEEK)
+        sta     f:$002000
+        txa
+        adc     #0
+        sta     f:$002002
+        lda     #$2001                 ; Fixed A-bus source, paired VRAM ports.
         sta     A1T7L
-        iny
-        iny
-        lda     [weapon_obj_pointer],y
-        beq     @Done
-        sta     DAS7L
         RW      a8
-        lda     #^WEAPON_OBJ_CHR
-        sta     A1B7
+        stz     A1B7
+        lda     #$09
+        sta     DMAP7
+        jsr     PlayableWaitArchiveReady
         lda     #$80
         sta     MDMAEN
-        RW      a16
+        rts
 @Done:
+        RW_assume a16i16
         RW      a8
         rts
 
@@ -239,10 +254,6 @@ WeaponObjPresent:
         jmp     WeaponObjHide
 :
         and     #$00ff
-.if .defined(QC_NAIL_COUNT) || .defined(QC_CAMPAIGN_ITEMS)
-        cmp     #BSP_WEAPON_NAIL_IDLE
-        bcs     @NoWeapon
-.endif
         cmp     weapon_obj_resident
         beq     @Resident
         tax
@@ -267,77 +278,113 @@ WeaponObjPresent:
 :
         lda     weapon_obj_resident
         jsr     WeaponObjSelect
-        lda     weapon_obj_pointer
-        clc
-        adc     #WEAPON_OBJ_CHUNKS*WEAPON_OBJ_CHR_DESC
-        sta     weapon_obj_pointer
-        lda     weapon_obj_oam_word
-        and     #$ff00
-        bne     @Bobbing
-        lda     weapon_obj_pointer
-        sta     A1T7L
         ldx     #0
         stx     OAMADDL
         ldx     #$0400
         stx     DMAP7
-        ldx     #544
+        lda     weapon_obj_pointer
+        clc
+        adc     #WEAPON_OBJ_CHUNKS*WEAPON_OBJ_CHR_DESC
+        sta     weapon_obj_pointer
+        lda     [weapon_obj_pointer]
+        sta     weapon_obj_bob_groups
+        inc     weapon_obj_pointer
+        inc     weapon_obj_pointer
+        lda     weapon_obj_bob_groups
+        beq     @Empty
+        lda     weapon_obj_oam_word
+        and     #$ff00
+        bne     @Bobbing
+@Unshifted:
+        lda     weapon_obj_pointer
+        sta     A1T7L
+        lda     weapon_obj_bob_groups
+        .repeat 5
+        asl
+        .endrepeat
+        tax
         stx     DAS7L
-        RW      a8
-        lda     weapon_obj_pointer+2
-        sta     A1B7
-        lda     #$80
-        sta     MDMAEN
-        bra     @Enable
+        clc
+        adc     weapon_obj_pointer
+        tay
+        jsr     WeaponObjDmaRom
+        jmp     @PadAndHigh
+@Empty:
+        ldx     #0
+        ldy     weapon_obj_pointer
+        jmp     @PadAndHigh
 @Bobbing:
         RW_forced a16i16
-        ldy     #0
-        ldx     #.loword(WeaponObjOam)
-        lda     weapon_obj_oam_word
-        xba
         asl
+        bpl     :+
+        dec                             ; Seed negative additions with carry set.
+:       sta     weapon_obj_bob_shift
+        ldy     weapon_obj_pointer
+        ldx     #0
+        ; DBR addresses the template's ROM bank. The CPU copy leaves the
+        ; WRAM data port untouched across interrupted foreground DMA.
+        phb
         RW      a8
-        sta     weapon_obj_bob
+        lda     weapon_obj_pointer+2
+        pha
+        plb
+        RW      a16
+@Shift:
+        ; All source Y coordinates, including padding, stay in range for
+        ; either shift direction. ADC therefore preserves carry across a group.
+        lda     z:weapon_obj_bob_shift
+        asl
+        .repeat 8, sprite
+        lda     a:sprite*4,y
+        adc     z:weapon_obj_bob_shift
+        sta     f:WeaponObjOam+sprite*4,x
+        lda     a:sprite*4+2,y
+        sta     f:WeaponObjOam+sprite*4+2,x
+        .endrepeat
+        txa
+        clc
+        adc     #32
+        tax
+        tya
+        clc
+        adc     #32
+        tay
+        dec     weapon_obj_bob_groups
+        beq     :+
+        jmp     @Shift
+:
+        plb
+        stx     DAS7L
+        lda     #.loword(WeaponObjOam)
+        sta     A1T7L
+        RW      a8
         lda     #1
         sta     weapon_obj_menu_shadow_dirty
-@Copy:
-        lda     [weapon_obj_pointer],y
-        sta     a:$0000,x
-        iny
-        inx
-        lda     [weapon_obj_pointer],y
-        cmp     #224
-        bcs     :+
-        clc
-        adc     weapon_obj_bob
-:
-        sta     a:$0000,x
-        iny
-        inx
-        RW      a16
-        lda     [weapon_obj_pointer],y
-        sta     a:$0000,x
-        iny
-        iny
-        inx
-        inx
-        cpy     #512
-        beq     @High
+        sta     weapon_obj_shifted_oam
+        lda     #^WeaponObjOam
+        jsr     WeaponObjDmaGo
+@PadAndHigh:
+        RW_assume a16i16
+        ; X = active low-OAM bytes (0..512), Y = pointer to 32-byte high OAM.
+        stx     weapon_obj_bob_groups
+        lda     #512
+        sec
+        sbc     weapon_obj_bob_groups
+        beq     @HighOam
+        sta     DAS7L
+        lda     #.loword(WEAPON_OBJ_OAM_PAD)
+        sta     A1T7L
         RW      a8
-        bra     @Copy
-@High:
-        lda     [weapon_obj_pointer],y
-        sta     a:$0000,x
-        iny
-        iny
-        inx
-        inx
-        cpy     #544
-        bne     @High
-        OAM_memcpy WeaponObjOam
-        RW      a16
-        RW      a8
+        lda     #^WEAPON_OBJ_OAM_PAD
+        jsr     WeaponObjDmaGo
+@HighOam:
+        RW_assume a16i16
+        sty     A1T7L
+        lda     #32
+        sta     DAS7L
+        jsr     WeaponObjDmaRom
 @Enable:
-        RW_forced a8i16
+        RW      a8
 .ifdef PLAYABLE_MAP_ID
         stz     status_hud_obj_blanked
         lda     #1
@@ -358,25 +405,72 @@ WeaponObjHide:
         sta     TM
         RW      a16
         rts
+WeaponObjDmaRom:
+        RW_assume a16i16
+        RW      a8
+        lda     weapon_obj_pointer+2
+WeaponObjDmaGo:
+        RW_assume a8i16
+        sta     A1B7
+        lda     #$80
+        sta     MDMAEN
+        RW      a16
+        rts
 
 ; Every page flip needs time to arm its matching HUD tilemap. A pose or
 ; palette change can also need 544 bytes of OAM and 512 bytes of CGRAM.
+.ifdef PLAYABLE_MAP_ID
+.pushseg
+.segment "BSP_CPU_WALK_RUN"
+.endif
 WeaponObjPageCanPublish:
         RW_assume a8i16
-        ldx     #253                    ; Nine scanlines including DMA.
-        lda     upload_palette_mode
-        cmp     presented_palette_mode
-        bne     @CheckTime
+        ldx     #253                    ; Nine scanlines for palette, page and HUD.
         RW      a16
         lda     upload_slot
         asl
         tay
         lda     slot_weapon_frame,y
         cmp     weapon_obj_oam_word
+        beq     @SameWeapon
+        and     #$ff00
+        bne     @ShiftedWeapon
+        ldx     #251                    ; Eleven scanlines for OAM DMA, page and HUD.
+        ; X3 must also rearm its scroll/window HDMA when the weapon changes.
+        ; Keep the palette, HUD update and final brightness write in VBlank.
+        lda     upload_format
+        cmp     #BSP_UPLOAD_FORMAT_TEXTURE_X3
+        bne     @ChangedWeapon
+        ldx     #245
+        bra     @ChangedWeapon
+@ShiftedWeapon:
+        ldx     #240                    ; Allow a fresh mouse-polled VBlank retry and the 8x-unrolled shifted copy.
+@ChangedWeapon:
         RW      a8
-        bne     @CheckTime
-        ldx     #258                    ; Four scanlines for page and HUD setup.
-@CheckTime:
+        lda     weapon_obj_palette_key
+        and     #$03
+        cmp     upload_palette_mode
+        beq     @Check
+        ; Reserve four more scanlines for WeaponObjSyncPalette's 512B CGRAM DMA.
+        dex
+        dex
+        dex
+        dex
+        bra     @Check
+@SameWeapon:
+        RW_forced a8i16
+        lda     weapon_obj_palette_key
+        and     #$03
+        cmp     upload_palette_mode
+        bne     @Check
+        ldx     #257                    ; Five scanlines for page, HUD and digit OAM.
+@Check:
+.ifdef PLAYABLE_MAP_ID
+        jml     WeaponObjCheckScanline
+.popseg
+.endif
+WeaponObjCheckScanline:
+        RW_assume a8i16
         lda     HVBJOY
         bpl     @Late
         lda     STAT78
@@ -392,13 +486,33 @@ WeaponObjPageCanPublish:
         cmp     1,s
         plx
         RW      a8
+.ifdef PLAYABLE_MAP_ID
+        rtl
+.else
         rts
+.endif
 @Late:
         sec
+.ifdef PLAYABLE_MAP_ID
+        rtl
+.else
         rts
+.endif
 
 ; A visible world page owns the scene palette. The independent VBlank tint
 ; applies to every RGB555 color, including all five weapon OBJ palettes.
+.ifdef QC_START_LAVA_ROOT
+WeaponObjViewTint:
+        RW_assume a8i16
+        lda     runtime_menu_open
+        ora     runtime_menu_open+1
+        bne     @Dry
+        lda     f:StartViewLavaPalette
+        ora     weapon_obj_tint_effect
+        rts
+@Dry:   lda     weapon_obj_tint_effect
+        rts
+.endif
 WeaponObjSyncPalette:
         RW_assume a8i16
 .ifdef PICKUP_BLEND
@@ -407,17 +521,63 @@ WeaponObjSyncPalette:
         rts
 :
 .endif
+.ifdef QC_START_LAVA_ROOT
+        jsr     WeaponObjViewTint
+.else
         lda     weapon_obj_tint_effect
+.endif
         ora     presented_palette_mode
         cmp     weapon_obj_palette_key
         beq     @Done
+        pha
+        ldx     #256                    ; Six scanlines for 512B CGRAM DMA and HUD.
+.ifdef PLAYABLE_MAP_ID
+        jsl     WeaponObjCheckScanline
+.else
+        jsr     WeaponObjCheckScanline
+.endif
+        pla
+        bcc     :+
+        rts
+:
         sta     weapon_obj_palette_key
+.ifdef QC_START_LAVA_ROOT
+        and     #($1c | START_LAVA_VIEW_TINT)
+.else
         lda     weapon_obj_tint_effect
+.endif
         bne     @Tint
         lda     presented_palette_mode
         jmp     LoadTexturePalette
 @Tint:
+.ifdef QC_E1M1_HINTS
+        jsl     WeaponObjSyncPaletteTint
+@Done:
+        rts
+.pushseg
+.segment "BSP_CPU_PICKUP_PALETTE"
+WeaponObjSyncPaletteTint:
+        RW_assume a8i16
+.endif
         RW      a16
+.ifdef QC_START_LAVA_ROOT
+        bit     #START_LAVA_VIEW_TINT
+        beq     :+
+        and     #$001c
+        lsr
+        lsr
+        pha
+        lda     presented_palette_mode
+        and     #3
+        asl
+        clc
+        adc     presented_palette_mode
+        adc     1,s
+        adc     #12                     ; Six dry flashes and six dry artifact palettes.
+        plx
+        bra     @PaletteIndex
+:
+.endif
         and     #$001c
 .ifdef QC_POWERUP_COUNT
         cmp     #WEAPON_OBJ_SUIT_TINT
@@ -464,5 +624,10 @@ WeaponObjSyncPalette:
         stz     CGADD
         lda     #$80
         sta     MDMAEN
+.ifdef QC_E1M1_HINTS
+        rtl
+.popseg
+.else
 @Done:
         rts
+.endif

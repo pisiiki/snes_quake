@@ -1,7 +1,27 @@
 TextureProjectPolygonShaded:
-        ; Keep this vertex loop resident while its exact divider runs outside
-        ; the window. No projection arithmetic or clipping policy changes.
+        ; Run single-pass per-polygon setup uncached (5c/B vs 6c/B cold refill),
+        ; then anchor CACHE on the 16-byte-aligned vertex loop so only the loop
+        ; and hot epilogue refill cache lines.
+.ifndef PLAYABLE_E1M1_SHADED_PROJECTOR
         cache
+.endif
+.ifdef PLAYABLE_E1M1_SHADED_PROJECTOR
+        ; Batch both RAM reads before the three sm stores to avoid sm->lm stalls
+        ; and separate sm stores with iwt loads.
+        lm      R10, (CONVEX_INPUT_PTR)
+        lm      R7, (CONVEX_COUNT)
+        sm      (TEXTURE_PROJECT_RETURN), R11
+        iwt     R0, #-8192
+        sm      (CONVEX_MAX_Y), R0
+        iwt     R2, #24576
+        iwt     R5, #TEXTURE_SCREEN
+        sm      (CONVEX_SCREEN_COUNT), R7
+        bra     TextureShadeProjectLoopCache
+        nop
+        .align  GSU_CACHE_LINE_BYTES, $01
+TextureShadeProjectLoopCache:
+        cache
+.else
         sm      (TEXTURE_PROJECT_RETURN), R11
         iwt     R0, #24576
         sm      (CONVEX_MIN_Y), R0
@@ -14,6 +34,7 @@ TextureProjectPolygonShaded:
         lm      R0, (CONVEX_COUNT)
         sm      (CONVEX_SCREEN_COUNT), R0
         sm      (CONVEX_EDGE_COUNT), R0
+.endif
 TextureShadeProjectLoop:
 .ifdef PLAYABLE_E1M1_SHADED_PROJECTOR
         ; Clipped view records precede the separate screen arena. Read each
@@ -21,14 +42,13 @@ TextureShadeProjectLoop:
         .assert TEXTURE_VIEW_RECORD_BYTES = 10, error, "Shaded input record changed"
         .assert TEXTURE_SHADE_SCREEN_RECORD_BYTES = 10, error, "Shaded output record changed"
         .assert TEXTURE_VIEW_B + CONVEX_VERTEX_CAPACITY * TEXTURE_VIEW_RECORD_BYTES <= TEXTURE_SCREEN, error, "Shaded input overlaps output"
-        lm      R5, (CONVEX_CURRENT_PTR)
-        move    R10, R5
-        with    R10
+        from    R10
+        to      R4
         add     #4
-        movew   R9, (R10)
+        movew   R9, (R4)
 .else
         lm      R10, (CONVEX_CURRENT_PTR)
-        TEXTURE_LOAD_VIEW R10, CONVEX_CUR_RIGHT, CONVEX_CUR_UP, CONVEX_CUR_DEPTH, TEXTURE_CUR_S, TEXTURE_CUR_T
+        TEXTURE_LOAD_VIEW R10, CONVEX_CUR_RIGHT, CONVEX_CUR_UP, CONVEX_CUR_DEPTH, TEXTURE_CUR_S, TEXTURE_CUR_T, R0, R0, R0
         inc     R10
         inc     R10
         sm      (CONVEX_CURRENT_PTR), R10
@@ -36,46 +56,54 @@ TextureShadeProjectLoop:
 .endif
         ; Both screen components share this vertex's exact depth reciprocal.
 .ifdef PLAYABLE_E1M1_SHADED_PROJECTOR
-        move    R2, R9
+        ; Inline the bank-$70 Q12 hot-mirror lookup inside the $D880 CACHE
+        ; window, keeping R12:R13 live in registers and preserving R5/R7/R9/R10.
+        iwt     R4, #GSU_DIVIDE_Q12_HOT_MIRROR_LOOKUP_ENTRIES+1
+        from    R9
+        cmp     R4
+        bcc     TextureShadeDepthHit
+        nop
+        GSU_ABSOLUTE_GOTO TextureShadeDepthMissCold
+TextureShadeDepthHit:
+        from    R9
+        add     R9
+        add     R0
+        iwt     R4, #GSU_DIVIDE_Q12_HOT_MIRROR_OFFSET-GSU_DIVIDE_Q12_RECIPROCAL_ENTRY_BYTES
+        with    R4
+        add     R0
+        sub     R0
+        ramb
+        movew   R12, (R4)
+        inc     R4
+        inc     R4
+        movew   R13, (R4)
+        inc     R0
+        ramb
+TextureShadeDepthReady:
+        movew   R1, (R10)
 .else
         lm      R2, (CONVEX_CUR_DEPTH)
-.endif
-.if .defined(PLAYABLE_FLAT_MONOTONE_RASTER) && (BSP_RENDER_SCALE = 2)
-  .if PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID
-        .export TextureShadePrepareDepthCall, TexturePrepareDivideQ12
-TextureShadePrepareDepthCall:
-  .endif
-.endif
         jal     TexturePrepareDivideQ12
-.if .defined(PLAYABLE_FLAT_MONOTONE_RASTER) && (BSP_RENDER_SCALE = 2)
-  .if PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID
-        .assert * - TextureShadePrepareDepthCall = 5, error, "Projection depth JAL operand contract changed"
-  .endif
-.endif
         nop
-.ifdef PLAYABLE_E1M1_SHADED_PROJECTOR
-        ; Both reciprocal lookup routes preserve R5/R9. The component calls
-        ; preserve R10 and return the original denominator in R9.
-        move    R10, R5
-        movew   R1, (R10)
-        move    R2, R9
-.else
         lm      R1, (CONVEX_CUR_RIGHT)
         lm      R2, (CONVEX_CUR_DEPTH)
 .endif
 TextureShadeProjectRightCall:
+.ifdef PLAYABLE_E1M1_SHADED_PROJECTOR
+        jal     T4ConvexProjectComponentCached
+.else
         jal     ConvexProjectComponent
+.endif
 .assert * - TextureShadeProjectRightCall = 5, error, "Projection right JAL operand contract changed"
         iwt     R1, #BSP_VIEW_CENTER_X_Q7
-        with    R0
         add     R1
 .ifdef PLAYABLE_E1M1_SHADED_PROJECTOR
-        lm      R5, (CONVEX_SCREEN_PTR)
-        movew   (R5), R0
         inc     R10
         inc     R10
         movew   R1, (R10)
-        move    R2, R9
+        movew   (R5), R0
+        inc     R5
+        inc     R5
 .else
         lm      R10, (CONVEX_SCREEN_PTR)
         movew   (R10), R0
@@ -86,20 +114,24 @@ TextureShadeProjectRightCall:
         lm      R2, (CONVEX_CUR_DEPTH)
 .endif
 TextureShadeProjectUpCall:
+.ifdef PLAYABLE_E1M1_SHADED_PROJECTOR
+        jal     T4ConvexProjectComponentCached
+.else
         jal     ConvexProjectComponent
+.endif
 .assert * - TextureShadeProjectUpCall = 5, error, "Projection up JAL operand contract changed"
         iwt     R1, #BSP_VIEW_CENTER_Y_Q7
         with    R1
         sub     R0
 .ifdef PLAYABLE_E1M1_SHADED_PROJECTOR
-        ; The general component may use R5 to save R10. Reload the output
-        ; cursor after it returns. R1 remains screen Y for the bounds below.
-        lm      R5, (CONVEX_SCREEN_PTR)
-        inc     R5
-        inc     R5
+        ; R5 already points to screen Y and R10 to input up. R1 remains screen Y.
         movew   (R5), R1
         inc     R5
         inc     R5
+  .if .defined(PLAYABLE_FLAT_BRUSH_PROJECTIVE_EDGE) && ((PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID))
+        .export FlatProjectCopySTSite
+FlatProjectCopySTSite:
+  .endif
         with    R10
         add     #4
         movew   R0, (R10)
@@ -112,11 +144,31 @@ TextureShadeProjectUpCall:
         movew   (R5), R0
         inc     R10
         inc     R10
-        sm      (CONVEX_CURRENT_PTR), R10
         inc     R5
         inc     R5
+FlatProjectCopySTEnd:
+  .if .defined(PLAYABLE_FLAT_BRUSH_PROJECTIVE_EDGE) && ((PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID))
+.assert FlatProjectCopySTEnd - FlatProjectCopySTSite = 15, error, "Flat projection S/T skip stride changed"
+  .endif
+        lm      R0, (CONVEX_MAX_Y)
         movew   (R5), R9
-        move    R10, R5
+        cmp     R1
+        bpl     TextureShadeProjectMaxReady
+        nop
+        sm      (CONVEX_MAX_Y), R1
+TextureShadeProjectMaxReady:
+        with    R1
+        cmp     R2
+        bpl     TextureShadeProjectMinReady
+        inc     R5
+        move    R2, R1
+        from    R5
+        sub     #9
+        sm      (CONVEX_FORWARD_PTR), R0
+TextureShadeProjectMinReady:
+        dec     R7
+        bne     TextureShadeProjectLoop
+        inc     R5
 .else
         movew   (R10), R1
         inc     R10
@@ -132,7 +184,6 @@ TextureShadeProjectUpCall:
         lm      R0, (CONVEX_CUR_DEPTH)
         movew   (R10), R0
 
-.endif
         lm      R2, (CONVEX_MIN_Y)
   .if BSP_RENDER_SCALE = 2
         with    R1
@@ -146,15 +197,14 @@ TextureShadeProjectUpCall:
         nop
         sm      (CONVEX_MIN_Y), R1
         move    R0, R10
-        with    R0
         sub     #8
-        sm      (CONVEX_TOP_PTR), R0
+        sm      (CONVEX_FORWARD_PTR), R0
 TextureShadeProjectMinReady:
-        lm      R2, (CONVEX_MAX_Y)
   .if BSP_RENDER_SCALE = 2
-        with    R2
+        lm      R0, (CONVEX_MAX_Y)
         cmp     R1
   .else
+        lm      R2, (CONVEX_MAX_Y)
         move    R3, R2
         with    R3
         sub     R1
@@ -172,117 +222,255 @@ TextureShadeProjectMaxReady:
         beq     TextureShadeProjectVerticesDone
         nop
         GSU_ABSOLUTE_GOTO TextureShadeProjectLoop
-.ifdef PLAYABLE_E1M1_SHADED_PROJECTOR
-        ; Keep the shared projected-polygon tail and following overlays pinned.
-  .if BSP_RENDER_SCALE = 2
-        .res $9A - (* - TextureShadeProjectLoop), $01
-  .else
-        .res $9C - (* - TextureShadeProjectLoop), $01
-  .endif
-.endif
 TextureShadeProjectVerticesDone:
         lm      R0, (CONVEX_SCREEN_PTR)
         sm      (CONVEX_SCREEN_END_PTR), R0
+.endif
+.ifdef PLAYABLE_E1M1_SHADED_PROJECTOR
+TextureShadeProjectLoopDone:
+        sm      (CONVEX_SCREEN_END_PTR), R5
   .if BSP_RENDER_SCALE = 2
+        move    R0, R5
+  .endif
+TextureShadeProjectEndPtrReady:
+.endif
+  .if (BSP_RENDER_SCALE = 2) && .defined(PLAYABLE_E1M1_SHADED_PROJECTOR)
+        ; Fast path for triangles stays straight-line without pulling the
+        ; quad/polygon Y-classifier loop into cache.
+        to      R9
+        sub     #8
+        lm      R12, (CONVEX_SCREEN_COUNT)
+        from    R12
+        to      R6
+        sub     #4
+        bpl     TextureYClassifyQuad
+        sub     R0
+TextureYClassifyMonotone:
+        sm      (CONVEX_PLANE), R0
+TextureYClassifyDone:
+  .elseif BSP_RENDER_SCALE = 2
         jal     TextureFinalizeProjectedY
         nop
   .endif
-        lm      R0, (CONVEX_TOP_PTR)
-        sm      (CONVEX_FORWARD_PTR), R0
+        lm      R0, (CONVEX_FORWARD_PTR)
         sm      (CONVEX_REVERSE_PTR), R0
 
+.ifdef PLAYABLE_E1M1_SHADED_PROJECTOR
+        move    R0, R2
+.else
         lm      R0, (CONVEX_MIN_Y)
-        iwt     R1, #63
-        with    R0
+.endif
+        ibt     R1, #63
         add     R1
-  .if !(.defined(PLAYABLE_FX3_PLANE_DISTANCE) && (BSP_RENDER_SCALE = 2))
+  .if !(.defined(PLAYABLE_FX3_PLANE_DISTANCE) || .defined(PLAYABLE_E1M1_SHADED_PROJECTOR))
   .if BSP_RENDER_SCALE = 2
     .repeat 7
         asr
     .endrepeat
   .else
   .repeat 7
-        with    R0
         asr
   .endrepeat
   .endif
         moves   R0, R0
-  .endif
         bpl     TextureShadeRasterFirstYPositive
         nop
-        move    R0, #0
+        sub     R0
 TextureShadeRasterFirstYPositive:
-  .if .defined(PLAYABLE_FX3_PLANE_DISTANCE) && (BSP_RENDER_SCALE = 2)
-        ; After the signed clamp, the Q7 integer fits in one unsigned byte.
+  .else
+        bpl     TextureShadeRasterFirstYPositive
         add     R0
+        sub     R0
+TextureShadeRasterFirstYPositive:
+        ; After the signed clamp, the Q7 integer fits in one unsigned byte.
         hib
   .endif
-        move    R1, #BSP_VIEW_HEIGHT-1
-        with    R1
-        sub     R0
-        bpl     TextureShadeRasterFirstYReady
-        nop
-        bra     TextureShadeProjectRejected
-        nop
+        move    R2, R0
+        move    R1, #BSP_VIEW_HEIGHT
+        sub     R1
+        bcs     TextureShadeProjectRejected
+        dec     R1
 TextureShadeRasterFirstYReady:
-        sm      (CONVEX_RASTER_Y), R0
+        sm      (CONVEX_RASTER_Y), R2
 
         lm      R0, (CONVEX_MAX_Y)
-        iwt     R1, #65
-        with    R0
-        sub     R1
-  .if !(.defined(PLAYABLE_FX3_PLANE_DISTANCE) && (BSP_RENDER_SCALE = 2))
+  .if BSP_VIEW_HEIGHT = 67
+        sub     R1                      ; R1 = BSP_VIEW_HEIGHT - 1 = 66; R0 - 66 + 1 = R0 - 65.
+        inc     R0
+  .else
+        ibt     R3, #65
+        sub     R3
+  .endif
+  .if !(.defined(PLAYABLE_FX3_PLANE_DISTANCE) || .defined(PLAYABLE_E1M1_SHADED_PROJECTOR))
   .if BSP_RENDER_SCALE = 2
     .repeat 7
         asr
     .endrepeat
   .else
   .repeat 7
-        with    R0
         asr
   .endrepeat
   .endif
         moves   R0, R0
-  .endif
-        bpl     TextureShadeRasterLastYPositive
-        nop
-        bra     TextureShadeProjectRejected
+        bmi     TextureShadeProjectRejected
         nop
 TextureShadeRasterLastYPositive:
-  .if .defined(PLAYABLE_FX3_PLANE_DISTANCE) && (BSP_RENDER_SCALE = 2)
+  .else
+        bmi     TextureShadeProjectRejected
         add     R0
+TextureShadeRasterLastYPositive:
         hib
   .endif
-        move    R1, #BSP_VIEW_HEIGHT-1
-        move    R2, R1
-        with    R2
-        sub     R0
-        bpl     TextureShadeRasterLastYReady
+        cmp     R1
+        bcs     TextureShadeClampLastY
         nop
-        move    R0, R1
 TextureShadeRasterLastYReady:
-        lm      R1, (CONVEX_RASTER_Y)
-        move    R2, R0
-        with    R2
-        sub     R1
-        bpl     TextureShadeRasterRowsReady
-        nop
-        bra     TextureShadeProjectRejected
+        cmp     R2
+        bmi     TextureShadeProjectRejected
         nop
 TextureShadeRasterRowsReady:
         sm      (CONVEX_TOP_PTR), R0
-        move    R0, #1
-        bra     TextureShadeProjectReturn
-        nop
-TextureShadeProjectRejected:
-        move    R0, #0
-TextureShadeProjectReturn:
         lm      R11, (TEXTURE_PROJECT_RETURN)
-        ret
+        sub     R0
+        jmp     R11
+        inc     R0
+TextureShadeProjectRejected:
+        lm      R11, (TEXTURE_PROJECT_RETURN)
+        jmp     R11
+        sub     R0
+TextureShadeClampLastY:
+        move    R0, R1
+        bra     TextureShadeRasterRowsReady
         nop
-  .if .defined(PLAYABLE_FX3_PLANE_DISTANCE) && (BSP_RENDER_SCALE = 2)
-        ; Keep the following T2/T4 entry at its linked offset.
-        .res 10 + $71 - (TextureShadeProjectReturn - TextureShadeProjectVerticesDone), $01
-  .elseif BSP_RENDER_SCALE = 2
-        .res 10, $01                    ; Retired 3-byte short SM + 6-byte JAL/NOP; preserve T2/T4 entry.
+.ifdef PLAYABLE_E1M1_SHADED_PROJECTOR
+  .if BSP_RENDER_SCALE = 2
+TextureShadeProjectVerticesDone:
+        lm      R0, (CONVEX_SCREEN_PTR)
+        sm      (CONVEX_SCREEN_END_PTR), R0
+        lm      R2, (CONVEX_MIN_Y)
+        GSU_ABSOLUTE_GOTO TextureShadeProjectEndPtrReady
+  .elseif .defined(PLAYABLE_WORLD_SCREEN_CACHE)
+; Per-frame X3 Q7 world vertex screen-coordinate cache builder in the existing
+; $D940..$D9C8 NOP gap, sharing one 512B cache window with T4ConvexProjectComponentCached.
+BuildWorldScreenCacheReprimeRAM:
+        cache
+        bra     BuildWorldScreenCacheDepthReady
+        nop
+BuildWorldScreenCacheRAM:
+        cache
+BuildWorldScreenCacheLoop:
+        movew   R0, (R10)               ; outcode (R10 at +6, bank $71)
+        moves   R0, R0
+        bne     BuildWorldScreenCacheClippedJump
+        dec     R10                     ; R10 -> +5
+        dec     R10                     ; R10 -> +4 (depth)
+        movew   R9, (R10)               ; R9 = depth
+        from    R9
+        sub     #1                      ; 0 -> $FFFF (>= LOOKUP_ENTRIES)
+        iwt     R4, #GSU_DIVIDE_Q12_HOT_MIRROR_LOOKUP_ENTRIES
+        cmp     R4
+        bcs     BuildWorldScreenCacheMissCold
+        add     R0                      ; delay slot: 2*(depth-1)
+        add     R0                      ; 4*(depth-1)
+        iwt     R4, #GSU_DIVIDE_Q12_HOT_MIRROR_OFFSET
+        with    R4
+        add     R0
+        sub     R0
+        ramb                            ; bank $70
+        movew   R12, (R4)
+        inc     R4
+        inc     R4
+        movew   R13, (R4)
+        inc     R0
+        ramb                            ; bank $71
+BuildWorldScreenCacheDepthReady:
+        dec     R10
+        dec     R10
+        movew   R1, (R10)               ; up (R10 at +2)
+        jal     T4ConvexProjectComponentCached
+        iwt     R1, #BSP_VIEW_CENTER_Y_Q7
+        to      R2
+        from    R1
+        sub     R0                      ; R2 = screen_y_Q7 (preserved by 2nd jal)
+        dec     R10
+        dec     R10
+        movew   R1, (R10)               ; right (R10 at +0)
+        jal     T4ConvexProjectComponentCached
+        iwt     R1, #BSP_VIEW_CENTER_X_Q7
+        to      R1
+        add     R1                      ; R1 = screen_x_Q7
+BuildWorldScreenCacheStoreXY:
+        sub     R0
+        ramb                            ; bank $70
+        movew   (R5), R1                ; store screen_x_Q7
+        inc     R5
+        inc     R5
+        movew   (R5), R2                ; store screen_y_Q7
+        inc     R0
+        ramb                            ; bank $71
+        with    R10
+        add     #14                     ; +0 -> next +6
+        inc     R5
+        dec     R7
+        bne     BuildWorldScreenCacheLoop
+        inc     R5                      ; R5 += 4 total
+        GSU_ABSOLUTE_GOTO BuildPacketViewCacheDone
+BuildWorldScreenCacheClippedJump:
+        GSU_ABSOLUTE_GOTO BuildWorldScreenCacheClippedCold
+BuildWorldScreenCacheMissCold:
+        moves   R9, R9
+        bne     :+
+        nop
+        GSU_ABSOLUTE_GOTO BuildWorldScreenCacheZeroDepthCold
+:       sm      (CONVEX_CURRENT_PTR), R10
+        move    R2, R9
+        iwt     R10, #BuildWorldScreenCacheMissReturnRAM
+        GSU_ABSOLUTE_GOTO TextureDivideQ12HotMirrorMissCold
   .endif
+.endif
+  .if (BSP_RENDER_SCALE = 2) && .defined(PLAYABLE_E1M1_SHADED_PROJECTOR)
+TextureYClassifyQuad:
+        iwt     R10, #TEXTURE_SCREEN+2
+        movew   R3, (R9)
+        ibt     R4, #0
+        ibt     R5, #3
+TextureYClassifyLoop:
+        movew   R0, (R10)
+        to      R8
+        sub     R3
+        move    R3, R0
+        beq     TextureYClassifyFlatEdge
+        inc     R10
+        from    R4
+        xor     R8
+        bpl     TextureYRememberDirection
+        nop
+        moves   R4, R4
+        beq     TextureYRememberDirection
+        nop
+        dec     R5
+        beq     TextureYClassifyNonmonotoneStub
+        nop
+TextureYRememberDirection:
+        move    R4, R8
+TextureYClassifyNext:
+        with    R10
+        add     #9
+        dec     R12
+        bne     TextureYClassifyLoop
+        sub     R0
+        GSU_ABSOLUTE_GOTO TextureYClassifyMonotone
+TextureYClassifyFlatEdge:
+        moves   R6, R6
+        bne     TextureYClassifyNext
+        sub     R0
+        GSU_ABSOLUTE_GOTO TextureYClassifyMonotone
+TextureYClassifyNonmonotoneStub:
+        sm      (CONVEX_MIN_Y), R2
+        iwt     R11, #TextureYClassifyNonmonotoneRet
+        GSU_ABSOLUTE_GOTO TextureYClassifyNonmonotone
+TextureYClassifyNonmonotoneRet:
+        lm      R2, (CONVEX_MIN_Y)
+        GSU_ABSOLUTE_GOTO TextureYClassifyDone
+  .endif
+        .res $19C9 - (* - GSU_SelectVisibility), $01 ; Unreachable; preserve TextureRasterPolygon and T2/T4 entries.

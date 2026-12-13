@@ -35,8 +35,22 @@ QuakeCExitTick:
         beq     :+
         dec     a:qc_exit_wait
 :       lda     a:qce+QC_ENTITY_STRIDE+QC_FIELD_HEALTH
+.ifdef PLAYABLE_E1M1_WALK_RESUME_BYTES
+        beq     @NoTouch
+        bmi     @NoTouch
+        ; Union Y range of exit touch boxes 0..4 is [$17A0..$5510] (span $3D71).
+        lda     a:qc_exit_eye+2
+        sec
+        sbc     #$17A0
+        cmp     #$3D71
+        bcc     @TryTouch
+@NoTouch:
+        jmp     @DoorTarget
+@TryTouch:
+.else
         beq     @DoorTarget
         bmi     @DoorTarget
+.endif
         ldx     #0
         jsr     QCExitTouches
         bcc     :+
@@ -83,6 +97,11 @@ QuakeCExitTick:
         sta     a:.loword(quakec_exit_targets)
 @MotionStart:
         stz     a:qc_exit_updated
+.ifdef PLAYABLE_E1M1_WALK_RESUME_BYTES
+        lda     a:.loword(quakec_exit_targets)
+        ora     a:qc_exit_age_sum
+        beq     @MotionDone
+.endif
         ldx     #0
 @Motion:
         lda     a:.loword(quakec_exit_targets)
@@ -92,11 +111,17 @@ QuakeCExitTick:
         cmp     f:QCExitDurations,x
         bcs     @Next
         inc     a:qc_exit_ages,x
+.ifdef PLAYABLE_E1M1_WALK_RESUME_BYTES
+        inc     a:qc_exit_age_sum
+.endif
         bra     @Pose
 @Backward:
         lda     a:qc_exit_ages,x
         beq     @Next
         dec     a:qc_exit_ages,x
+.ifdef PLAYABLE_E1M1_WALK_RESUME_BYTES
+        dec     a:qc_exit_age_sum
+.endif
 @Pose:
         lda     a:qc_exit_ages,x
         sta     a:qc_exit_age
@@ -118,13 +143,18 @@ QuakeCExitTick:
         cmp     a:qc_exit_poses,x
         beq     @Next
         sta     a:qc_exit_poses,x
+.ifdef PLAYABLE_E1M1_WALK_RESUME_BYTES
+        jsl     QCExitStoreActive
+.else
         jsr     QCExitStoreActive
+.endif
         inc     a:qc_exit_updated
 @Next:
         inx
         inx
         cpx     #QC_E1M1_PLATFORM_FIRST*2
         bcc     @Motion
+@MotionDone:
         jsr     QCPlatformsTick
         lda     a:qc_exit_updated
         beq     @Done
@@ -150,12 +180,20 @@ QCExitInitActive:
         ldx     #(QC_E1M1_PLATFORM_FIRST-1)*2
 @Load:
         lda     #0
+.ifdef PLAYABLE_E1M1_WALK_RESUME_BYTES
+        jsl     QCExitStoreActive
+.else
         jsr     QCExitStoreActive
+.endif
         dex
         dex
         bpl     @Load
         rts
 
+.ifdef PLAYABLE_E1M1_WALK_RESUME_BYTES
+.pushseg
+.segment "BSP_CPU_WALK_RESUME"
+.endif
 ; A is the authored pose; X is the mover's word index and is preserved.
 QCExitStoreActive:
         asl
@@ -172,8 +210,11 @@ QCExitStoreActive:
         sta     a:.loword(qc_exit_active_q4),x
 .ifdef PLAYABLE_E1M1_WALK_RESUME_BYTES
         jsl     MarkTraceResultCacheDirty
-.endif
+        rtl
+.popseg
+.else
         rts
+.endif
 
 QCExitTouches:
 .repeat 3, I
