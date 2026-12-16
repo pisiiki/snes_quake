@@ -1,6 +1,13 @@
 # SNES Quake release notes
 
-[v0.1.1 performance update](#v011-performance-update) · [v0.1.0 playable preview](#v010-playable-preview) · [v0.0.3 renderer demo](#v003-renderer-demo)
+[v0.1.2 Windows build update](#v012-windows-build-update) · [v0.1.1 performance update](#v011-performance-update) · [v0.1.0 playable preview](#v010-playable-preview) · [v0.0.3 renderer demo](#v003-renderer-demo)
+
+## v0.1.2 Windows build update
+
+Run `build.cmd` from the Windows source folder. The launcher checks the build
+tools, offers to install the missing prerequisites, and uses a short asset cache
+path. It prints each map's progress on a separate line and shows a dot every ten
+seconds during asset generation. See the [build instructions](../README.md#build-from-source).
 
 ## v0.1.1 performance update
 

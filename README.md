@@ -115,45 +115,30 @@ when the map starts.
 
 ## Build from source
 
+### Build on Windows
 
-Use **x86-64 Windows or Linux** (including WSL), **CPython 3.13**, and Git.
-The first build downloads the pinned libSFX toolchain. The build extracts and
-verifies `PAK0.PAK` from the included Quake 1.06 shareware ZIP using libarchive.
+1. Download **Source code (zip)** from the release page and extract it to a folder.
+2. Open PowerShell in that folder and run `.\build.cmd`. The first build can take around 15 minutes. Dots show it’s still working.
+3. If setup offers to install missing tools, choose **Yes** and approve the Windows prompts.
+4. Find `snes_quake.sfc` and its audio files in `out\snes_quake\playable\`.
+5. Open `snes_quake.sfc` in a [MesenCE development build](https://github.com/nesdev-org/MesenCE#development-builds). A development build is required for FX3 support.
 
-- **Windows** — Install Visual Studio's **Desktop development with C++**
-  workload and MSBuild. Make sure Windows `tar.exe` is on your PATH.
-- **Linux** — Install GNU Make, a C compiler and `bsdtar` (the
-  `libarchive-tools` package on Debian and Ubuntu). Check that your
-  Python 3.13 installation includes `venv`.
+### Build on Linux or WSL
 
-Open a terminal in the standalone source directory and run the commands
-for your platform. The first command creates a virtual environment.
+1. Download **Source code (tar.gz)** from the release page and extract it.
+2. Install Git, GNU Make, a C compiler, Python 3.13 with `venv`, and `bsdtar` (`libarchive-tools` on Debian or Ubuntu).
+3. Open a terminal in the extracted folder and run:
 
-**Windows PowerShell**
+   ```sh
+   python3.13 -m venv .venv
+   .venv/bin/python -m pip install --require-hashes -r requirements.txt
+   .venv/bin/python build.py
+   ```
 
-```powershell
-py -3.13 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install --require-hashes -r requirements.txt
-.\.venv\Scripts\python.exe build.py
-```
+   The first build can take several minutes.
 
-**Linux or WSL**
-
-```sh
-python3.13 -m venv .venv
-.venv/bin/python -m pip install --require-hashes -r requirements.txt
-.venv/bin/python build.py
-```
-
-In the examples below, `python` means the same virtual environment's interpreter.
-
-To use a matching original Quake shareware `PAK0.PAK` that you already have,
-run `python build.py --pak /path/to/PAK0.PAK`. Use `--shareware /path/to/quake106.zip`
-to select a different copy of the original ZIP.
-
-The build writes the cartridge, MSU-1 files, and the build report to
-`out/snes_quake/playable/`. The report `snes_quake-build.json` records
-input provenance and the map, ROM, and sidecar identities.
+4. Find `snes_quake.sfc` and its audio files in `out/snes_quake/playable/`.
+5. Open `snes_quake.sfc` in a [MesenCE development build](https://github.com/nesdev-org/MesenCE#development-builds). A development build is required for FX3 support.
 
 ## Source and game data
 
