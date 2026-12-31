@@ -1775,7 +1775,7 @@ def world_table_include(info: dict[str, object]) -> bytes:
         f"BSP_DEMO_TRACK_POSE_COUNT = {info['demo_pose_count']}",
         *(["BSP_DEMO_PLAYBACK_SUPPORTED = 0",
            f"BSP_WORLD_FACE_OWNERS_ROM_BANK = {info['face_owner_bank']}", *(
-            f"BSP_FLY_START_{axis}_Q8 = {value}"
+            f"BSP_CAMERA_START_{axis}_Q8 = {value}"
             for axis, value in zip("XYZ", info["initial_eye_q8"], strict=True))]
           if not info.get("demo_playback_supported", 1) else []),
         f"BSP_DEMO_TRACK_BYTES = {info['demo_track_bytes']}",

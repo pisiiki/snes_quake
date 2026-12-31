@@ -1,8 +1,8 @@
 .if .defined(PLAYABLE_MAP_ID) && .defined(BSP_QUAKEC_GAMEPLAY) && .defined(PLAYABLE_E1M1_MAP_ID)
-  .if BSP_QUAKEC_GAMEPLAY && ((PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID))
+  .if BSP_QUAKEC_GAMEPLAY && ((PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID))
 FLAT_BRUSH_CONSTANT_EDGE = 1
   .endif
-  .if BSP_QUAKEC_GAMEPLAY && (BSP_RENDER_SCALE = 3) && ((PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID))
+  .if BSP_QUAKEC_GAMEPLAY && (BSP_RENDER_SCALE = 3) && ((PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID))
     .ifdef PLAYABLE_FLAT_BRUSH_PROJECTIVE_EDGE
 FLAT_BRUSH_X3_CACHED_EDGE = 1
     .else
@@ -81,30 +81,35 @@ FlatBrushProjectiveEdge:
         ; and keep base depth live in R5 across TextureEdgePerspectiveLookupPrepared.
         FlatBrushEdgeLoad R0, (CONVEX_SAMPLE_Y)
         FlatBrushEdgeStore (TEXTURE_DELTA_DEPTH), R7
-        to      R8
         sub     R5
-        from    R8
         to      R2
         sub     R2
         FlatBrushEdgeStore (CONVEX_BASE_RIGHT), R4
         move    R5, R1
     .ifdef FLAT_BRUSH_X3_CACHED_EDGE
-        with    R8
         lsr
-        with    R8
+        to      R8
         lsr
         FlatBrushEdgeStore (CONVEX_DELTA_RIGHT), R3
-        with    R2
+        from    R2
         lsr
-        with    R2
+        to      R2
         lsr
         move    R9, R2
     .else
+        move    R8, R0
         move    R9, R2
         FlatBrushEdgeStore (CONVEX_DELTA_RIGHT), R3
     .endif
         FlatBrushEdgeStore (TEXTURE_EDGE_RETURN), R11
+    .if .blank(baked_x3) && .defined(PLAYABLE_FLAT_BRUSH_PROJECTIVE_EDGE)
+        link    #3
+@LookupBra:
+        .byte   $05, <((TextureEdgePerspectiveLookupPrepared - TextureIntersectActiveEdgeShaded) - (@LookupBra - FlatBrushProjectiveEdge) - 2)
+        nop
+    .else
         jal     TextureEdgePerspectiveLookupPrepared
+    .endif
   .else
         FlatBrushEdgeStore (TEXTURE_EDGE_RETURN), R11
         movew   R4, (R10)
@@ -176,14 +181,31 @@ FlatBrushProjectiveEdge:
   .if .blank(baked_x3) && .defined(PLAYABLE_FLAT_BRUSH_PROJECTIVE_EDGE) && .defined(FLAT_BRUSH_CONSTANT_EDGE) && ((BSP_RENDER_SCALE = 2) || .defined(FLAT_BRUSH_X3_CACHED_EDGE))
         ; Flat installs FlatBrushPerspectivePatch into TextureStageLightmapRow and
         ; FlatBrushDepthPatch into TextureShadeIntersectScaledAttributes so the whole
-        ; edge stays 100% inside TextureCacheActiveEdgeShaded.
-        GSU_ABSOLUTE_GOTO TextureStageLightmapRow
+        ; edge and arbiter span walk stay 100% inside TextureCacheActiveEdgeShaded.
+@ToPerspBra:
+        .byte   $05, <((TextureStageLightmapRow - TextureIntersectActiveEdgeShaded) - (@ToPerspBra - FlatBrushProjectiveEdge) - 2)
+        nop
+        .assert ((TextureStageLightmapRow - TextureIntersectActiveEdgeShaded) - (@ToPerspBra - FlatBrushProjectiveEdge) - 2) >= -128 && ((TextureStageLightmapRow - TextureIntersectActiveEdgeShaded) - (@ToPerspBra - FlatBrushProjectiveEdge) - 2) <= 127, error, "FlatBrushProjectiveEdge perspective branch out of range"
 ConstantEdge:
     .if BSP_RENDER_SCALE = 2
-        GSU_ABSOLUTE_GOTO TextureShadeIntersectScaledAttributes + 4
+        GSU_ABSOLUTE_GOTO TextureShadeIntersectScaledAttributes + 5
     .else
         GSU_ABSOLUTE_GOTO TextureShadeIntersectScaledAttributes + (FlatBrushConstantEdgeCached - FlatBrushDepthPatch)
     .endif
+FlatBrushReverseIntersectCached:
+        link    #3
+@RevEdgeBra:
+        .byte   $05, <(0 - (@RevEdgeBra - FlatBrushProjectiveEdge) - 2)
+        nop
+        .assert (0 - (@RevEdgeBra - FlatBrushProjectiveEdge) - 2) >= -128 && (0 - (@RevEdgeBra - FlatBrushProjectiveEdge) - 2) <= 127, error, "FlatBrushReverseIntersectCached edge branch out of range"
+        lm      R6, (CONVEX_MIN_X)
+        sm      (TEXTURE_RIGHT_SHADE), R12
+        move    R7, R0
+        sub     R6
+@ToRevBranchBra:
+        .byte   $05, <((TextureStageLightmapRow + 23 - TextureIntersectActiveEdgeShaded) - (@ToRevBranchBra - FlatBrushProjectiveEdge) - 2)
+        nop
+        .assert ((TextureStageLightmapRow + 23 - TextureIntersectActiveEdgeShaded) - (@ToRevBranchBra - FlatBrushProjectiveEdge) - 2) >= -128 && ((TextureStageLightmapRow + 23 - TextureIntersectActiveEdgeShaded) - (@ToRevBranchBra - FlatBrushProjectiveEdge) - 2) <= 127, error, "FlatBrushReverseIntersectCached compare branch out of range"
         .export FlatBrushProjectiveEdgeEnd
 FlatBrushProjectiveEdgeEnd:
         .assert FlatBrushProjectiveEdgeEnd - FlatBrushProjectiveEdge <= $5B, error, "Cached Flat brush edge exceeds TextureIntersectActiveEdgeShaded slot"

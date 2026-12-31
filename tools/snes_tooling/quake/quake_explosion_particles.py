@@ -7,6 +7,9 @@ from snes_tooling.quake.quake_billboard_assets import BillboardSprite, reduce_co
 from snes_tooling.quake.quake_playable_sprite_stream import CACHE_BYTES
 
 MODEL = "effects/explobox-particles.spr"
+# At the X2 near plane a world unit spans 384 half-Q7 steps. Keep a
+# full DDA step in reserve as well as the projected extent in the 16-bit phase.
+MAX_TILE_EXTENT = 128
 RAMPS = ((111, 110, 109, 108, 107, 106, 104, 102), (111, 109, 107, 105, 103, 101, 99, 97))
 
 
@@ -48,7 +51,7 @@ def strips(points, axis):
     start = 0
     while start < len(ordered):
         end = start + 1
-        while end < len(ordered) and ordered[end][axis] - ordered[start][axis] < 255:
+        while end < len(ordered) and ordered[end][axis] - ordered[start][axis] < MAX_TILE_EXTENT:
             end += 1
         yield ordered[start:end]
         start = end
@@ -76,10 +79,12 @@ def particle_sprites(model_id, density):
             pixels = [0] * (width * height)
             for _, x, z, color in sorted(tile, reverse=True):
                 pixels[(top - z) * width + x - left] = color | 0x100
+            # Sparse outer fragments should not monopolize the shared QBA.
+            budget = min(CACHE_BYTES, max(128, 16 * len(tile)))
             units = max(1, density)
             while True:
                 w, h, data = reduce_coverage_aware_raster(width, height, tuple(pixels), units)
-                if len(data) <= CACHE_BYTES:
+                if len(data) <= budget:
                     break
                 units += 1
             sprite = BillboardSprite(w, h, left, top, data, width, height, model_id, row)

@@ -288,7 +288,7 @@ def command_for(
     if generator == "generate_quake_alias_visibility.py":
         command.extend(("--output", str(DATA)))
     if (generator == COMPOSED_CACHE_GENERATOR and config is not None
-            and configured_target(config)["mode"] == "fly"):
+            and configured_target(config)["mode"] == "map"):
         command.extend(("--first-bank", "66", "--bank-count", "21"))
     if check:
         command.append("--check")
@@ -296,13 +296,13 @@ def command_for(
 
 
 def prepare_renderer_sources(*, check: bool) -> None:
-    from snes_tooling.quake.quake_fly3x_codegen import generate
+    from snes_tooling.quake.quake_x3_codegen import generate
     generate(EXAMPLE, check=check)
 
 
 def selected_generators(config: Path) -> tuple[str, ...]:
     """Use the same content producers in the normal and journaled chains."""
-    if configured_target(config)["mode"] != "fly":
+    if configured_target(config)["mode"] != "map":
         return GENERATORS
     level_generators = {"generate_quake_bsp.py", "generate_quake_monster_cameras.py",
                         COMPOSED_CACHE_GENERATOR, SKY_ASSET_GENERATOR,
@@ -313,7 +313,7 @@ def selected_generators(config: Path) -> tuple[str, ...]:
 def complete_generator(generator: str, *, config: Path, pak: Path | None,
                        check: bool) -> None:
     if (generator == "generate_quake_bsp.py"
-            and configured_target(config)["mode"] == "fly"):
+            and configured_target(config)["mode"] == "map"):
         from snes_tooling.quake.generate_quake_alias_billboards import OWNED_OUTPUTS as alias_families
         from snes_tooling.quake.generate_quake_brush_replay import OWNED_OUTPUTS as brush_families
         from snes_tooling.quake.quake_level_assets import build_outputs

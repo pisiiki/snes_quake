@@ -5,10 +5,16 @@
 namespace quake_bsp_reference {
 
 enum class RenderScale { X2, X3 };
-enum class ViewportLayout { Full, Playable };
+enum class ViewportLayout { Full, Playable, Intermission, IntermissionTail };
 inline constexpr std::array kRenderScaleLabels{"X2", "X3"};
 inline constexpr int kX3CenterX = 43;
 inline constexpr int kPlayableWorldHeight = 200;
+inline constexpr int kIntermissionHeight = 224;
+inline constexpr int intermission_shift(RenderScale scale)
+{
+    // Shift by complete 8-row tiles to expose the next rays below the HUD.
+    return scale == RenderScale::X2 ? 16 : 8;
+}
 inline constexpr std::string_view kX3ProjectionContract = "snes-x3-center43-v1";
 
 // Parity planes have a 128-byte row stride. Each scale projects and rasterizes
@@ -23,7 +29,7 @@ inline int render_width()
 }
 inline int render_height()
 {
-    if (active_viewport_layout == ViewportLayout::Playable)
+    if (active_viewport_layout != ViewportLayout::Full)
         return active_render_scale == RenderScale::X2 ? kPlayableWorldHeight / 2 : (kPlayableWorldHeight + 2) / 3;
     return active_render_scale == RenderScale::X2 ? 112 : 74;
 }
@@ -34,7 +40,12 @@ inline int render_center_x()
 }
 inline int render_center_y()
 {
-    return render_height() / 2;
+    if (active_viewport_layout == ViewportLayout::Playable || active_viewport_layout == ViewportLayout::Full)
+        return render_height() / 2;
+    // WinQuake uses half the full view height with the same horizontal FOV.
+    // Our raster samples at y + 0.5 and uses whole logical centers.
+    const int center = kIntermissionHeight / (active_render_scale == RenderScale::X2 ? 4 : 6);
+    return active_viewport_layout == ViewportLayout::Intermission ? center : center - intermission_shift(active_render_scale);
 }
 inline int render_focal_length()
 {

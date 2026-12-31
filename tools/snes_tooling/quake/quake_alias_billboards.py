@@ -35,12 +35,12 @@ from snes_tooling.quake.quake_demo import (  # noqa: E402
 )
 from snes_tooling.quake.quake_alias_projection import coherent_axis_q7  # noqa: E402
 from snes_tooling.quake.quake_alias_animation import (  # noqa: E402
-    EF_ROTATE, FLY_ROTATE_SENTINEL, ROTATION_BASES_BYTES, mdl_yaw, rotation_phase_q16,
+    EF_ROTATE, ROTATE_SENTINEL, ROTATION_BASES_BYTES, mdl_yaw, rotation_phase_q16,
 )
 from snes_tooling.quake.quake_alias_format import (  # noqa: E402
-    FLY_DIRECTIONAL_MASK,
-    FLY_DIRECTIONAL_TAG,
-    FLY_FACING_RECORD,
+    DIRECTIONAL_MASK,
+    DIRECTIONAL_TAG,
+    FACING_RECORD,
     GROUP_HEADER,
     HEADER,
     MAGIC,
@@ -106,8 +106,8 @@ from snes_tooling.quake.quake_billboard_assets import (  # noqa: E402,F401
 )
 
 assert MAX_PHYSICAL_HALFBANKS == MAX_ALIAS_HALFBANK_COUNT
-FLY_ROW_COUNT = VIEW_COUNT
-MAX_SPRITE_ID = FLY_DIRECTIONAL_MASK
+VIEW_ROW_COUNT = VIEW_COUNT
+MAX_SPRITE_ID = DIRECTIONAL_MASK
 PARALLEL_VARIANT_THRESHOLD = 128
 ANGLE_SIN_Q6 = tuple(
     round(math.sin(index * math.tau / 32.0) * 64) for index in range(32)
@@ -132,11 +132,11 @@ class AliasState:
     def packed(self) -> bytes:
         encoded_sprite = self.sprite
         if self.directional_base_sprite is not None:
-            if not 0 <= self.directional_base_sprite <= FLY_DIRECTIONAL_MASK - 7:
+            if not 0 <= self.directional_base_sprite <= DIRECTIONAL_MASK - 7:
                 raise ValueError(
-                    "directional fly sprite range escapes the tagged u16 key"
+                    "directional sprite range escapes the tagged u16 key"
                 )
-            encoded_sprite = self.directional_base_sprite | FLY_DIRECTIONAL_TAG
+            encoded_sprite = self.directional_base_sprite | DIRECTIONAL_TAG
         return STATE_RECORD.pack(encoded_sprite, *self.origin_q2)
 
     @property
@@ -690,7 +690,7 @@ def _alias_state(
     camera_origin: tuple[float, float, float] | None = None,
     viewer_bearing: float | None = None,
     server_time: float = 0.0,
-    fly: bool = False,
+    directional: bool = False,
 ) -> AliasState:
     leaf = _locate_leaf(state.origin, bsp)
     sprite = _state_sprite(
@@ -705,14 +705,14 @@ def _alias_state(
     directional_base_sprite: int | None = None
     yaw_sin_q6 = 0
     yaw_cos_q6 = 0
-    if fly and models is not None and not isinstance(models[name], SprModel):
+    if directional and models is not None and not isinstance(models[name], SprModel):
         frame = resolved_frame(models[name], state.frame)
         directional_base_sprite = sprite_ids[(name, frame, 0)]
         yaw = math.radians(state.angles[1])
         yaw_sin_q6 = round(math.sin(yaw) * 64)
         yaw_cos_q6 = round(math.cos(yaw) * 64)
         if models[name].header.flags & EF_ROTATE:
-            yaw_sin_q6, yaw_cos_q6 = FLY_ROTATE_SENTINEL, 0
+            yaw_sin_q6, yaw_cos_q6 = ROTATE_SENTINEL, 0
     return AliasState(
         state.entity_number,
         sprite,
@@ -831,7 +831,7 @@ def build_rows(
     # Free flight uses baseline poses for all networked entities, including
     # outside the initial PVS, plus every spawn-static model reachable later.
     first = sampled[0]
-    fly_entities = tuple(
+    live_entities = tuple(
         (state, name)
         for state in initial_entities
         if state.entity_number != first.view_entity
@@ -843,14 +843,14 @@ def build_rows(
         if _is_alias_model(name := _static_model_name(model_precache, state))
         and (name in sprite_ids or models is not None and name in models)
     )
-    if len(fly_entities) >= 0x80:
-        raise ValueError("fly alias state count escapes seven-bit row tokens")
-    # Keep eight ABI-compatible fly rows, but encode MDLs as a view-zero base
+    if len(live_entities) >= 0x80:
+        raise ValueError("live alias state count escapes seven-bit row tokens")
+    # Keep eight ABI-compatible view rows, but encode MDLs as a view-zero base
     # plus their exact facing. Runtime chooses the view from entity-to-camera
     # bearing, so moving sideways cannot retain a stale camera-yaw silhouette.
-    for orbit in range(FLY_ROW_COUNT):
+    for orbit in range(VIEW_ROW_COUNT):
         viewer_bearing = orbit * 45.0 + 180.0
-        fly_dynamic_states = tuple(
+        live_dynamic_states = tuple(
             _alias_state(
                 state,
                 name,
@@ -859,11 +859,11 @@ def build_rows(
                 models,
                 viewer_bearing=viewer_bearing,
                 server_time=first.camera.server_time,
-                fly=True,
+                directional=True,
             )
-            for state, name in fly_entities
+            for state, name in live_entities
         )
-        rows.append(grouped_row(first, fly_dynamic_states, None, include_static=False))
+        rows.append(grouped_row(first, live_dynamic_states, None, include_static=False))
     return static_states, tuple(rows)
 
 
@@ -882,8 +882,8 @@ class _PackedAliasStructure:
     sprite_directory_location: Location
     static_location: Location
     static_payload: bytes
-    fly_facing_location: Location
-    fly_facing_payload: bytes
+    facing_location: Location
+    facing_payload: bytes
     rotation_location: Location | None
     row_records: tuple[bytes, ...]
     snapshot_locations: dict[bytes, Location]
@@ -916,29 +916,29 @@ def _pack_alias_structure(
         if static_payload
         else packer.location(0, row_directory_end)
     )
-    if len(rows) < FLY_ROW_COUNT:
-        raise ValueError("alias rows omit the fly suffix")
-    fly_rows = rows[-FLY_ROW_COUNT:]
-    fly_state_count = len(fly_rows[0].dynamic_states)
-    fly_facing = tuple(
-        (state.yaw_sin_q6, state.yaw_cos_q6) for state in fly_rows[0].dynamic_states
+    if len(rows) < VIEW_ROW_COUNT:
+        raise ValueError("alias rows omit the view suffix")
+    view_rows = rows[-VIEW_ROW_COUNT:]
+    view_state_count = len(view_rows[0].dynamic_states)
+    facing_table = tuple(
+        (state.yaw_sin_q6, state.yaw_cos_q6) for state in view_rows[0].dynamic_states
     )
     if any(
-        len(row.dynamic_states) != fly_state_count
+        len(row.dynamic_states) != view_state_count
         or tuple((state.yaw_sin_q6, state.yaw_cos_q6) for state in row.dynamic_states)
-        != fly_facing
-        for row in fly_rows
+        != facing_table
+        for row in view_rows
     ):
-        raise ValueError("fly rows disagree on their camera-independent facing table")
-    fly_facing_payload = b"".join(
-        FLY_FACING_RECORD.pack(*facing) for facing in fly_facing
+        raise ValueError("view rows disagree on their camera-independent facing table")
+    facing_payload = b"".join(
+        FACING_RECORD.pack(*facing) for facing in facing_table
     )
-    fly_facing_location = (
+    facing_location = (
         # Live replay inspection can expose any seven-bit entity token, not
-        # only the initial fly snapshot. Keep its facing table independent of
+        # only the initial live snapshot. Keep its facing table independent of
         # the following rotation table when an emulator stages a later tick.
-        packer.place(fly_facing_payload.ljust(128 * FLY_FACING_RECORD.size, b"\0"), alignment=2)
-        if fly_facing_payload
+        packer.place(facing_payload.ljust(128 * FACING_RECORD.size, b"\0"), alignment=2)
+        if facing_payload
         else Location(0, 0, 0, 0)
     )
     rotation_location = packer.place(rotation_payload, alignment=2) if rotation_payload else None
@@ -946,7 +946,7 @@ def _pack_alias_structure(
     group_locations: dict[bytes, Location] = {}
     row_records: list[bytes] = []
     if deduplicate_rows:
-        rows, snapshot_blocks = pair_alias_snapshots(rows, FLY_ROW_COUNT)
+        rows, snapshot_blocks = pair_alias_snapshots(rows, VIEW_ROW_COUNT)
     snapshots = tuple(b"".join(state.packed() for state in row.dynamic_states) for row in rows)
     group_payloads = tuple(_group_bytes(row.groups) for row in rows)
     if deduplicate_rows:
@@ -992,8 +992,8 @@ def _pack_alias_structure(
         sprite_directory_location,
         static_location,
         static_payload,
-        fly_facing_location,
-        fly_facing_payload,
+        facing_location,
+        facing_payload,
         rotation_location,
         tuple(row_records),
         snapshot_locations,
@@ -1052,7 +1052,7 @@ def _managed_model_groups(tasks, run_job, workers, cancel_pending):
     if not tasks:
         return ()
     count = min(workers or physical_core_count(), len(tasks))
-    executor = ThreadPoolExecutor(max_workers=count, thread_name_prefix="fly-atlas")
+    executor = ThreadPoolExecutor(max_workers=count, thread_name_prefix="view-atlas")
     try:
         futures = [executor.submit(run_job, _managed_model_group, task) for task in tasks]
         return tuple(future.result() for future in futures)
@@ -1129,7 +1129,7 @@ def build_sprite_atlas(
                     camera_origin=sample.camera.origin,
                     server_time=sample.camera.server_time,
                 )
-    fly_entities = tuple(
+    live_entities = tuple(
         (state, name)
         for state in initial_entities
         if sampled
@@ -1142,8 +1142,8 @@ def build_sprite_atlas(
         if _is_alias_model(name := _static_model_name(model_precache, state))
         and name in models
     )
-    for orbit in range(FLY_ROW_COUNT):
-        for state, name in fly_entities:
+    for orbit in range(VIEW_ROW_COUNT):
+        for state, name in live_entities:
             retain(
                 state,
                 name,
@@ -1336,14 +1336,14 @@ def build_alias_assets(
         all_projected_sprites,
         models,
     )
-    fly_row = len(sampled)
-    demo_usage_all, fly_usage_all = runtime_sprite_usage(
-        full_static, full_rows, fly_row, len(all_projected_sprites)
+    view_row = len(sampled)
+    demo_usage_all, live_usage_all = runtime_sprite_usage(
+        full_static, full_rows, view_row, len(all_projected_sprites)
     )
     runtime_ids = {
         index
-        for index, (demo, fly) in enumerate(zip(demo_usage_all, fly_usage_all))
-        if demo or fly
+        for index, (demo, live) in enumerate(zip(demo_usage_all, live_usage_all))
+        if demo or live
     }
     runtime_names = {all_ordered_variants[index][0] for index in runtime_ids}
     retained_keys = {all_ordered_variants[index] for index in runtime_ids}
@@ -1363,8 +1363,8 @@ def build_alias_assets(
         demo_usage_all[all_sprite_ids[key]] if key in all_sprite_ids else 0
         for key in ordered_variants
     )
-    fly_usage = tuple(
-        fly_usage_all[all_sprite_ids[key]] if key in all_sprite_ids else 0
+    live_usage = tuple(
+        live_usage_all[all_sprite_ids[key]] if key in all_sprite_ids else 0
         for key in ordered_variants
     )
     projected_payloads = tuple(
@@ -1378,8 +1378,8 @@ def build_alias_assets(
          if key in compact_ids},
         view_count=VIEW_COUNT,
     )
-    if len(rows) != fly_row + FLY_ROW_COUNT:
-        raise AssertionError("eight alias fly rows must follow the sampled demo rows")
+    if len(rows) != view_row + VIEW_ROW_COUNT:
+        raise AssertionError("eight alias view rows must follow the sampled demo rows")
     sprites = runtime_sprites = projected_sprites
     logical_to_runtime = tuple(range(len(sprites)))
     structure, pixel_locations = _pack_sprites_exact(
@@ -1400,8 +1400,8 @@ def build_alias_assets(
     sprite_directory_location = structure.sprite_directory_location
     static_payload = structure.static_payload
     static_location = structure.static_location
-    fly_facing_location = structure.fly_facing_location
-    fly_facing_payload = structure.fly_facing_payload
+    facing_location = structure.facing_location
+    facing_payload = structure.facing_payload
     snapshot_locations = structure.snapshot_locations
     group_locations = structure.group_locations
     row_records = structure.row_records
@@ -1443,7 +1443,7 @@ def build_alias_assets(
         (sum(len(group.tokens) for group in row.groups) for row in rows), default=0
     )
     max_groups = max((len(row.groups) for row in rows), default=0)
-    culled_counts = tuple(row.culled_tokens for row in rows[:-FLY_ROW_COUNT])
+    culled_counts = tuple(row.culled_tokens for row in rows[:-VIEW_ROW_COUNT])
     header = HEADER.pack(
         MAGIC,
         VERSION,
@@ -1477,13 +1477,13 @@ def build_alias_assets(
         row_directory=row_directory_location,
         sprite_directory=sprite_directory_location,
         static_states=static_location,
-        fly_facing=fly_facing_location,
-        fly_facing_count=len(fly_facing_payload) // FLY_FACING_RECORD.size,
+        facing_table=facing_location,
+        facing_count=len(facing_payload) // FACING_RECORD.size,
         max_dynamic=max_dynamic,
         max_visible=max_visible,
         max_groups=max_groups,
-        fly_row=fly_row,
-        fly_row_count=FLY_ROW_COUNT,
+        view_row=view_row,
+        view_row_count=VIEW_ROW_COUNT,
         mesen_target=mesen_target,
         rotation=structure.rotation_location,
     )
@@ -1493,8 +1493,8 @@ def build_alias_assets(
     front_payloads = {front_sprites[name].storage_raster for name in runtime_names}
     runtime_payloads = {
         projected_payloads[index]
-        for index, (demo, fly) in enumerate(zip(demo_usage, fly_usage, strict=True))
-        if demo or fly
+        for index, (demo, live) in enumerate(zip(demo_usage, live_usage, strict=True))
+        if demo or live
     }
     unused_resident_payloads = set(pixel_locations) - front_payloads - runtime_payloads
     if unused_resident_payloads:
@@ -1588,7 +1588,7 @@ def build_alias_assets(
         )
 
     demo_residency = usage_metadata(demo_usage)
-    fly_residency = usage_metadata(fly_usage)
+    live_residency = usage_metadata(live_usage)
 
     def row_effect_entities(row: AliasRow) -> list[int]:
         entities: set[int] = set()
@@ -1652,10 +1652,10 @@ def build_alias_assets(
             "sceneSampling": SCENE_SAMPLING_CONTRACT,
             "projection": "exact protocol frame; MDLs independently project all eight yaw views and IDSP view-plane-parallel effects preserve source pixels and pivot before runtime-use compaction and exact payload deduplication",
             "scale": f"retained quarter-unit MDL masters convert at {mdl_world_units_per_texel} world units per stored texel using area coverage and contrast; actual converted opacity controls offline visibility; IDSP pixels and pivots remain exact",
-            "capacity": f"retain every demo/fly survivor plus each active model's exact frame 0 / view 0 raster; fail generation when the complete configured-density set exceeds {max_halfbanks} halfbanks",
+            "capacity": f"retain every demo/live survivor plus each active model's exact frame 0 / view 0 raster; fail generation when the complete configured-density set exceeds {max_halfbanks} halfbanks",
             "transparency": "biased u8 texel: zero transparent and palette index plus one opaque; IDSP index 255 is source transparency and is never encoded opaque",
             "lighting": "baked MDL skin or exact IDSP palette index; world/brush lightmaps do not modify billboard texels",
-            "occlusion": "demo tokens whose sampled opaque billboard cells have no non-solid BSP line to the camera are culled; retained and fly sprites compose whole after opaque geometry",
+            "occlusion": "demo tokens whose sampled opaque billboard cells have no non-solid BSP line to the camera are culled; retained and live sprites compose whole after opaque geometry",
             "entityOrder": "origin forward depth, far to near, deterministic entity tie",
             "animation": "valid protocol frame selected discretely; invalid frame falls back to frame zero like Quake; EF_ROTATE and IDSP groups use canonical scene time",
             "flyEntities": "eight ABI rows sharing camera-independent states; original origins and MDL extents; runtime bearing selects eight views, with EF_ROTATE yaw advancing at 100 degrees per second",
@@ -1673,8 +1673,8 @@ def build_alias_assets(
             "sampleRateHz": sample_rate,
             "rowCount": len(sampled),
             "assetRowCount": len(rows),
-            "flyRow": fly_row,
-            "flyRowCount": FLY_ROW_COUNT,
+            "flyRow": view_row,
+            "flyRowCount": VIEW_ROW_COUNT,
             "cameraTrackFnv1a64": f"{canonical.camera_track_fnv1a64:016x}",
             "uniqueDynamicSnapshots": len(snapshot_locations),
             "uniqueGroupStreams": len(group_locations),
@@ -1711,7 +1711,7 @@ def build_alias_assets(
             "runtimeSpriteRecordCount": len(runtime_sprites),
             "excludedGeneratedVariantCount": len(all_projected_sprites) - len(sprites),
             "requestedVariantCount": sum(
-                bool(demo or fly) for demo, fly in zip(demo_usage, fly_usage)
+                bool(demo or live) for demo, live in zip(demo_usage, live_usage)
             ),
             "requestedPayloadCount": len(runtime_payloads),
             "requestedPayloadBytes": sum(map(len, runtime_payloads)),
@@ -1726,10 +1726,10 @@ def build_alias_assets(
             "unusedResidentPayloadCount": len(unused_resident_payloads),
             "unusedResidentPayloadBytes": sum(map(len, unused_resident_payloads)),
             "demo": demo_residency,
-            "fly": fly_residency,
+            "fly": live_residency,
             "effects": {
                 "demo": kind_residency(demo_usage, effect_variant_ids),
-                "fly": kind_residency(fly_usage, effect_variant_ids),
+                "fly": kind_residency(live_usage, effect_variant_ids),
                 "physicalHalfbanks": sorted(
                     {
                         STORAGE_PHYSICAL_HALFBANKS[sprite_locations[index].chunk]
@@ -1739,7 +1739,7 @@ def build_alias_assets(
             },
             "mdls": {
                 "demo": kind_residency(demo_usage, mdl_variant_ids),
-                "fly": kind_residency(fly_usage, mdl_variant_ids),
+                "fly": kind_residency(live_usage, mdl_variant_ids),
                 "residentRequestedVariantCount": len(mdl_variant_ids),
             },
         },
@@ -1781,13 +1781,13 @@ def build_alias_assets(
             "spriteDirectoryRecordBytes": SPRITE_DIRECTORY.size,
             "spriteDirectoryRecordCount": len(runtime_sprites),
             "stateRecordBytes": STATE_RECORD.size,
-            "flyFacingRecordBytes": FLY_FACING_RECORD.size,
-            "flyFacingRecordCount": len(fly_facing_payload) // FLY_FACING_RECORD.size,
+            "flyFacingRecordBytes": FACING_RECORD.size,
+            "flyFacingRecordCount": len(facing_payload) // FACING_RECORD.size,
             "flyFacingCapacity": 128,
-            "flyFacingPackageOffset": fly_facing_location.flat_offset,
-            "flyFacingBank": fly_facing_location.bank,
-            "flyFacingAddress": fly_facing_location.address,
-            "flyDirectionalSpriteTag": FLY_DIRECTIONAL_TAG,
+            "flyFacingPackageOffset": facing_location.flat_offset,
+            "flyFacingBank": facing_location.bank,
+            "flyFacingAddress": facing_location.address,
+            "flyDirectionalSpriteTag": DIRECTIONAL_TAG,
             "groupHeaderBytes": GROUP_HEADER.size,
             "firstPhysicalHalfbank": FIRST_PHYSICAL_HALFBANK,
             "storagePhysicalHalfbanks": list(

@@ -1,5 +1,5 @@
-.ifdef QC_E1M2_TRANSLATION_CACHE
-; E1M2 mover planes are axial. Use the original reference kept in the
+.if .defined(QC_E1M2_TRANSLATION_CACHE) .and !WALK_CACHED_MOVER_AXES
+; For axial mover planes, use the original reference kept in the
 ; packed node to load the translated threshold directly.
 WalkLoadE1M2MovingAxial:
         jsr     WalkE1M2MovingThreshold
@@ -12,7 +12,7 @@ WalkE1M2MovingThreshold:
         .assert .loword(w_plane) <= $FD, lderror, "Plane tag load crosses direct page"
         lda     z:w_plane+1
         and     #$00e0
-.ifdef WALK_TRACE_EXIT_GUARD
+.if .defined(WALK_TRACE_EXIT_GUARD) .or .defined(PLAYABLE_E1M2_OBLIQUE_OPT)
         tax
         lda     f:::WalkAxesByTag,x
 .else
@@ -36,6 +36,9 @@ WalkE1M2MovingThreshold:
         lda     a:qc_e1m2_threshold_q3-QC_E1M2_Q3_FIRST,x
   .else
         lda     a:qc_e1m2_threshold_q4-QC_E1M2_Q4_FIRST,x
+  .endif
+  .ifndef QC_E1M4_LIFTS
+        eor     #$7fff                  ; Non-register fallback expects a signed threshold.
   .endif
         clv
 .else
@@ -76,9 +79,16 @@ WalkE1M2MovingSide:
         sta     z:w_dist
 .if WALK_REGISTER_TRACE
         eor     #$7fff
+  .ifdef ::WALK_BIAS_DP
+        tyx
+        cmp     z:w_biased_from_dp,x
+        bcc     @Back
+        cmp     z:w_biased_to_dp,x
+  .else
         cmp     a:w_biased_from,y
         bcc     @Back
         cmp     a:w_biased_to,y
+  .endif
         bcc     @Split
 .else
         eor     #$8000
@@ -115,42 +125,46 @@ WalkE1M2MovingSide:
 
 ; X is the plane byte offset. Its first word names the mover, one based.
 WalkE1M2AxialDistance:
-.if .defined(QC_E1M3_GOLD_KEY) || .defined(QC_TERMINAL_EPISODE_EXIT)
+.if .defined(::WALK_MOVING_BEVEL_COUNT)
         lda     z:w_tag
         cmp     #3*WALK_TAG_STEP
         bcc     WalkE1M3BevelDistance
 .endif
         lda     f:WalkHullData+WALK_TRACE_PLANES,x
-        dec
         asl
-.ifdef QC_E1M3_GOLD_KEY
         tax
-        lda     a:qc_e1m3_mover_offsets,x
+.ifdef QC_E1M3_GOLD_KEY
+        lda     a:qc_e1m3_mover_offsets-2,x
   .ifdef POINT_SHOT
+        beq     @Done
         cmp     #$8000
         ror
   .endif
 .else
-        tax
 .ifdef POINT_SHOT
-        lda     a:qc_e1m2_mover_q3,x
+        lda     a:qc_e1m2_mover_q3-2,x
 .else
-        lda     a:qc_e1m2_mover_q4,x
+        lda     a:qc_e1m2_mover_q4-2,x
 .endif
 .endif
-        ldx     #0
-        cmp     #$8000
-        bcc     :+
-        dex
-:       clc
+        beq     @Done
+        bmi     @Neg
+        clc
         adc     z:w_dist
         sta     z:w_dist
-        txa
-        adc     z:w_dist_high
-        sta     z:w_dist_high
+        bcc     @Done
+        inc     z:w_dist_high
+@Done:
+        rts
+@Neg:
+        clc
+        adc     z:w_dist
+        sta     z:w_dist
+        bcs     @Done
+        dec     z:w_dist_high
         rts
 
-.if .defined(QC_E1M3_GOLD_KEY) || .defined(QC_TERMINAL_EPISODE_EXIT)
+.if .defined(::WALK_MOVING_BEVEL_COUNT)
 WalkE1M3BevelDistance:
   .ifdef POINT_SHOT
         .define MOVING_BEVEL_PREFIX "SHOT"
@@ -162,7 +176,7 @@ WalkE1M3BevelDistance:
   .repeat LOCAL_MOVING_BEVEL_COUNT, index
         cpx     #::.ident(.sprintf("%s_MOVING_BEVEL_%d_OFFSET", MOVING_BEVEL_PREFIX, index))
         bne     :+
-    .ifdef QC_TERMINAL_EPISODE_EXIT
+    .ifndef QC_E1M3_GOLD_KEY
       .ifdef POINT_SHOT
         lda     a:qc_e1m2_mover_q3+2*::.ident(.sprintf("%s_MOVING_BEVEL_%d_MOVER", MOVING_BEVEL_PREFIX, index))
       .else

@@ -49,12 +49,12 @@ QCOrdDoorsTick:
         bne     @Motion
         jsr     QCOrdTouches
         bcc     @Motion
-        lda     #128
-        sta     a:qc_ord_hint_wait
-        sta     a:.loword(hub_warning_ticks)
         lda     #QC_ORD_DOOR_HINT_GATE
         sta     a:.loword(hub_warning_gate)
         inc     a:.loword(hub_warning_events)
+        lda     #128
+        sta     a:qc_ord_hint_wait
+        sta     a:.loword(hub_warning_ticks)
         lda     #10
         jsr     QCSecretSound
 @Motion:

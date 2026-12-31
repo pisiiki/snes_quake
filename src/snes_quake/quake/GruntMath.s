@@ -19,6 +19,38 @@ GruntLength:
 
 GruntNormalize:
         jsr     GruntVectorLength
+.if (.defined(PLAYABLE_E1M1_TRACE_LAYOUT) || .defined(PLAYABLE_E1M2_OBLIQUE_OPT)) && .defined(PLAYABLE_MAP_ID)
+        lda     a:gr_root
+        beq     @ZeroVec
+        sta     z:w_denominator
+        cmp     #256
+        bcs     @WideRoot
+        jsl     GruntNormalizeByteRoot
+        rts
+@WideRoot:
+        ldx     #0
+@Axis:
+        lda     a:gr_vector,x
+        beq     @Store
+        jsl     GruntRoundedQ6
+        ; GruntRoundedQ6 preserves X and returns nonnegative Q6 in A.
+        bit     a:qcg+8,x
+        bpl     @Store
+        eor     #$ffff
+        inc
+@Store:
+        sta     a:qcg+2,x
+        inx
+        inx
+        cpx     #6
+        bcc     @Axis
+        rts
+@ZeroVec:
+        stz     a:qcg+2
+        stz     a:qcg+4
+        stz     a:qcg+6
+        rts
+.else
         stz     a:gr_math_axis
         lda     a:gr_root
         sta     z:w_denominator
@@ -28,22 +60,15 @@ GruntNormalize:
         lda     a:gr_root
         beq     @Store
         lda     a:gr_vector,y
-.if .defined(PLAYABLE_E1M1_TRACE_LAYOUT) .and .defined(PLAYABLE_MAP_ID)
-        beq     @Store
-.endif
         sta     z:w_numerator
         stz     z:w_numerator_high
 @DivideBegin:
-.if .defined(PLAYABLE_E1M1_TRACE_LAYOUT) .and .defined(PLAYABLE_MAP_ID)
-        jsl     GruntRoundedQ6
-.else
         jsr     ShotHull::WalkFraction
         clc
         adc     #32
         .repeat 6
         lsr
         .endrepeat
-.endif
 @DivideEnd:
         ldy     a:gr_math_axis
         pha
@@ -62,10 +87,9 @@ GruntNormalize:
         cpy     #6
         bcc     @Axis
         rts
+.endif
 
-.if .defined(PLAYABLE_E1M1_TRACE_LAYOUT) .and .defined(PLAYABLE_MAP_ID)
-        ; Keep the packed QuakeC area and the following vector code in place.
-        .res 13 - (@DivideEnd - @DivideBegin), $ea
+.if (.defined(PLAYABLE_E1M1_TRACE_LAYOUT) || .defined(PLAYABLE_E1M2_OBLIQUE_OPT)) && .defined(PLAYABLE_MAP_ID)
 .pushseg
 .segment "BSP_CPU_WALK_RUN"
 GruntRoundedQ6:
@@ -98,6 +122,74 @@ GruntRoundedQ6:
         lda     z:w_fraction
         adc     #0
         rtl
+
+; Exact overlapped hardware WRDIV normalize for 1 <= gr_root <= 255.
+; Computes floor((64 * |v_i| + floor(d/2)) / d) for all three axes with zero
+; wait-loop NOPs (every WRDIVB->RDDIVL window exceeds 16 FastROM cycles).
+GruntNormalizeByteRoot:
+        RW_assume a16i16
+        lsr
+        sta     z:w_fraction
+        lda     a:gr_vector
+        xba
+        lsr
+        lsr
+        clc
+        adc     z:w_fraction
+        sta     f:WRDIVL
+        RW      a8
+        lda     z:w_denominator
+        sta     f:WRDIVB
+        RW      a16
+        lda     a:gr_vector+2
+        xba
+        lsr
+        lsr
+        clc
+        adc     z:w_fraction
+        tax
+        lda     f:RDDIVL
+        tay
+        txa
+        sta     f:WRDIVL
+        RW      a8
+        lda     z:w_denominator
+        sta     f:WRDIVB
+        RW      a16
+        tya
+        bit     a:qcg+8
+        bpl     :+
+        eor     #$ffff
+        inc
+:       sta     a:qcg+2
+        lda     a:gr_vector+4
+        xba
+        lsr
+        lsr
+        clc
+        adc     z:w_fraction
+        tax
+        lda     f:RDDIVL
+        tay
+        txa
+        sta     f:WRDIVL
+        RW      a8
+        lda     z:w_denominator
+        sta     f:WRDIVB
+        RW      a16
+        tya
+        bit     a:qcg+10
+        bpl     :+
+        eor     #$ffff
+        inc
+:       sta     a:qcg+4
+        lda     f:RDDIVL
+        bit     a:qcg+12
+        bpl     :+
+        eor     #$ffff
+        inc
+:       sta     a:qcg+6
+        rtl
 .popseg
 .endif
 
@@ -124,7 +216,11 @@ GruntFitAndSquareVector:
         ora     a:gr_vector+4
         cmp     #$2000
 .ifdef PLAYABLE_E1M1_LINKED_RANGE_SQUARED
+  .if (.defined(PLAYABLE_E1M1_TRACE_LAYOUT) || .defined(PLAYABLE_E1M2_OBLIQUE_OPT)) && .defined(PLAYABLE_MAP_ID)
+        bcc     GruntVectorSquaresFitted
+  .else
         bcc     GruntVectorSquares
+  .endif
 .else
         bcc     GruntVectorSum
 .endif
@@ -137,24 +233,23 @@ GruntVectorSum:
 .ifdef PLAYABLE_E1M1_LINKED_RANGE_SQUARED
         jsr     GruntVectorSquares
         jmp     GruntVectorRoot
+GruntVectorSquaresFitted:
+  .if (.defined(PLAYABLE_E1M1_TRACE_LAYOUT) || .defined(PLAYABLE_E1M2_OBLIQUE_OPT)) && .defined(PLAYABLE_MAP_ID)
+        jsl     GruntSquareAllThreeFitted
+        rts
+  .endif
 GruntVectorSquares:
+.endif
+.if (.defined(PLAYABLE_E1M1_TRACE_LAYOUT) || .defined(PLAYABLE_E1M2_OBLIQUE_OPT)) && .defined(PLAYABLE_MAP_ID)
+        jsl     GruntSquareAllThree
+        bcc     @SquaresDone
 .endif
         stz     a:gr_sum_lo
         stz     a:gr_sum_hi
         ldy     #4
 @Square:
         lda     a:gr_vector,y
-.if .defined(PLAYABLE_E1M1_TRACE_LAYOUT) && .defined(PLAYABLE_MAP_ID)
-        beq     @NextSquare
         tax
-        cmp     #$2000
-        bcs     @WideSquare
-        jsl     GruntAccumulateSquare
-        bra     @NextSquare
-@WideSquare:
-.else
-        tax
-.endif
         jsr     WalkMultiply
         lda     z:w_mul_low
         clc
@@ -167,6 +262,7 @@ GruntVectorSquares:
         dey
         dey
         bpl     @Square
+@SquaresDone:
 .ifdef PLAYABLE_E1M1_LINKED_RANGE_SQUARED
         rts
 
@@ -181,12 +277,18 @@ GruntVectorRoot:
 .endif
         ; The old fourteen trial bits capped the root at $3fff.
         lda     a:gr_sum_hi
+.if (.defined(PLAYABLE_E1M1_TRACE_LAYOUT) || .defined(PLAYABLE_E1M2_OBLIQUE_OPT)) && .defined(PLAYABLE_MAP_ID)
+        bne     :+
+        jsl     GruntRoot16Fast
+        jmp     @RootDone
+:
+.endif
         cmp     #$1000
         bcc     @RootSetup
         lda     #$3fff
         jmp     @RootDone
 @RootSetup:
-.if .defined(PLAYABLE_E1M1_TRACE_LAYOUT) && .defined(PLAYABLE_MAP_ID)
+.if (.defined(PLAYABLE_E1M1_TRACE_LAYOUT) || .defined(PLAYABLE_E1M2_OBLIQUE_OPT)) && .defined(PLAYABLE_MAP_ID)
         cmp     #$0400
         bcs     @SeedPrefix
         asl
@@ -207,7 +309,7 @@ GruntVectorRoot:
         ldy     #0
         tya
 .endif
-.if .defined(PLAYABLE_E1M1_TRACE_LAYOUT) && .defined(PLAYABLE_MAP_ID)
+.if (.defined(PLAYABLE_E1M1_TRACE_LAYOUT) || .defined(PLAYABLE_E1M2_OBLIQUE_OPT)) && .defined(PLAYABLE_MAP_ID)
 .macro GRUNT_ROOT_STEP
         asl     z:w_mul_high
         rol
@@ -297,10 +399,12 @@ GruntVectorRoot:
         rts
 .endif
 
-.if .defined(PLAYABLE_E1M1_TRACE_LAYOUT) && .defined(PLAYABLE_MAP_ID)
+.if (.defined(PLAYABLE_E1M1_TRACE_LAYOUT) || .defined(PLAYABLE_E1M2_OBLIQUE_OPT)) && .defined(PLAYABLE_MAP_ID)
 .pushseg
 .if ::PLAYABLE_MAP_ID = ::PLAYABLE_E1M1_MAP_ID
 .segment "BSP_CPU_FOOTING_LOOKUP"
+.elseif ::PLAYABLE_MAP_ID = ::PLAYABLE_E1M2_MAP_ID
+.segment "BSP_CPU_WALK_RUN"
 .else
 .segment "BSP_CPU_WALK_RESUME"
 .endif
@@ -373,65 +477,150 @@ GruntRootSquareModulo:
         .byte 0, 1, 4, 1
 .assert GruntRootSquareModulo-GruntRootPrefix = 128, error, "Root prefix must contain 128 groups"
 
-.if ::PLAYABLE_MAP_ID = ::PLAYABLE_E1M1_MAP_ID
-.segment "BSP_CPU_QUAKEC_AI_BLOCKS"
+.if (::PLAYABLE_MAP_ID = ::PLAYABLE_E1M1_MAP_ID) || (::PLAYABLE_MAP_ID = ::PLAYABLE_E1M2_MAP_ID)
+.segment "BSP_CPU_WALK_RUN"
 .else
 .segment "BSP_CPU_FOOTING_LOOKUP"
 .endif
-; Add v * signed_low(v) plus v * rounded_high(v) * 256.
-; v < $2000 keeps the second digit positive and within the M7B range.
-GruntAccumulateSquare:
+GruntSquareTable256:
+        .repeat 256, I
+        .word   I * I
+        .endrepeat
+GruntSqrtHi256:
+        .repeat 256, H
+          .scope
+            T = H * 256 + 255
+            R0 = ((128 * 128 <= T) * 128)
+            R1 = R0 + (((R0 + 64) * (R0 + 64) <= T) * 64)
+            R2 = R1 + (((R1 + 32) * (R1 + 32) <= T) * 32)
+            R3 = R2 + (((R2 + 16) * (R2 + 16) <= T) * 16)
+            R4 = R3 + (((R3 + 8) * (R3 + 8) <= T) * 8)
+            R5 = R4 + (((R4 + 4) * (R4 + 4) <= T) * 4)
+            R6 = R5 + (((R5 + 2) * (R5 + 2) <= T) * 2)
+            R7 = R6 + (((R6 + 1) * (R6 + 1) <= T) * 1)
+            .byte R7
+          .endscope
+        .endrepeat
+; Exact integer square root for 16-bit gr_sum_lo (when gr_sum_hi == 0) using
+; GruntSqrtHi256 upper bound and existing GruntSquareTable256 (0..2 steps for sum >= 4096).
+GruntRoot16Fast:
         RW_assume a16i16
-        sta     z:w_mul_a              ; VBlank restores the first M7A byte from here.
-        RW      a8
-        sta     f:M7A
-        xba
-        sta     f:M7A
-        txa
-        sta     f:M7B
-        RW      a16
-        cpx     #128
-        bcc     @ByteSquare
-        lda     f:MPYL
-        clc
-        adc     a:gr_sum_lo
-        sta     a:gr_sum_lo
-        lda     f:MPYM
-        bpl     @PositiveLow
-        xba
-        ora     #$ff00
-        bra     @ExtendLow
-@PositiveLow:
+        lda     a:gr_sum_lo
+        beq     @Done
+        sta     z:w_mul_a
         xba
         and     #$00ff
-@ExtendLow:
-        adc     a:gr_sum_hi
-        sta     a:gr_sum_hi
-
+        tax
+        lda     f:GruntSqrtHi256,x
+        and     #$00ff
+        asl
+        tax
+@Step:
+        lda     f:GruntSquareTable256,x
+        cmp     z:w_mul_a
+        beq     @Found
+        bcc     @Found
+        dex
+        dex
+        bra     @Step
+@Found:
         txa
-        clc
-        adc     #128
-        xba
-        RW      a8
-        sta     f:M7B
-        lda     f:MPYL
-        adc     a:gr_sum_lo+1
-        sta     a:gr_sum_lo+1
-        RW      a16
-        lda     f:MPYM
-        adc     a:gr_sum_hi
-        sta     a:gr_sum_hi
+        lsr
+@Done:
         rtl
-@ByteSquare:
-        lda     f:MPYL
+; Square all three nonnegative gr_vector components (< $2000) via table + single
+; positive 2*h*l PPU product (h < 32 -> 2*h <= 62, zero sign extension, zero PPU
+; work for v < 256). Returns C=0 on completion, C=1 to request the wide fallback.
+GruntSquareAllThree:
+        RW_assume a16i16
+        lda     a:gr_vector
+        ora     a:gr_vector+2
+        ora     a:gr_vector+4
+        cmp     #$2000
+        bcc     GruntSquareAllThreeFitted
+        sec
+        rtl
+.macro GRUNT_SQUARE_AXIS off
+        .local @ByteSquare, @ZeroLow, @Done
+        lda     a:gr_vector+off
+        beq     @Done
+        cmp     #256
+        bcc     @ByteSquare
+        tay                             ; Y = v = 256*h + l (1 <= h <= 31)
+        and     #$00ff                  ; A = l (0..255)
+        beq     @ZeroLow
+        sta     z:w_mul_a               ; High byte is 0; VBlank restores M7A from here.
+        asl
+        tax                             ; X = 2*l
+        lda     f:GruntSquareTable256,x ; A = l^2
         clc
-        adc     a:gr_sum_lo
+        adc     z:w_mul_low
+        sta     z:w_mul_low
+        bcc     :+
+        inc     z:w_mul_high
+:       tya
+        xba
+        and     #$00ff
+        asl
+        tax                             ; X = 2*h (2..62)
+        lda     f:GruntSquareTable256,x ; A = h^2
+        clc
+        adc     z:w_mul_high
+        sta     z:w_mul_high
+        RW      a8
+        lda     z:w_mul_a
+        sta     f:M7A
+        lda     #0
+        sta     f:M7A
+        txa
+        sta     f:M7B                   ; M7B = 2*h (positive signed byte <= 62)
+        RW      a16
+        lda     f:MPYL                  ; Exact 2*h*l (0..15810)
+        clc
+        adc     z:w_mul_low+1
+        sta     z:w_mul_low+1
+        bcc     @Done
+        lda     z:w_mul_high
+        adc     #$00ff                  ; C=1 -> +$0100 carry into byte 3
+        sta     z:w_mul_high
+        bra     @Done
+@ZeroLow:
+        tya
+        xba
+        asl
+        tax
+        lda     f:GruntSquareTable256,x ; A = h^2
+        clc
+        adc     z:w_mul_high
+        sta     z:w_mul_high
+        bra     @Done
+@ByteSquare:
+        asl
+        tax
+        lda     f:GruntSquareTable256,x ; A = v^2 (1..65025)
+        clc
+        adc     z:w_mul_low
+        sta     z:w_mul_low
+        bcc     @Done
+        inc     z:w_mul_high
+@Done:
+.endmacro
+
+GruntSquareAllThreeFitted:
+        RW_assume a16i16
+        stz     z:w_mul_low
+        stz     z:w_mul_high
+        GRUNT_SQUARE_AXIS 0
+        GRUNT_SQUARE_AXIS 2
+        GRUNT_SQUARE_AXIS 4
+        lda     z:w_mul_low
         sta     a:gr_sum_lo
-        bcc     @ByteDone
-        inc     a:gr_sum_hi
-@ByteDone:
+        lda     z:w_mul_high
+        sta     a:gr_sum_hi
+        clc
         rtl
 .assert gr_sum_hi = gr_sum_lo+2, error, "Squared sum words must be contiguous"
+.assert w_mul_high = w_mul_low+2, error, "DP multiply words must be contiguous"
 .popseg
 .endif
 
@@ -497,8 +686,10 @@ GruntVectorYaw:
 
 GruntChangeYaw:
         GRUNT_FIELD lda, QC_FIELD_IDEAL_YAW
+GruntChangeYawKnown:
+        ; A is ideal yaw. Keep self in Y through the sweep entry.
         sec
-        GRUNT_FIELD sbc, QC_FIELD_ANGLES+2
+        sbc     a:qce+QC_FIELD_ANGLES+2,y
         bmi     @Left
         cmp     #180*64+1
         bcc     @Clamp
@@ -512,14 +703,15 @@ GruntChangeYaw:
 @Clamp:
         cmp     #0                      ; The wrap comparisons left their own sign.
         bmi     @ClampLeft
-        GRUNT_FIELD cmp, QC_FIELD_YAW_SPEED
+        cmp     a:qce+QC_FIELD_YAW_SPEED,y
         bcc     @Turn
-        GRUNT_FIELD lda, QC_FIELD_YAW_SPEED
+        lda     a:qce+QC_FIELD_YAW_SPEED,y
         bra     @Turn
 @ClampLeft:
         pha
-        GRUNT_FIELD lda, QC_FIELD_YAW_SPEED
-        jsr     QCNegate
+        lda     a:qce+QC_FIELD_YAW_SPEED,y
+        eor     #$ffff
+        inc
         sta     a:gr_trial
         pla
         cmp     a:gr_trial
@@ -527,7 +719,7 @@ GruntChangeYaw:
         lda     a:gr_trial
 @Turn:
         clc
-        GRUNT_FIELD adc, QC_FIELD_ANGLES+2
+        adc     a:qce+QC_FIELD_ANGLES+2,y
         bpl     :+
         clc
         adc     #360*64
@@ -536,7 +728,7 @@ GruntChangeYaw:
         bcc     @Save
         sbc     #360*64
 @Save:
-        GRUNT_FIELD sta, QC_FIELD_ANGLES+2
+        sta     a:qce+QC_FIELD_ANGLES+2,y
         rts
 
 QCOpDot:
@@ -559,5 +751,11 @@ QCOpDot:
         .endrepeat
         jmp     QCStoreResult
 
+        .pushseg
+.ifdef QC_E1M2_MOTION
+        ; Long reads leave the castle VM bank free for dispatch and bytecode.
+        .segment "BSP_QUAKEC_MOVER_PATHS"
+.endif
 GruntAtan:
         .incbin "Data/QuakeBSPGruntAtan.bin"
+        .popseg

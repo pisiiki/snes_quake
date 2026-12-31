@@ -469,33 +469,12 @@ def generate(
     )
     if world_edge_refinement["maximum_face_vertices"] > 255:
         raise AssertionError("refined world polygon exceeds byte vertex count")
-    world_packed_candidates = packed_world_edge_candidates(
-        world_q2_vertices, world_refined_contours, world_refinement_eligible,
-        source_vertices=vertices,
-        extra_contours=tuple(
-            tuple(edges[abs(surfedge)][0 if surfedge >= 0 else 1]
-                  for surfedge in surfedges[face.first_edge : face.first_edge + face.edge_count])
-            for face in faces
-        ) if packed_edge_scope == "bsp-all-exact" else (),
-    )
-    world_packed_refinement = {
-        "policy": PACKED_AFFINE_REFINEMENT_POLICY, "scope": packed_edge_scope,
-        "inserted_index_count": 0,
-        "refined_face_count": 0, "maximum_face_vertices": 0, "faces": [],
-        "rejected_nonintegral_st": [],
-    }
-    world_edge_refinement["packed_affine_refinement"] = world_packed_refinement
-    for face_index in range(world_first_face, world_first_face + world_face_count):
+    # Resolve exact donor texture coordinates before propagating their
+    # endpoints across lines shared only in packed space.
+    world_st_q4 = []
+    for local_index, emitted_indices in enumerate(world_refined_contours):
+        face_index = world_first_face + local_index
         face = faces[face_index]
-        source_indices: list[int] = []
-        for edge_index in range(face.first_edge, face.first_edge + face.edge_count):
-            surfedge = surfedges[edge_index]
-            edge = edges[abs(surfedge)]
-            vertex_index = edge[0] if surfedge >= 0 else edge[1]
-            source_indices.append(vertex_index)
-
-        emitted_indices = world_refined_contours[face_index - world_first_face]
-        source_polygon = [vertices[vertex_index] for vertex_index in source_indices]
         emitted_polygon = [vertices[vertex_index] for vertex_index in emitted_indices]
         texture_record = texinfo[face.texinfo]
         source_texture_id = int(texture_record[8])
@@ -519,9 +498,31 @@ def generate(
                     f"face {face_index} texture coordinate exceeds signed Q4: {(s_q4, t_q4)}"
                 )
             emitted_st_q4.append((s_q4, t_q4))
+        world_st_q4.append(emitted_st_q4)
+
+    world_packed_candidates = packed_world_edge_candidates(
+        world_q2_vertices, world_refined_contours, world_refinement_eligible,
+        source_vertices=vertices, coordinates_q4=world_st_q4,
+        extra_contours=tuple(
+            tuple(edges[abs(surfedge)][0 if surfedge >= 0 else 1]
+                  for surfedge in surfedges[face.first_edge : face.first_edge + face.edge_count])
+            for face in faces
+        ) if packed_edge_scope == "bsp-all-exact" else (),
+    )
+    world_packed_refinement = {
+        "policy": PACKED_AFFINE_REFINEMENT_POLICY, "scope": packed_edge_scope,
+        "inserted_index_count": 0,
+        "refined_face_count": 0, "maximum_face_vertices": 0, "faces": [],
+        "rejected_nonintegral_st": [],
+    }
+    world_edge_refinement["packed_affine_refinement"] = world_packed_refinement
+    for local_index, source_indices in enumerate(world_source_contours):
+        face_index = world_first_face + local_index
+        face = faces[face_index]
+        source_polygon = [vertices[vertex_index] for vertex_index in source_indices]
         emitted_indices, emitted_st_q4, packed_changes = refine_packed_face_coordinates(
-            emitted_indices, emitted_st_q4,
-            world_packed_candidates[face_index - world_first_face],
+            world_refined_contours[local_index], world_st_q4[local_index],
+            world_packed_candidates[local_index],
         )
         if len(emitted_indices) > 255:
             raise AssertionError(f"world face {face_index} refined polygon exceeds byte vertex count")
@@ -978,10 +979,10 @@ def generate(
         source_pvs_rows.append(bytes(face_bits))
 
     playable_camera_step = 4 if target.get("gameplay") in ("e1m1-button-door", "basic", "start-hub") else None
-    standalone_fly = target.get("standaloneFly", False)
     liquid_boundary_union = {}
-    playable_e1m1 = target.get("gameplay") == "e1m1-button-door" and not standalone_fly
-    if target.get("gameplay") == "start-hub" or playable_e1m1:
+    playable_e1m1 = target.get("gameplay") == "e1m1-button-door"
+    playable_castle = map_entry == "maps/e1m2.bsp" and target.get("gameplay") == "basic"
+    if target.get("gameplay") == "start-hub" or playable_castle or playable_e1m1:
         from snes_tooling.quake.quake_pvs_leaf_union import liquid_boundary_neighbors, liquid_camera_planes, union_rows
 
         liquid_boundaries = []
@@ -1002,7 +1003,8 @@ def generate(
                 [planes[i] for i in sorted({b[1] for b in liquid_boundaries})],
                 world_origin, playable_camera_step))
         else:
-            # START also needs visibility in neighboring quantized cells.
+            # At the surface, a quantized camera can see out of the liquid
+            # while its packed leaf is underwater. Keep both sides drawable.
             source_pvs_rows, liquid_changes = union_rows(source_pvs_rows, neighbors)
             liquid_boundary_union = dict(changedRows=len(liquid_changes), changes=liquid_changes)
     # Retain authored portal VIS and union exact source/packed leaf contacts.
@@ -1010,7 +1012,7 @@ def generate(
     conservative_pvs, pvs_leaf_union = conservative_rows(source_pvs_rows,
         planes=planes, packed_planes=world_plane_records, nodes=world_nodes,
         leaves=leaves, root=root, origin=world_origin, scale=WORLD_SCALE,
-        camera_step=None if standalone_fly else playable_camera_step, closed_contacts=standalone_fly,
+        camera_step=playable_camera_step, closed_contacts=False,
         liquid_neighbors=neighbors if playable_e1m1 else None)
     guard_bits = sum(1 << face for face in world_pvs_quantization_guard_faces)
     pvs_rows = [(zero_run_encode(row), (int.from_bytes(row, 'little') | guard_bits).bit_count())
@@ -1036,7 +1038,7 @@ def generate(
         raise AssertionError("full-world shading asset exceeds one 32 KiB ROM bank")
 
     world_info: dict[str, object] = {
-        "playable_camera_position_units": 16 if standalone_fly else playable_camera_step,
+        "playable_camera_position_units": playable_camera_step,
         "root_node": root,
         "first_face": world_first_face,
         "origin": world_origin,
@@ -1365,7 +1367,7 @@ def generate(
                     "camera_q2_domain": list(CAMERA_Q2_DOMAIN),
                     "normal_rounding": "nearest-even(original Q6 normal / 2**shift)",
                     "distance_rule": "ceil(max(n.camera) over raster front halfspace intersect camera box)",
-                    "raster_front_margin": "one Q2 coordinate envelope for contours at most two Q2 units wide",
+                    "raster_front_margin": "three Q2 steps for width <= 1, one for width <= 2, otherwise zero",
                     "signed16_proof": "minimum shift whose complete final n.camera-D range fits signed16; modular intermediate words preserve the final result",
                     "planar_face_count": sum(world_planar_cull_shifts.values()),
                     "planar_normal_shift_counts": {

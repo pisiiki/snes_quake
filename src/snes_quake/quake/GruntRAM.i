@@ -33,7 +33,10 @@ QC_WORD gr_trial
 QC_WORD gr_length_shift
 QC_WORD gr_math_axis
 QC_WORD gr_old_health
-.ifdef QC_DOG_FIRST
+.ifdef QC_CASTLE_EMITTERS
+QC_WORD castle_waiting_voice
+.endif
+.if .defined(QC_DOG_FIRST) || .defined(QC_FIEND_FIRST)
 QC_WORD dog_hit_player
 QC_WORD dog_landed
 .endif
@@ -67,7 +70,7 @@ gr_move_target = .loword(*)
 gr_move_q3 = .loword(*)
         .res 6
 grunt = qce + QC_GRUNT
-.ifdef QC_IMPACT_ROW
+.ifdef QC_STOCK_AIM
 ; The two per-monster counters fit in the world and final shell edict tails.
 .assert QC_GRUNT = 7*QC_ENTITY_STRIDE && QC_SHELL_COUNT = 3, error, "shell edict layout changed"
 .assert IMPACT_EDICT_OFFSET+QC_GRUNT_COUNT*2 <= QC_ENTITY_STRIDE, error, "monster counters cross an edict"
@@ -81,6 +84,41 @@ GruntActorShots: .res QC_GRUNT_COUNT*2
 gr_actor_moves = .loword(GruntActorMoves)
 gr_actor_shots = .loword(GruntActorShots)
 .assert QC_ENTITY_STRIDE = $200, error, "Grunt counter indexing uses the edict stride"
+
+.ifdef PLAYABLE_E1M1_LINKED_QC_FIELDS
+; Only the fixed E1M1/E1M2 rosters use these two words between the stock
+; fields and the footing memo. Spawn always returns the separate DROP edict.
+GR_NEXT = 390
+GR_NEXT_POSE = GR_NEXT+2
+.assert PLAYABLE_ACTOR_FIELD_END <= GR_NEXT && GR_NEXT_POSE+2 <= 394, error, "Roster links overlap edict data"
+.assert QC_GRUNT_COUNT > 0 && QC_GRUNT_DROP-QC_GRUNT = QC_ENTITY_STRIDE*QC_GRUNT_COUNT, error, "Noncontiguous actor roster"
+.assert QC_GRUNT_DROP+QC_ENTITY_STRIDE <= QC_EDICT_BYTES, error, "Missing scratch edict"
+.assert QC_ENTRANCE_INIT_BYTES = 0 || QC_ENTRANCE_INIT_TARGET > QC_GRUNT_DROP, error, "Entrance overlaps roster"
+.assert GSU_GRUNT_POSE_BYTES = 8, error, "Roster pose offset uses eight-byte records"
+.endif
+
+.if .defined(GR_NEXT) && .defined(QC_FIEND_FIRST) && .defined(PLAYABLE_GRUNT_DP)
+; Each head covers 64 world units. Fold distant cells onto the same
+; list and always test current edict coordinates before blocking a move.
+GR_BIN_MASK = $003e
+.assert QC_GRUNT > 0 && (QC_GRUNT & $ff) = 0, error, "Actor bins use zero as their end marker"
+.pushseg
+.segment "PLAYABLE_STREAM_CACHE"
+GrBinHead:  .res GR_BIN_MASK+2
+GrBinNext:  .res QC_GRUNT_COUNT*2
+GrBinDirty: .res 2
+.popseg
+
+.macro GR_BIN_CHECK_POINTER transfer
+        transfer
+        and     #(QC_ENTITY_STRIDE-1)
+        cmp     #QC_FIELD_ORIGIN
+        bne     :+
+        sta     f:GrBinDirty
+:
+.endmacro
+.assert QC_FIELD_ORIGIN <> 0, error, "Origin offset doubles as a dirty flag"
+.endif
 
 ; Builtins use QuakeC's current self, which may differ from the scheduled
 ; thinker during nested damage, pain, and death callbacks.

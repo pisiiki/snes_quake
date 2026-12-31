@@ -1,29 +1,13 @@
-; Fixed-point interpreter for the hash-bound stock E1M1 callback slice.
-; Global values are words. Vectors are three consecutive words. An entity
-; handle is its byte offset in the edict array, and fields are byte offsets.
-; Globals and edicts use WRAM bank $7f. Hot scratch uses direct page.
+; Fixed-point QuakeC interpreter. Bank $7f holds globals and edicts.
+; Vectors use three words. Entity handles and fields use byte offsets.
+; Hot scratch uses direct page.
 QC_PUSHER_FRACTION = 400            ; shared native extension after the stock fields
 .include "quake/GameplayAuxSound.i"
 .if .defined(PLAYABLE_REGISTER_WALK_TRACE) && .defined(QC_E1M2_GROUP_COUNT) && !.defined(QC_E1M3_GOLD_KEY)
         .include "Data/PlayableE1M2MoverPlanes.i"
 .endif
 
-; Poll only at foreground boundaries with a dead accumulator. The long
-; refill helper preserves X, Y, DB and processor width across the call.
-.macro QC_YIELD_COORDINATE_STREAM
-  .ifdef PLAYABLE_COORDINATE_COOP
-    .ifdef PLAYABLE_COORDINATE_YIELD_DP
-        lda     z:SpriteStreamCoordinateYield
-    .else
-        lda     f:SpriteStreamCoordinateYield
-    .endif
-        beq     :+
-        lda     f:FX3_R15
-        bne     :+
-        jsl     SpriteStreamYieldCoordinate
-:
-  .endif
-.endmacro
+.include "quake/QuakeCYieldCoordinate.i"
 
 .macro QC_WORD name
         .ident(.concat(.string(name), "_wram")): .res 2
@@ -94,15 +78,18 @@ QuakeCScratchEnd:
 .if .defined(PLAYABLE_LARGE_DISTANCE_CACHE) || .defined(PLAYABLE_FAST_WALK_PPU_MUL)
 w_ppu_latch_nmi: .res 1                 ; Retain the retry guard's DP slot in every layout.
 .endif
-.ifdef PLAYABLE_LARGE_DISTANCE_CACHE
+.if .defined(PLAYABLE_LARGE_DISTANCE_CACHE) || .defined(PLAYABLE_E1M2_OBLIQUE_OPT)
 w_oblique_front_bound: .res 2
 w_oblique_negative_bound: .res 2
 .endif
 
-.ifdef PLAYABLE_E1M1_TRACE_LAYOUT
+.if .defined(PLAYABLE_E1M1_TRACE_LAYOUT) || .defined(QC_E1M2_Q4_BYTES)
 ; The indexed mover paths still use the endpoints in bank $7F.
 w_biased_from_dp: .res 6
 w_biased_to_dp: .res 6
+.endif
+.ifdef PLAYABLE_E1M1_TRACE_LAYOUT
+PLAYABLE_GRUNT_DP = 1
   .ifdef PLAYABLE_MAP_ID
 ; Keep packed point-split thresholds in direct page on relocated E1M1.
 w_axial_span: .res 6
@@ -110,6 +97,8 @@ w_axial_start: .res 6
 WalkAxialQuarter:
 w_axial_quarter: .res 6
   .endif
+.endif
+.ifdef PLAYABLE_GRUNT_DP
 gr_dp_box_x: .res 2
 gr_dp_box_y: .res 2
 gr_dp_box_z: .res 2
@@ -117,10 +106,13 @@ gr_dp_self: .res 2
 gr_dp_clock: .res 2
 gr_dp_sight_x: .res 2
 gr_dp_sight_y: .res 2
+.endif
+.ifdef PLAYABLE_E1M1_TRACE_LAYOUT
   .ifdef PLAYABLE_MAP_ID
 w_z_cuts: .res 20
 w_z_low: .res 2
 w_z_high: .res 2
+w_z_padding = w_axial_quarter+4     ; Z tests use interval cuts instead of quarters.
   .endif
 .endif
 
@@ -178,8 +170,9 @@ QC_WORD hub_extent
 .endif
 .ifdef QC_HUB_WARNING_COUNT
 QC_WORD hub_sample_yaw
-hub_warning_ticks: .res 2
+; QuakeCInit clears from high addresses down. Disarm before clearing the gate.
 hub_warning_gate: .res 2
+hub_warning_ticks: .res 2
 hub_warning_events: .res 2
 hub_warning_cooldowns: .res 2*QC_HUB_WARNING_COUNT
 .endif
@@ -193,16 +186,29 @@ intermission_seconds: .res 2
 intermission_camera: .res 2
 .ifdef QC_TERMINAL_EPISODE_EXIT
 intermission_pitch: .res 2
+.endif
+.ifdef QC_INTERMISSION_SINGLE_CACHE
 intermission_cached_scale: .res 2
 .endif
 intermission_kills: .res 2
 intermission_monsters: .res 2
+.ifdef SPRITE_RESULTS_SLOTS
+; The panel formatter runs only after IntermissionPrepare retires these
+; raster tags. Keep its temporary words at the far end of those same slots.
+intermission_slot = SpriteStreamWramData + SPRITE_RESULTS_SLOTS * SPRITE_WRAM_SLOT_BYTES - 2
+intermission_byte = intermission_slot - 2
+intermission_packet = intermission_byte - 2
+intermission_cache_end = intermission_packet - 2
+intermission_stream_base = intermission_cache_end - 2
+intermission_digits = intermission_stream_base - 34
+.else
 intermission_digits: .res 34
 intermission_stream_base: .res 2
 intermission_cache_end: .res 2
 intermission_packet: .res 2
 intermission_byte: .res 2
 intermission_slot: .res 2
+.endif
 .endif
 .ifdef QC_SECRET_COUNT
 quakec_found_secrets: .res 2
@@ -216,6 +222,9 @@ QC_WORD walk_water_level
 QC_WORD walk_liquid_type
 .ifdef PICKUP_BLEND
 walk_eye_palette: .res 2
+.if .defined(QC_QUEUED_INPUT) && BSP_PLAYER_WALK
+walk_eye_palette_pending: .res 2
+.endif
 .endif
 QC_WORD walk_in_water
 QC_WORD walk_slime_damage_next
@@ -275,13 +284,18 @@ quad_warn_next: .res 2
 quad_warning_pulses: .res 2
 suit_warn_next: .res 2
 suit_warning_pulses: .res 2
+.ifndef QC_CAMPAIGN_ITEMS
 quad_msu_pending: .res 2
+.endif
 .endif
 QuakeCArmorMask: .res 2
 armor_angle_step: .res 2
 armor_yaw: .res 2
 .endif
 QuakeCHealthMask: .res 2
+.ifdef QC_E1M2_NAIL_COUNT
+QuakeCHealthMaskHigh: .res 2
+.endif
 QuakeCHealthSound: .res 2
 .ifdef QC_MEGA_COUNT
 QuakeCMegaTimers:  .res QC_MEGA_COUNT * 2
@@ -369,10 +383,16 @@ QC_WORD qc_ord_in_motion
 .export quakec_e1m2_key:far
 quakec_e1m2_key: .res 2
 qc_e1m2_group_age: .res QC_E1M2_GROUP_COUNT*2
+.ifndef QC_E1M2_MOTION
 qc_e1m2_group_wait: .res QC_E1M2_GROUP_COUNT*2
+.endif
 QC_WORD qc_e1m2_group_bit
 QC_WORD qc_e1m2_group_index
 QC_WORD qc_e1m2_mover_end
+.ifdef QC_ALERT_THINK
+QC_WORD qc_alert_uses
+QC_WORD qc_alert_waiting
+.endif
 .ifdef QC_E1M3_GOLD_KEY
 .export QuakeCE1M3MoverOffsets:far
 QuakeCE1M3MoverOffsets:
@@ -388,10 +408,15 @@ QC_WORD qc_e1m3_platform_wait
 QC_WORD qc_e1m3_stair_button_hit
 .else
 QC_E1M2_TRANSLATION_CACHE = 1
+.ifdef QC_E1M2_MOTION
+.include "quake/QuakeCCastleState.i"
+.else
+QC_CASTLE_OFFSET_COUNT = QC_EXIT_MOVER_COUNT
+.endif
 qc_e1m2_mover_q4 = .loword(*)
-        .res QC_EXIT_MOVER_COUNT*2
+        .res QC_CASTLE_OFFSET_COUNT*2
 qc_e1m2_mover_q3 = .loword(*)
-        .res QC_EXIT_MOVER_COUNT*2
+        .res QC_CASTLE_OFFSET_COUNT*2
 .ifdef QC_E1M4_LIFTS
 qc_e1m4_plat_phase: .res 4
 qc_e1m4_plat_age: .res 4
@@ -406,8 +431,8 @@ QC_WORD qc_e1m4_plat_supported
 quakec_exit_targets: .res 2
 qc_exit_poses = .loword(QuakeCExitPoses)
 QuakeCExitPoses:
-.if .defined(QC_E1M2_GROUP_COUNT) .and !.defined(QC_E1M3_GOLD_KEY)
-        ; The two packed pose words always store sixteen slots.
+.if .defined(QC_E1M2_GROUP_COUNT) .and (!.defined(QC_E1M3_PACKED_MOVER_0)) .and (!.defined(QC_E1M2_MOTION))
+        ; Unpacked groups always read sixteen slots.
         .res 16*2
 .else
         .res QC_EXIT_MOVER_COUNT*2
@@ -429,6 +454,12 @@ QCStack: .res 256
 .ifdef PLAYABLE_LARGE_DISTANCE_CACHE
 ; Reserve 1,024 exact distance rows per hull in the combat module.
 WALK_DISTANCE_CACHE_MASK = $1FF8
+.elseif .defined(PLAYABLE_E1M2_OBLIQUE_OPT)
+  .ifdef PLAYABLE_MAP_ID
+WALK_DISTANCE_CACHE_MASK = $01F8
+  .else
+WALK_DISTANCE_CACHE_MASK = $00F8
+  .endif
 .endif
 .ifndef WALK_DISTANCE_CACHE_MASK
 WALK_DISTANCE_CACHE_MASK = $0078
@@ -436,6 +467,12 @@ WALK_DISTANCE_CACHE_MASK = $0078
 WALK_DISTANCE_CACHE_BYTES = (WALK_DISTANCE_CACHE_MASK + 8) * 2
 .if .defined(QC_DOG_FIRST) && .defined(PLAYABLE_LARGE_DISTANCE_CACHE)
 POINT_DISTANCE_CACHE_MASK = $0FF8
+.elseif .defined(PLAYABLE_E1M2_OBLIQUE_OPT)
+  .ifdef PLAYABLE_MAP_ID
+POINT_DISTANCE_CACHE_MASK = $03F8
+  .else
+POINT_DISTANCE_CACHE_MASK = $01F8
+  .endif
 .else
 POINT_DISTANCE_CACHE_MASK = WALK_DISTANCE_CACHE_MASK
 .endif
@@ -447,6 +484,9 @@ POINT_DISTANCE_CACHE_BYTES = (POINT_DISTANCE_CACHE_MASK + 8) * 2
 .endif
 quake_respawn_armed: .res 2
 QuakeCRamEnd:
+.if .defined(PLAYABLE_MAP_ID) && (QC_GRUNT_COUNT > 0)
+QC_WORD gr_pose_staged_valid
+.endif
 .ifdef QC_SECRET_DOOR_COUNT
 ; Private to the synchronous walk or shot trace. Excluded from snapshots.
 QC_WORD w_secret_tail_state
@@ -505,21 +545,30 @@ point_fraction_quotients = .loword(*)
 .endif
 .endif
 .if .defined(PLAYABLE_PACKET_VIEW_REUSE) && .defined(QC_E1M2_GROUP_COUNT)
-; The shadow survives GSU selectors, renderer overlays and scale image changes.
-; QuakeCInit clears the validity word on each new level and restart.
+; Shadow survives GSU selectors/overlays; QuakeCInit clears validity on load/restart.
 .assert QC_ENTRANCE_COUNT = 0, error, "Exit pose words must key every visual slot"
 exit_variant_shadow_valid: .res 2
+.elseif .defined(PLAYABLE_MAP_ID) && .defined(QC_E1M1_PLATFORM_FIRST) && !.defined(PLAYABLE_PACKET_VIEW_REUSE)
+E1M1_POSE_CACHE = 1
+exit_variant_shadow_valid: .res 2
+.endif
+.if .defined(PLAYABLE_E1M2_WALK_FLOOR_BYTES) || .defined(PLAYABLE_E1M1_WALK_FLOOR_BYTES)
+; Private hint, cleared at level start and outside the gameplay snapshot.
+WalkPlayerFloorBox: .res 2
 .endif
 QuakeCInitRamEnd:
 .ifdef PLAYABLE_KNIGHT_POINT_FRACTIONS
-; Both software-weapon and OBJ builds have room below the CPU stack.
-; A quotient is identified solely by its two exact numeric operands.
+; Both software-weapon and OBJ builds fit below the CPU stack; keyed by exact operands.
 .pushseg
 .segment "LORAM"
 POINT_FRACTION_CACHE_SLOTS = 256
 point_fraction_denominators: .res 2 * POINT_FRACTION_CACHE_SLOTS
 point_fraction_numerators:   .res 2 * POINT_FRACTION_CACHE_SLOTS
 point_fraction_quotients:    .res 2 * POINT_FRACTION_CACHE_SLOTS
+.ifdef PLAYABLE_E1M2_OBLIQUE_OPT
+shotgun_distance_cache:      .res POINT_DISTANCE_CACHE_BYTES
+w_distance_cache:            .res WALK_DISTANCE_CACHE_BYTES
+.endif
 .assert * <= $2000, lderror, "Point fractions must fit in the low WRAM mirror"
 .popseg
 .endif
@@ -648,6 +697,9 @@ QuakeCInit:
         dex
         dex
         bpl     @ClearPointFractions
+.ifdef PLAYABLE_E1M2_OBLIQUE_OPT
+        .include "quake/QuakeCE1M2DistanceCacheInit.i"
+.endif
 .endif
 .ifdef PLAYABLE_POINT_SIGHT_CACHE
         jsr     ShotHull::WalkSightCacheInvalidate
@@ -674,7 +726,7 @@ QuakeCInit:
 .ifdef QC_E1M3_GOLD_KEY
         jsr     QCE1M3InitMovers
 .elseif .defined(QC_E1M2_TRANSLATION_CACHE)
-        ldx     #(QC_EXIT_MOVER_COUNT-1)*2
+        ldx     #(QC_CASTLE_OFFSET_COUNT-1)*2
 @MoverOffsets:
         ldy     #0
         jsr     QCE1M2StoreMoverOffset
@@ -699,6 +751,9 @@ QuakeCInit:
         lda     f:quake_skill_selected
         and     #3
         sta     f:quake_skill_active
+.ifdef QC_TRAP_WALL
+        QC_CASTLE_WALL_SIGNON
+.endif
         .repeat 6
         asl
         .endrepeat
@@ -721,19 +776,7 @@ QuakeCInit:
         dex
         bpl     @Edicts
 .endif
-        jsl     GruntInitRoster
-.ifdef PLAYABLE_PACKED_ENTRANCE_EDICTS
         .include "quake/QuakeCInitEntrance.i"
-.elseif QC_ENTRANCE_INIT_BYTES > 0
-        ldx     #0
-@EntranceEdicts:
-        lda     f:QuakeCInitEdicts+QC_ENTRANCE_INIT_OFFSET,x
-        sta     a:qce+QC_ENTRANCE_INIT_TARGET,x
-        inx
-        inx
-        cpx     #QC_ENTRANCE_INIT_BYTES
-        bcc     @EntranceEdicts
-.endif
         lda     #(1 << QC_SHELL_COUNT)-1
         sta     f:QuakeCShellMask
 .if .defined(QC_NAIL_COUNT) || .defined(QC_CAMPAIGN_ITEMS)
@@ -752,6 +795,9 @@ QuakeCInit:
         stz     a:.loword(nail_actor_hits)
         stz     a:.loword(nail_impact_sound)
         stz     a:.loword(nail_msu_track)
+.ifdef QC_CASTLE_EMITTERS
+        stz     a:castle_waiting_voice
+.endif
         lda     #$4a3d
         sta     a:.loword(nail_effect_rng)
         ldx     #0
@@ -786,8 +832,24 @@ QuakeCInit:
         stz     a:.loword(armor_angle_step)
         stz     a:.loword(armor_yaw)
 .endif
+.ifdef QC_E1M2_NAIL_COUNT
+        lda     f:quake_skill_active
+        asl
+        tax
+        lda     f:CastleShells,x
+        sta     f:QuakeCShellMask
+        lda     f:CastleHealthLow,x
+        sta     f:QuakeCHealthMask
+        lda     f:CastleHealthHigh,x
+        sta     f:QuakeCHealthMaskHigh
+        lda     f:CastleNails,x
+        sta     f:QuakeCNailMask
+        lda     #1
+        sta     f:QuakeCSuperShotgunVisible
+.else
         lda     #(1 << QC_HEALTH_COUNT)-1
         sta     f:QuakeCHealthMask
+.endif
 .ifdef QC_MEGA_COUNT
         stz     a:.loword(QuakeCItemsHigh)
         .repeat QC_MEGA_COUNT, I
@@ -820,6 +882,9 @@ QuakeSkillSpawnExclusions:
 QuakeCInvokeCounted:
         pei     (qc_budget)
         jsr     QuakeCInvoke
+.ifdef GRUNT_RAY_CROSS
+        stz     a:gr_solid_burst
+.endif
         pla
         sec
         sbc     z:qc_budget
@@ -832,6 +897,7 @@ QuakeCInvokeCounted:
 .endif
 
 QuakeCInvoke:
+.include "quake/QuakeCMonsterCalls.i"
         cmp     #QC_FUNCTION_COUNT
         bcc     :+
         jmp     QuakeCTrap
@@ -1120,7 +1186,9 @@ QuakeCDispatchTarget:
         jmp     (qc_descriptor)
 .else
         lda     f:QuakeCCode,x
-.ifdef QC_GIB_FIRST_ROW
+.ifdef QC_CASTLE_STATE_RETURN
+        cmp     #144
+.elseif .defined(QC_GIB_FIRST_ROW)
         cmp     #140
 .elseif .defined(QC_ARMOR_COUNT) || .defined(QC_CAMPAIGN_ITEMS)
         cmp     #138
@@ -1280,6 +1348,10 @@ QuakeCDispatchTable:
         QC_OPCODE 68, QCOpArmorSave
 .ifdef QC_GIB_FIRST_ROW
         QC_OPCODE 69, QCOpGibReturn
+.ifdef QC_CASTLE_STATE_RETURN
+        QC_OPCODE 70, QCOpStateReturn
+        QC_OPCODE 71, QCOpParmReturn
+.endif
 QCOpGibReturn:
 .ifdef PLAYABLE_E1M1_LAZY_QC_OPERANDS
         jsr     QCReadOperands
@@ -1311,8 +1383,7 @@ QCOpReturnCopy:
         rts
 .ifdef PLAYABLE_E1M1_LINKED_QC_CODE
 QCOpReturnGlobalZero:
-        ; The first store supplies the second read, and the second store
-        ; supplies the third. Keep the first live value and the original X.
+        ; Each store supplies the next read. Preserve the first value and X.
         ldx     #0
         lda     a:qcg
         sta     a:qcg+2
@@ -1321,6 +1392,9 @@ QCOpReturnGlobalZero:
         rts
 .assert ^QCOpReturnGlobalZero = ^QuakeCDispatch, lderror, "Linked QuakeC return escaped dispatch bank"
 .endif
+.ifdef QC_CASTLE_STATE_RETURN
+.include "quake/QuakeCStateReturn.i"
+.endif
 QCOpCall:
         lda     z:qc_pc
         pha
@@ -1328,6 +1402,9 @@ QCOpCall:
         lda     a:qcg,x
         jsr     QuakeCInvoke
 QCReturnFromCall:
+.ifdef PLAYABLE_E1M2_MOVER_GROUPS
+        QC_YIELD_COORDINATE_STREAM
+.endif
 .ifdef PLAYABLE_E1M1_VM_PBR_DISPATCH
         pla
         ldx     a:.loword(quakec_fault)
@@ -1482,6 +1559,9 @@ QCOpStorePointer:
         tay
         ldx     z:qc_a
 .endif
+.ifdef GR_BIN_MASK
+        GR_BIN_CHECK_POINTER tya
+.endif
         lda     a:qcg,x
         sta     a:qce,y
         jmp     QuakeCDispatch
@@ -1495,6 +1575,9 @@ QCOpStorePointerVector:
         lda     a:qcg,x
         tay
         ldx     z:qc_a
+.endif
+.ifdef GR_BIN_MASK
+        GR_BIN_CHECK_POINTER tya
 .endif
         lda     a:qcg,x
         sta     a:qce,y
@@ -1600,7 +1683,7 @@ QCOpSubVector:
         sta     a:qcg+4,y
         jmp     QuakeCDispatch
 QCCompare:
-.if .defined(PLAYABLE_E1M1_TRACE_LAYOUT) .and .defined(PLAYABLE_MAP_ID)
+.if (.defined(PLAYABLE_E1M1_TRACE_LAYOUT) || .defined(PLAYABLE_E1M2_OBLIQUE_OPT)) && .defined(PLAYABLE_MAP_ID)
         QC_LOAD_AB_XY 1
         lda     a:qcg,x
 .else
@@ -1623,40 +1706,7 @@ QCOperands:
         lda     a:qcg,x
         rts
 
-QCOpScaleLeft:
-.ifdef PLAYABLE_E1M1_LAZY_QC_OPERANDS
-        jsr     QCReadOperands
-.endif
-        ldx     z:qc_a
-        ldy     z:qc_b
-        stx     z:qc_b
-        sty     z:qc_a
-.ifdef PLAYABLE_E1M1_LAZY_QC_OPERANDS
-        bra     QCScaleDecoded
-.endif
-QCOpScale:
-.ifdef PLAYABLE_E1M1_LAZY_QC_OPERANDS
-        jsr     QCReadOperands
-QCScaleDecoded:
-.endif
-        ldx     z:qc_b
-        lda     a:qcg,x
-        sta     z:qc_rhs
-        lda     #3
-        sta     z:qc_size
-@Component:
-        ldx     z:qc_a
-        lda     a:qcg,x
-        jsr     QCMulRound
-        ldy     z:qc_c
-        sta     a:qcg,y
-        inc     z:qc_a
-        inc     z:qc_a
-        inc     z:qc_c
-        inc     z:qc_c
-        dec     z:qc_size
-        bne     @Component
-        jmp     QuakeCDispatch
+.include "quake/QuakeCVectorScale.i"
 QCAbsOperands:
         tax
         eor     z:qc_rhs
@@ -1717,6 +1767,10 @@ QuakeCBuiltin:
 @NoClientConsole:
         rts
 @SetOrigin:
+.ifdef GR_BIN_MASK
+        lda     #1
+        sta     f:GrBinDirty
+.endif
         ldx     a:qcg+8
         lda     a:qcg+14
         sta     a:qce+QC_FIELD_ORIGIN,x
@@ -1741,8 +1795,7 @@ QuakeCBuiltin:
 .ifdef QC_GIB_FIRST_ROW
         cmp     #QC_GIB_SOUND
         bne     :+
-        lda     #GAMEPLAY_GIB_SAMPLE
-        jsl     GameplayPlayMapCueAcknowledged
+        .include "quake/QuakeCGibSound.i"
         rts
 :
 .endif
@@ -1776,10 +1829,10 @@ QuakeCBuiltin:
         jmp     ShotgunFired
 @Length:
         lda     a:qcg+QC_GLOBAL_SELF
-.ifdef QC_EXPLOBOX
-        cmp     #QC_EXPLOBOX
+.ifdef QC_RADIUS_COUNT
+        cmp     #QC_RADIUS_SOURCE
         bne     :+
-        jmp     ExploboxLength
+        jmp     QCRadiusLength
 :
 .endif
         cmp     #QC_GRUNT
@@ -1855,6 +1908,9 @@ QCVectorLengthBuiltin = @Length
 .include "quake/Shotgun.s"
 .include "quake/Grunt.s"
 .include "quake/GruntMath.s"
+.ifdef QC_RADIUS_COUNT
+.include "quake/RadiusDamage.s"
+.endif
 .ifdef QC_EXPLOBOX
 .include "quake/Explobox.s"
 .endif
@@ -1862,14 +1918,23 @@ QCVectorLengthBuiltin = @Length
 .ifdef QC_START_LAVA_ROOT
 .include "quake/StartHazards.s"
 .endif
+.if QC_GRUNT_COUNT = 0 && .defined(QC_CAMPAIGN_ITEMS)
+; The shared weapon VM also names monster movement builtins. No live
+; monster can call them on this map. Keep unexpected calls diagnosable.
+GruntWalkMove = QuakeCTrap
+GruntMoveToGoal = QuakeCTrap
+GruntRideLift:
+        rts
+.else
 .include "quake/GruntMove.s"
-.ifdef QC_BACKPACK_COUNT
+.endif
+.if .defined(QC_BACKPACK_COUNT) || .defined(QC_CASTLE_PACK_COUNT)
 .include "quake/Backpacks.s"
 .ifdef QC_GIB_FIRST_ROW
 .include "quake/Gibs.s"
 .endif
 .endif
-.ifdef QC_DOG_FIRST
+.if .defined(QC_DOG_FIRST) || .defined(QC_FIEND_FIRST)
 .include "quake/DogMovement.s"
 .endif
 .if QC_ENTRANCE_COUNT > 0 .or .defined(QC_EXIT_MOVER_COUNT)
@@ -1882,26 +1947,8 @@ QuakeCProgramEnd:
 .include "Data/PlayableWalkHull.i"
 .endif
 WalkProgramBegin:
-.if .defined(PLAYABLE_WALK_HULL_EXIT_GUARD) .or .defined(PLAYABLE_SHOT_HULL_EXIT_GUARD)
-; Keep the word pair at its encoded tag-byte offset in CPU-only ROM.
-.pushseg
-.segment "BSP_QUAKEC_BYTECODE"
-.macro WALK_AXES_BY_TAG axis_a, axis_b
-        .word axis_a, axis_b
-        .res 28, 0
-.endmacro
-WalkAxesByTag:
-        WALK_AXES_BY_TAG 0, 2
-        WALK_AXES_BY_TAG 0, 4
-        WALK_AXES_BY_TAG 2, 4
-        WALK_AXES_BY_TAG 0, 0
-        WALK_AXES_BY_TAG 2, 0
-        WALK_AXES_BY_TAG 4, 0
-        WALK_AXES_BY_TAG 4, 0
-        .word 0, 0
-.delmacro WALK_AXES_BY_TAG
-        .assert * - WalkAxesByTag = $E4, error, "Encoded plane axis table has the wrong extent"
-.popseg
+.if .defined(PLAYABLE_WALK_HULL_EXIT_GUARD) .or .defined(PLAYABLE_SHOT_HULL_EXIT_GUARD) .or .defined(PLAYABLE_E1M2_OBLIQUE_OPT)
+.include "quake/WalkAxesByTag.i"
 .endif
 .ifdef QC_PICKUP_NOTICES
 .include "quake/PickupNotice.s"
@@ -1941,12 +1988,21 @@ WALK_HULL_STACK_ENTRIES = SHOT_HULL_STACK_ENTRIES
 w_distance_cache = shotgun_distance_cache
 WalkHullData = ::ShotHullData
 .include "quake/PlayerWalkTrace.s"
+.if .defined(PLAYABLE_MAP_ID) .and .defined(::E1M1_SIGHT_EAST_REF)
+.include "quake/E1M1Sight.i"
+.endif
 .ifdef PLAYABLE_POINT_SIGHT_CACHE
 .include "quake/PointSightTraceCache.s"
 .endif
 .endscope
 .ifdef PLAYABLE_E1M1_WALK_RESUME_BYTES
 .include "quake/WalkTraceResultCache.s"
+.endif
+.ifdef PLAYABLE_E1M2_WALK_COMPILED
+.include "Data/PlayableWalkCompiled.i"
+.endif
+.ifdef PLAYABLE_E1M2_SHOT_COMPILED
+.include "Data/PlayableShotCompiled.i"
 .endif
 .include "quake/PlayerWalkMath.s"
 .include "quake/PlayerLanding.s"
@@ -1955,6 +2011,8 @@ WalkHullData = ::ShotHullData
 .include "quake/QuakeCE1M3.s"
 .elseif .defined(QC_E1M4_LIFTS)
 .include "quake/QuakeCE1M4.s"
+.elseif .defined(QC_E1M2_MOTION)
+.include "quake/QuakeCCastleMotion.s"
 .endif
 .ifdef PLAYABLE_FX3_PLANE_DISTANCE
 .include "quake/CollisionFx3.s"
@@ -1979,5 +2037,11 @@ WalkProgramEnd:
 .include "quake/PlayerAim.s"
 .include "quake/CombatImpacts.s"
 .assert *-WalkHullData <= $8000, error, "E1M1 player hull and combat routines exceed one halfbank"
+.popseg
+.elseif .defined(QC_IMPACT_ROW)
+; The castle's compact walk hull fills its CPU bank.
+.pushseg
+.segment "BSP_QUAKEC_MOVER_PATHS"
+.include "quake/CombatImpacts.s"
 .popseg
 .endif

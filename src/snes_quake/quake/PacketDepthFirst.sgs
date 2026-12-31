@@ -3,11 +3,17 @@
 ; active cache window. Preserves R1/R2/R3/R11/R13 and avoids both the uncached
 ; jump to ClipTransformQ2DepthOnly ($EDDD) and the unused CLIP_DEPTH RAM store.
 PacketProjectDepthFirst:
+  .if PACKET_SELECTOR_FAN_CACHE && .defined(PLAYABLE_MAP_ID)
+PacketBasisDX:
+        BSP_VIEW_DOT_FIRST R1, GSU_VIEW_MATRIX_DX, PacketBasisDX
+  .else
         BSP_VIEW_DOT_PRODUCT R1, GSU_VIEW_MATRIX_DX
         BSP_VIEW_DOT_SAVE
+  .endif
         BSP_VIEW_DOT_PRODUCT R2, GSU_VIEW_MATRIX_DY
         BSP_VIEW_DOT_ACCUM
-        BSP_VIEW_DOT_PRODUCT R3, GSU_VIEW_MATRIX_DZ
+PacketBasisDZ:
+        BSP_VIEW_DOT_PRODUCT R3, GSU_VIEW_MATRIX_DZ, PacketBasisDZ
         BSP_VIEW_DOT_ADD
 PacketProjectDepthRound:
         lob
@@ -27,10 +33,11 @@ PacketProjectDepthNoRound:
         sub     R7
 .ifdef PLAYABLE_MAP_ID
   .if PACKET_SELECTOR_FAN_CACHE
+        .assert BSP_NEAR_DEPTH = 1 && BSP_VIEW_FRACTION_BITS = 6, error, "Packet near/far test needs Q6 depth and near=1"
         bmi     PacketProjectDepthBehindNear
-        nop
+        add     R7                      ; Restore depth after the wrapped near comparison.
 PacketProjectDepthNearOk:
-        iwt     R7, #((256 - BSP_NEAR_DEPTH) << BSP_VIEW_FRACTION_BITS)
+        hib                             ; depth >= $4000 iff its high byte >= 64.
         sub     R7
         bcs     PacketProjectDepthTooFar
         nop

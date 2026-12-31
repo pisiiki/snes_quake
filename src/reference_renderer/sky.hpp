@@ -39,7 +39,7 @@ QuakeSkyClock quake_sky_clock(double surface_time);
 
 void require_quake_sky_texture(const MipTexture& texture);
 
-QuakeSkyTile make_quake_sky_tile(const MipTexture& texture, const QuakeSkyClock& clock);
+QuakeSkyTile make_quake_sky_tile(const MipTexture& texture, const QuakeSkyClock& clock, unsigned mip_level = 0);
 
 std::array<std::int32_t, 2> quake_sky_uv_to_st(const ViewTransform& view, int u, int v, const QuakeSkyClock& clock);
 
@@ -66,6 +66,7 @@ QuakeSkyPresentation render_quake_sky_presentation(
     const ViewTransform& view,
     double surface_time,
     std::string_view time_source,
+    std::span<const std::int8_t> displayed_mips = {},
     std::optional<std::uint32_t> snes_x3_phase_q16 = std::nullopt
 );
 

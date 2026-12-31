@@ -1,4 +1,4 @@
-"""Pack the immutable E1M1 path_corner links shared by soldier patrols."""
+"""Pack the immutable path_corner links shared by monster patrols."""
 from struct import pack
 
 
@@ -7,6 +7,36 @@ from struct import pack
 ORACLE_FIRST = 96
 TOKEN_BASE = 0x8000
 RECORD_BYTES = 8
+OGRE_PATROL_CUES = {39: "ogre/ogdrag.wav", 45: "ogre/ogidle.wav",
+                    71: "ogre/ogwake.wav", 72: "ogre/ogidle2.wav"}
+
+
+def castle_routes(entities):
+    """Keep monster routes in BSP order, leaving train-only paths out."""
+    corners = {e["targetname"]: e for e in entities if e["classname"] == "path_corner"}
+    reachable = set()
+    for actor in entities:
+        if not actor["classname"].startswith("monster_"):
+            continue
+        name = actor.get("target")
+        while name in corners and name not in reachable:
+            reachable.add(name)
+            name = corners[name].get("target")
+    return [c for name, c in corners.items() if name in reachable]
+
+
+def cover_castle_walk(program, trace):
+    """Include the soldier cycle, sight acquisition and patrol resumption."""
+    for index, name in enumerate(program.names):
+        if name.startswith("army_walk"):
+            start = program.functions[index][0]
+            stop = min(row[0] for row in program.functions if row[0] > start)
+            trace.stats[name] += 1
+            trace.pcs.update(range(start, stop))
+    if (program.statements[1092][0] != 43 or program.statements[1246][2] != program.globals["th_walk"]
+            or program.statements[8407][1] != program.globals["SUB_UseTargets"]):
+        raise ValueError("stock patrol callbacks moved")
+    trace.pcs.update((1092, 1246, 1247, 1248, 8405, 8406, 8407, 8408))
 
 
 def spawn_corners(vm, entities):
@@ -23,7 +53,7 @@ def corner_token(slot):
 def pack_corners(corners, origin):
     names = {corner["targetname"]: corner_token(slot) for slot, corner in enumerate(corners, ORACLE_FIRST)}
     if len(names) != len(corners) or any(corner["target"] not in names for corner in corners):
-        raise ValueError("E1M1 patrols require uniquely named, linked path corners")
+        raise ValueError("patrols require uniquely named, linked path corners")
     data = bytearray()
     for corner in corners:
         point = tuple(round((float(n) - base) * 8) for n, base in zip(corner["origin"].split(), origin, strict=True))

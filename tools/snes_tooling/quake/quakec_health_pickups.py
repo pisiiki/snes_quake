@@ -9,17 +9,21 @@ HEALTH_MODELS = {"maps/b_bh10.bsp": (15, "Small"), "maps/b_bh25.bsp": (25, "Larg
                  "maps/b_bh100.bsp": (100, "Mega")}
 
 
-def stock_health_boxes(archive, bsp, entities, models):
+def stock_health_boxes(archive, bsp, entities, models, *, drop=None):
     from snes_tooling.quake.quakec_gameplay import Program
 
-    drop = floor_drop(bsp, models[0][10], supporting_roots=(models[3][10], models[4][10]))
+    castle = drop is not None
+    drop = drop or floor_drop(bsp, models[0][10], supporting_roots=(models[3][10], models[4][10]))
     spawn = PickupReference(Program(archive.read("progs.dat")), models, archive, drop)
     spawn.add(0, {"classname": "worldspawn"})
     boxes = []
     for entity_id, entity in enumerate(entities, 1):
         if entity["classname"] != "item_health":
             continue
-        if int(entity.get("spawnflags", "0")) & 0x700 or any(entity.get(key) for key in
+        flags = int(entity.get("spawnflags", 0))
+        if castle and flags & 0x700 == 0x700:
+            continue
+        if (not castle and flags & 0x700) or any(entity.get(key) for key in
                 ("target", "targetname", "killtarget", "message")):
             raise ValueError("E1M1 health host requires regular pickups without skill or target overrides")
         spawn.t = 0.0
@@ -37,6 +41,12 @@ def stock_health_boxes(archive, bsp, entities, models):
         lower, upper = pickup_eye_bounds(origin, spawn.get(2, "mins"), spawn.get(2, "maxs"))
         boxes.append(dict(entityNumber=entity_id, model=model, origin=origin, amount=amount,
                           size=size, sound=spawn.get(2, "noise"), triggerEyeMinQ4=lower, triggerEyeMaxQ4=upper))
+        if castle:
+            boxes[-1]["spawnflags"] = flags
+    if castle:
+        if len(boxes) != 25 or any(box["size"] == "Mega" for box in boxes):
+            raise ValueError("unexpected E1M2 health roster")
+        return boxes
     regular = [box for box in boxes if box["size"] != "Mega"]
     mega = [box for box in boxes if box["size"] == "Mega"]
     if len(regular) != 12 or [box["entityNumber"] for box in mega] != [201, 255]:
@@ -47,12 +57,27 @@ def stock_health_boxes(archive, bsp, entities, models):
 
 def health_include(shells, health, entity_order, *, nails=(), boxes=()):
     """Bind logical pickup masks to the sorted external BSP renderer slots."""
-    if len(entity_order) > 32 or set(entity_order) != {box["entityNumber"] for box in (*shells, *health, *nails, *boxes)}:
-        raise ValueError("live E1M1 pickup visibility must fit the external mask")
+    extended = len(health) > 16
+    if len(entity_order) > (48 if extended else 32) or set(entity_order) != {box["entityNumber"] for box in (*shells, *health, *nails, *boxes)}:
+        raise ValueError("live pickup visibility must fit the external mask")
     regular_count = sum(box["size"] != "Mega" for box in health)
     constants = {"QC_HEALTH_COUNT": len(health), "QC_REGULAR_HEALTH_COUNT": regular_count}
     if regular_count < len(health):
         constants["QC_MEGA_COUNT"] = len(health) - regular_count
+    if extended:
+        if not 32 < len(entity_order) <= 48 or len(health) > 32 or boxes:
+            raise ValueError("extended pickup mask requires three words of shells, health and nails")
+        for group, items, word in (("SHELL", shells, 0), ("HEALTH", health, 1), ("NAIL", nails, 3)):
+            for skill in range(4):
+                exclude = 0x100 << min(skill, 2)
+                mask = sum(1 << i for i, item in enumerate(items) if not item["spawnflags"] & exclude)
+                constants[f"QC_{group}_{skill}_MASK"] = mask & 0xffff
+                if group == "HEALTH":
+                    constants[f"QC_{group}_{skill}_MASK_HIGH"] = mask >> 16
+            for index, box in enumerate(items):
+                slot = entity_order.index(box["entityNumber"])
+                constants[f"QC_EXTERNAL_{slot}_WORD"] = word + index // 16
+                constants[f"QC_EXTERNAL_{slot}_BIT"] = 1 << (index % 16)
     for group, boxes in (("SHELL", shells), ("HEALTH", health), ("NAIL", nails), ("EXPLOBOX", boxes)):
         for index, box in enumerate(boxes):
             prefix = f"QC_{group}_{index}"

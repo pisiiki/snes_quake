@@ -113,7 +113,7 @@ def plan_materials(directory, module, *, palette_map=None):
     if any(first <= offset < first + len(blobs[filename]) for filename, first in files.items()):
         pvs_payload = extract(offset, pvs["directoryBytes"])
         pvs_bytes = len(pvs_payload)
-        spans[name] = Span(module, name, offset, 0, pvs_payload)
+        spans[name] = Span(module, name, offset, 0, pvs_payload, archive_pvs=True)
     ordered = sorted(spans.values(), key=lambda span: span.original_offset)
     if any(a.original_offset + len(a.payload) > b.original_offset for a, b in zip(ordered, ordered[1:])):
         raise ValueError("material and residual extents overlap")
@@ -190,9 +190,10 @@ def derived_material_files(example, layout, plan, files):
     names = []
     for span in plan.spans:
         placement = layout.placements[span.key]
-        bank, address = gsu_address(placement.offset)
+        archived = placement.storage == "msu" and span.name.startswith(PVS) and placement.pvs_origin == span.original_offset
+        bank, address = gsu_address(span.original_offset if archived else placement.offset)
         cross = placement.size > 32768
-        if (placement.storage != "gsu" or not cross and address + placement.size > 65536
+        if (not archived and placement.storage != "gsu" or not cross and address + placement.size > 65536
                 or cross and (bank >= 64 or address != 32768 or placement.offset + placement.size > 0x200000)):
             raise ValueError("pooled material/PVS escapes one GSU bank")
         filename = "Data/" + span.name + ".bin"

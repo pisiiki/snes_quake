@@ -1,4 +1,4 @@
-"""Original Quake pickup yaw and the bounded NTSC fly animation clock."""
+"""Original Quake pickup yaw and the bounded NTSC animation clock."""
 
 import math
 import struct
@@ -6,9 +6,9 @@ import struct
 from snes_tooling.quake.quake_bsp_sky_assets import SNES_NTSC_FRAMES_PER_SECOND
 
 EF_ROTATE = 8
-FLY_ROTATE_SENTINEL = -128  # Outside the signed Q6 sine/cosine range [-64, 64].
+ROTATE_SENTINEL = -128  # Outside the signed Q6 sine/cosine range [-64, 64].
 ROTATION_SPEED = 100
-FLY_ROTATION_STEP_Q32 = round((1 << 32) * ROTATION_SPEED / (360 * SNES_NTSC_FRAMES_PER_SECOND))
+ROTATION_STEP_Q32 = round((1 << 32) * ROTATION_SPEED / (360 * SNES_NTSC_FRAMES_PER_SECOND))
 ROTATION_BASES = tuple((round(math.sin(i * math.tau / 256) * 64),
                         round(math.cos(i * math.tau / 256) * 64)) for i in range(256))
 ROTATION_BASES_BYTES = b"".join(struct.pack("<bb", *basis) for basis in ROTATION_BASES)

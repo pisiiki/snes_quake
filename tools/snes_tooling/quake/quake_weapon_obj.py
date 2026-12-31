@@ -9,7 +9,7 @@ from textwrap import wrap
 
 from snes_tooling.quake.export_quake_live_weapon_reference import DESCRIPTOR, decode_production_rows
 from snes_tooling.quake.generate_quake_snes_weapon_sprites import (
-    BOB_LIMIT, BOB_OFFSETS, PLAYABLE_WEAPON_HEIGHT, PREFIX, WIDTH, common_opaque_rectangle,
+    BOB_LIMIT, BOB_OFFSETS, PLAYABLE_WEAPON_HEIGHT, PREFIX, WIDTH, asm_bytes, common_opaque_rectangle,
 )
 from snes_tooling.quake.quake_scene_palette import flash_palette
 
@@ -216,7 +216,6 @@ def pack_weapon(footprints, palette, shotgun_count, *, fixed=()):
 
 
 def build_weapon_assets(weapon, palette, *, fixed):
-    import re
     meta = json.loads(weapon[Path(PREFIX+'.json')])
     include = weapon[Path(PREFIX+'.i')].decode('ascii')
     entries = [(int(bank), int(offset, 16)) for bank, offset, _, _ in DESCRIPTOR.findall(include)]
@@ -232,23 +231,16 @@ def build_weapon_assets(weapon, palette, *, fixed):
         footprints.append(decode_production_rows(chunks[bank][offset:next_offset]))
     shotgun_count = sum(row['model'] == 'progs/v_shot.mdl' for row in meta['frames'])
     forward, poses, core = pack_weapon(footprints, palette, shotgun_count, fixed=fixed)
-    # Keep the shared pose/flash table ABI and its linked data label. The
-    # hardware build needs no eight-plane weapon masks or software row counts.
-    include = DESCRIPTOR.sub(
-        lambda match: (match[0]
-                       .replace(f'QuakeBSPWeaponData{match[1]}', 'QuakeBSPWeaponData0')
-                       .replace(f'${match[2]}), ${match[3]}', '$0000), $0000')),
-        include,
-    )
-    include = re.sub(
-        r'\.segment "BSP_WEAPON_DATA[1-9]\d*"\nQuakeBSPWeaponData[1-9]\d*:\n\s*\.incbin "[^"]+"\n'
-        r'QuakeBSPWeaponData[1-9]\d*End:\n\.assert[^\n]+\n',
-        '', include,
-    )
-    weapon[Path(PREFIX+'.i')] = include.encode('ascii')
-    weapon[Path(PREFIX+'Data0.bin')] = b'\0'
-    for bank in chunk_ids[1:]:
-        weapon.pop(Path(f'{PREFIX}Data{bank}.bin'), None)
+    # Keep the stock frame schedules. OBJ poses need only one flash flag
+    # per frame, including a zero entry for a hidden weapon.
+    schedules, marker, _ = include.partition('QuakeBSPWeaponDescriptors:')
+    if not marker:
+        raise ValueError('missing weapon descriptor table')
+    flash = bytes([0, *(row['flash'] for row in meta['frames'])])
+    table = asm_bytes('QuakeBSPWeaponFlash', flash)
+    weapon[Path(PREFIX+'.i')] = (schedules + '\n'.join([*table, '.popseg', ''])).encode('ascii')
+    for bank in chunk_ids:
+        del weapon[Path(f'{PREFIX}Data{bank}.bin')]
     return forward, poses, core
 
 
@@ -292,37 +284,60 @@ def centerprint_rows(message):
 
 
 def encode_centerprints(messages, *, line_capacity=4, pickup_rows=False):
-    """Pack BG2 tilemap rows and scroll to center odd-width lines exactly."""
-    payload = bytearray(2 * len(messages))
+    """Pack compact centerprint text records and HDMA scroll tables."""
+    payload = bytearray(4 * len(messages))
     offsets = {}
     for message in dict.fromkeys(messages):
         lines = centerprint_rows(message)
         if not 1 <= len(lines) <= line_capacity <= 4 or any(len(line) > 32 for line in lines):
             raise ValueError('centerprint exceeds the background tilemap rows')
-        offsets[message] = len(payload)
-        tilemap = [0xC0] * (line_capacity * 2 * 32)
+        scroll_offset = len(payload)
         scroll = bytearray(pack('<BHHBHH', 32, 0, 63, 46, 0, 0) if pickup_rows else pack('<BHH', 78, 0, 0))
+        text = bytearray()
         for row, line in enumerate(lines):
             if any(not 32 <= ord(char) <= 90 for char in line):
                 raise ValueError('centerprint contains a glyph outside the menu font')
             left = (32 - len(line)) // 2
             start = 64 * row + left
-            tilemap[start:start + len(line)] = [0x20C0 + ord(char) - 32 for char in line]
+            text.extend(pack('<BB', start, len(line)))
+            text.extend(ord(char) - 32 for char in line)
             # Tilemap rows are separated by a transparent row. Scan ten
             # lines per text row and shift odd-width lines by half a tile.
             x = -4 if len(line) & 1 else 0
             y = 16 * row - (78 + 10 * row) - 1
             scroll.extend(pack('<Bhh', 10, x, y))
-        payload.extend(pack(f'<{len(tilemap)}H', *tilemap))
         payload.extend(scroll + b'\0')
-    payload[:2 * len(messages)] = pack(f'<{len(messages)}H', *(offsets[m] for m in messages))
+        text_offset = len(payload)
+        payload.extend(text + b'\xff')
+        offsets[message] = (scroll_offset, text_offset)
+    table = [val for m in messages for val in offsets[m]]
+    payload[:4 * len(messages)] = pack(f'<{2 * len(messages)}H', *table)
     return bytes(payload)
 
 
-def encode_obj_assets(poses):
+def idle_oam_images(compact, groups):
+    """Pack the signed bob range for direct DMA from either idle shotgun page."""
+    low, high = compact[2:-32], compact[-32:]
+    if compact[:2] != pack('<H', groups) or len(low) != groups*32 or BOB_LIMIT != 3:
+        raise ValueError('idle shotgun needs seven OAM images at a 256-byte stride')
+    result = bytearray(compact[:2])
+    for bob in BOB_OFFSETS:
+        # Keep the actual high table contiguous with its low groups. Pad
+        # between images only, keeping the final bank allocation compact.
+        if bob != -BOB_LIMIT:
+            result.extend(bytes(256 - len(low) - len(high)))
+        shifted = bytearray(low)
+        # Match the 65816 grouped copy, including hidden sprites in its last group.
+        shifted[1::4] = bytes(y + 2*bob for y in low[1::4])
+        result.extend(shifted)
+        result.extend(high)
+    return bytes(result)
+
+
+def encode_obj_assets(poses, *, super_idle=None):
     """Build ROM graphics and two compact placements per pose for double buffering."""
     graphics, pages = bytearray(), []
-    for pose in poses:
+    for pose_id, pose in enumerate(poses, 1):
         offset = len(graphics)
         graphics.extend(b''.join(pose.tiles))
         count = len(pose.tiles)
@@ -338,7 +353,12 @@ def encode_obj_assets(poses):
             if len(chunks) > CHR_CHUNKS:
                 raise ValueError('OBJ pose exceeds the staged VRAM upload budget')
             chunks += [[0, 0, 0]]*(CHR_CHUNKS-len(chunks))
-            pages.append(b''.join(pack('<3H', *chunk) for chunk in chunks) + pose.oam_compact(indices, 0))
+            compact = pose.oam_compact(indices, 0)
+            if pose_id == 1:
+                compact = idle_oam_images(compact, 7)
+            elif pose_id == super_idle:
+                compact = idle_oam_images(compact, 6)
+            pages.append(b''.join(pack('<3H', *chunk) for chunk in chunks) + compact)
     return bytes(graphics), tuple(pages)
 
 

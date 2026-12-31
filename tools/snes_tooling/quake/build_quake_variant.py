@@ -104,8 +104,9 @@ def prepare_playable_source_cache(config: Path, libsfx: Path, *, cpu_assembly_on
              (WORKSPACE / "config/snes_quake" / config_for(name)).resolve()]
     if len(names) != 1:
         raise ValueError("playable source cache requires a registered map config")
-    expected = WORKSPACE / "out/snes_quake/targets" / f"playable-{names[0]}-source/src/snes_quake"
-    if EXAMPLE.resolve() != expected.resolve():
+    targets = WORKSPACE / "out/snes_quake/targets"
+    expected = f"playable-{names[0]}-source/src/snes_quake"
+    if EXAMPLE.resolve() not in {(targets / expected).resolve(), (targets / ("dev-" + expected)).resolve()}:
         raise ValueError("playable source cache requires its registered staged target")
     manifest = json.loads((EXAMPLE / "snes-project.json").read_bytes())
     if manifest.get("cacheKernelManifest") != "GSUCacheKernels-playable.json":
@@ -114,7 +115,19 @@ def prepare_playable_source_cache(config: Path, libsfx: Path, *, cpu_assembly_on
     # independent disposable assembly/link/geometry preflight captures offsets.
     budget = prepare_source_budget(EXAMPLE)
     if names[0] in INLINE_WALK_MAPS:
-        prepare_inline_walk_hull(EXAMPLE)
+        if names[0] == "e1m1":
+            from snes_tooling.quake.quake_mdl_schedule import (
+                client_coarse_heights, coarse_support_parallel, prefetch_e1m1_fine_support,
+            )
+            if coarse_support_parallel():
+                prepare_inline_walk_hull(EXAMPLE, submit_coarse=client_coarse_heights)
+            else:
+                prepare_inline_walk_hull(EXAMPLE)
+        else:
+            prepare_inline_walk_hull(EXAMPLE)
+        if names[0] == "e1m1" and not cpu_assembly_only:
+            if prefetch_e1m1_fine_support(WORKSPACE, EXAMPLE / "Data"):
+                print("Scheduled E1M1 fine-support proof", flush=True)
     elif names[0] in COMPACT_POINT_MAPS:
         prepare_compact_point_hull(EXAMPLE)
     run_example_source_generator(EXAMPLE)
@@ -127,7 +140,7 @@ def build_variant(args: argparse.Namespace) -> dict[str, Any]:
     started = time.monotonic()
     config, config_sha256 = assets.validated_config_identity(args.config)
     from snes_tooling.quake.quake_rom_config import configured_target
-    if configured_target(config)["mode"] != "fly":
+    if configured_target(config)["mode"] != "map":
         raise ValueError("variant builds require a map configuration")
     initial_source = source_state()
     if not args.allow_dirty and not initial_source["clean"]:

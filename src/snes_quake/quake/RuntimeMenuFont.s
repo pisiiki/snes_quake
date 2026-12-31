@@ -10,6 +10,11 @@
 .pushseg
 .segment "BSP_CPU_MENU_FONT"
 .endif
+.ifdef RUNTIME_MENU_FONT_MSU_SEEK
+RuntimeMenuFont:
+RuntimeMenuFontEnd:
+.assert VRAM_RUNTIME_MENU_TILES+RUNTIME_MENU_FONT_BYTES <= VRAM_TILES_B, error, "Runtime-menu font exceeds shared sprite VRAM"
+.else
 RuntimeMenuFont:
 .ifdef PLAYABLE_MAP_ID
         .incbin "../Data/QuakeBSPRuntimeMenuFont.bin"
@@ -78,6 +83,7 @@ RuntimeMenuFontEnd:
 .assert ^RuntimeMenuFont = ^(RuntimeMenuFontEnd - 1), lderror, "Menu font crosses a DMA source bank"
 .assert RuntimeMenuFontEnd - RuntimeMenuFont = RUNTIME_MENU_FONT_BYTES, error, "Runtime-menu font size changed"
 .assert VRAM_RUNTIME_MENU_TILES+RUNTIME_MENU_FONT_BYTES <= VRAM_TILES_B, error, "Runtime-menu font exceeds shared sprite VRAM"
+.endif
 
 .if .defined(PLAYABLE_MAP_ID) .or .defined(PLAYABLE_MENU_FONT_PLACEMENT)
 ; The playable highlight uses OBJ palette 7 colors 8 (red) and 12 (gold).
@@ -117,6 +123,11 @@ RuntimeMenuFontEnd:
         .byte   row0, $FF, row1, $FF, row2, $FF, row3, $FF
         .byte   row4, $FF, row5, $FF, row6, $FF, row7, $FF
 .endmacro
+.ifdef RUNTIME_MENU_FONT_MSU_SEEK
+RuntimeMenuHighlightFont:
+RuntimeMenuHighlightFontEnd:
+RuntimeMenuHighlightFontBytes = .strlen(RUNTIME_MENU_GLYPH_CHARS) * 32
+.else
 RuntimeMenuHighlightFont:
 .ifdef PLAYABLE_MAP_ID
         .incbin "../Data/QuakeBSPRuntimeMenuHighlightFont.bin"
@@ -126,6 +137,7 @@ RuntimeMenuHighlightFont:
 RuntimeMenuHighlightFontEnd:
 RuntimeMenuHighlightFontBytes = RuntimeMenuHighlightFontEnd - RuntimeMenuHighlightFont
 .assert ^RuntimeMenuHighlightFont = ^(RuntimeMenuHighlightFontEnd - 1), lderror, "Highlight font crosses a DMA source bank"
+.endif
 RuntimeMenuHighlightGlyphs:
 .repeat RUNTIME_MENU_FONT_TILE_COUNT, ascii_index
   .if .defined(.ident(.sprintf("RuntimeMenuHighlightChar%d", RUNTIME_MENU_ASCII_FIRST + ascii_index)))
@@ -139,6 +151,41 @@ RuntimeMenuConcharsPalette:
         .incbin "../Data/QuakeBSPRuntimeMenuPalette.bin"
 RuntimeMenuConcharsPaletteEnd:
 .assert RuntimeMenuConcharsPaletteEnd - RuntimeMenuConcharsPalette = 64, error, "Runtime-menu CONCHARS palette must cover OBJ palettes 6 and 7"
+.ifdef RUNTIME_MENU_FONT_MSU_SEEK
+RuntimeMenuFontLoadMsu:
+        RW_assume a8i16
+        RW      a16
+        lda     #.loword(RUNTIME_MENU_FONT_MSU_SEEK)
+        sta     f:$002000
+        lda     #.hiword(RUNTIME_MENU_FONT_MSU_SEEK)
+        sta     f:$002002
+        lda     #$1809
+        sta     f:$004370
+        lda     #$2001
+        sta     f:$004372
+        lda     #VRAM_RUNTIME_MENU_TILES/2
+        sta     f:$002116
+        lda     #RUNTIME_MENU_FONT_BYTES
+        sta     f:$004375
+        RW      a8
+        lda     #$80
+        sta     f:$002115
+        lda     #$00
+        sta     f:$004374
+@Wait:  lda     f:$002000
+        bmi     @Wait
+        lda     #$80
+        sta     f:$00420B
+        RW      a16
+        lda     #VRAM_RUNTIME_MENU_HIGHLIGHT/2
+        sta     f:$002116
+        lda     #RuntimeMenuHighlightFontBytes
+        sta     f:$004375
+        RW      a8
+        lda     #$80
+        sta     f:$00420B
+        rtl
+.endif
 .popseg
 .pushseg
 .segment "BSP_CPU_WALK_RUN"

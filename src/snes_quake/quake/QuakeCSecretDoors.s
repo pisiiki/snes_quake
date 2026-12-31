@@ -67,12 +67,12 @@ QCSecretDoorsTick:
         ; The hint bounds immediately follow the four touch volumes.
         jsr     QCSecretTouches
         bcc     @Motion
-        lda     #128
-        sta     a:qc_sd_hint_wait
-        sta     a:.loword(hub_warning_ticks)
         lda     #QC_SECRET_DOOR_HINT_GATE
         sta     a:.loword(hub_warning_gate)
         inc     a:.loword(hub_warning_events)
+        lda     #128
+        sta     a:qc_sd_hint_wait
+        sta     a:.loword(hub_warning_ticks)
         lda     #10
         jsr     QCSecretSound
 @Motion:

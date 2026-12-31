@@ -49,6 +49,11 @@ def entrance_visual_outputs(replay, gameplay, brush_metadata, *, external_entity
         records.append(dict(renderEntity=entity, inlineModel=leaf["inlineModel"],
                             poseRows=pose_rows, localVariants=variants, originsQ3=positions))
     if movers:
+        independent = gameplay["stockExitMachinery"].get("independentMotion")
+        if independent:
+            lines.append("QCExitVariantBases:")
+            lines.append("        .word " + ", ".join(
+                f"QCExitModel{m['inlineModel']}-QCExitLocalVariants" for m in movers))
         lines.append("QCExitLocalVariants:")
         offsets = []
         for mover in movers:
@@ -61,7 +66,12 @@ def entrance_visual_outputs(replay, gameplay, brush_metadata, *, external_entity
                 variants.append(compact.local_variant_by_state[state] + 1)
             if any(value > 255 for value in variants):
                 raise ValueError("exit mover variant exceeds the byte command")
-            lines.append("        .word " + ", ".join(map(str, variants)))
+            if independent:
+                lines.append(f"QCExitModel{model}:")
+                for i in range(0, len(variants), 16):
+                    lines.append("        .byte " + ", ".join(map(str, variants[i:i+16])))
+            else:
+                lines.append("        .word " + ", ".join(map(str, variants)))
         lines += ["QCExitVariantOffsets:", "        .word " + ", ".join(map(str, offsets))]
         for mover in movers:
             if "visualRows" not in mover:

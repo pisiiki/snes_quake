@@ -2,7 +2,7 @@
 ; startup callbacks have established the linked trigger bounds.
 .pushseg
 .segment "BSP_QUAKEC"
-.ifdef QC_CAMPAIGN_ITEMS
+.if .defined(QC_CAMPAIGN_ITEMS) && (!.defined(QC_POWERUP_COUNT))
 .include "quake/GameplayTrack.s"
 .endif
 ; Replay weapon-channel gunfire at its original sample rate. An active
@@ -55,6 +55,13 @@ NailWeaponMsuAvailable:
         lda     f:$002002
         cmp     #$2d53
         bne     @Busy
+.ifdef QC_CASTLE_EMITTERS
+        ; Gunfire can replace a playing cue. Only an actual MSU load needs
+        ; the independent SPC fallback.
+        RW      a8
+        lda     f:$002000
+        bit     #$40
+.else
         lda     a:.loword(nail_msu_track)
         cmp     #10
         beq     @Ready
@@ -65,6 +72,7 @@ NailWeaponMsuAvailable:
         RW      a8
         lda     f:$002000
         bit     #$50
+.endif
         RW      a16
         bne     @Busy
 @Ready: sec
@@ -136,14 +144,19 @@ NailCycleWeapon:
         sta     f:ShotgunPlayer+QC_FIELD_CURRENTAMMO
         rtl
 
-.ifdef QC_NAIL_COUNT
+.ifdef QC_E1M2_NAIL_COUNT
+NAIL_BOX_COUNT = QC_E1M2_NAIL_COUNT
+.elseif .defined(QC_NAIL_COUNT)
+NAIL_BOX_COUNT = QC_NAIL_COUNT
+.endif
+.ifdef NAIL_BOX_COUNT
 NailPickupTouch:
         RW_assume a16i16
         lda     a:shot_player+QC_FIELD_HEALTH
         beq     :+
         bpl     :++
 :       rtl
-:       ldx     #0
+:       ldx     #16*.defined(QC_E1M2_NAIL_COUNT)
 @Scan:
         lda     f:QuakeCNailMask
         and     f:NailPickupRecords,x
@@ -215,7 +228,7 @@ NailPickupTouch:
         clc
         adc     #16
         tax
-        cpx     #(1+QC_NAIL_COUNT)*16
+        cpx     #(1+NAIL_BOX_COUNT)*16
         bcs     @Done
         jmp     @Scan
 @Done:  rtl
@@ -261,7 +274,7 @@ NailHudUpload:
         rtl
 NailHudSources:
         .repeat 3, I
-        .faraddr HUD_ATLAS+.ident(.sprintf("HUD_AMMO_ROW_%d", I))-$9000
+        .faraddr HUD_DEFAULT_AMMO_ICON+192*I
         .endrepeat
         .repeat 3, I
         .faraddr HUD_NAIL_ICON+192*I
@@ -271,10 +284,15 @@ NailHudSources:
 .include "quake/NailFlight.s"
 .include "quake/SuperShotgun.s"
 
-.ifdef QC_NAIL_COUNT
+.ifdef NAIL_BOX_COUNT
 NailPickupRecords:
-        .repeat (1+QC_NAIL_COUNT), I
-        .if I = 0
+        .ifdef QC_E1M2_NAIL_COUNT
+        .res 16, 0                     ; Slot zero is reserved for a weapon.
+        .endif
+        .repeat NAIL_BOX_COUNT + .defined(QC_NAIL_COUNT), I
+        .ifdef QC_E1M2_NAIL_COUNT
+        .word 1 << I
+        .elseif I = 0
         .word 1 << QC_NAIL_COUNT
         .else
         .word 1 << (I-1)

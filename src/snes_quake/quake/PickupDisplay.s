@@ -86,7 +86,11 @@ PickupNoticeLayers:
         beq     @Idle
         lda     quake_restart_pending
         bne     @Idle
+.ifdef QC_E1M1_HINTS
         jsl     StartWarningArm
+.else
+        jsr     StartWarningArm
+.endif
         lda     weapon_obj_oam_word
         beq     @Background
         ldx     #.loword(StatusHudPickupObjLayers)

@@ -1,3 +1,13 @@
+; Both raster overlays replay staged rows with R2 holding the logical Y.
+.macro TEXTURE_BEGIN_PREPARED_SPAN
+        sm      (TEXTURE_SPAN_RETURN), R11
+        iwt     R10, #GSU_TEXTURE_COORD_MAP_OFFSET
+        with    R10
+        add     R2
+        moveb   R2, (R10)
+        sm      (TEXTURE_PLOT_Y), R2
+.endmacro
+
 ; Store one edge directly in a raw 16-byte stage record. R2 selects the
 ; left or right word of each pair. Only the right edge advances the row.
 .macro TEXTURE_STAGE_INTERLEAVED_EDGE finish_right

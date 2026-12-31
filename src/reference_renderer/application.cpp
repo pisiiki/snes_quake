@@ -15,9 +15,7 @@
 #include "tests_reports.hpp"
 #include "report.hpp"
 #include "turbulence.hpp"
-#include "source_fly_scene.hpp"
 #include "gameplay_application.hpp"
-#include "source_fly_aliases.hpp"
 #include "x2_weapon.hpp"
 
 namespace quake_bsp_reference {
@@ -77,9 +75,7 @@ class ReferenceRendererApplication
     struct SourceReplayContext
     {
         BrushReplay brush_replay;
-        std::optional<BrushReplay> fly_brush_replay;
         AliasAssets alias_assets;
-        std::optional<SourceFlyAliases> fly_aliases;
         BrushScene brush_scene;
         std::optional<ExternalBspReplay> external_bsp_replay;
         std::optional<ExternalBspScene> external_bsp_scene;
@@ -96,29 +92,11 @@ class ReferenceRendererApplication
         require_brush_camera_identity(brush_replay, options_.realtime_demo_track);
         auto alias_assets = load_alias_assets(options_.alias_assets);
         require_alias_camera_identity(alias_assets, options_.realtime_demo_track);
-        if (alias_assets.rows.size() != brush_replay.row_count() + kAliasFlyRowCount)
+        if (alias_assets.rows.size() != brush_replay.row_count() + kAliasViewCount)
         {
             fail("camera, brush, and alias replay row counts disagree");
         }
-        std::optional<BrushReplay> fly_brush_replay;
-        const auto compact_path = options_.alias_assets / "QuakeBSPBrushCompactReplay.bin";
-        if (!options_.ordered_3hz && options_.demo_pose < 0 && fs::exists(compact_path))
-            fly_brush_replay.emplace(complete_source_fly_brush_replay(
-                brush_replay,
-                load_packed_brush_assets(options_.alias_assets),
-                read_file(compact_path)
-            ));
-        std::optional<SourceFlyAliases> fly_aliases;
-        if (!options_.ordered_3hz && options_.demo_pose < 0 && !options_.fly_alias_replay.empty())
-            fly_aliases.emplace(load_source_fly_aliases(
-                options_.fly_alias_replay,
-                pak_bytes_,
-                options_.realtime_demo_track,
-                brush_replay,
-                alias_assets,
-                options_.map_entry
-            ));
-        auto brush_scene = build_brush_scene(bsp_, fly_brush_replay ? *fly_brush_replay : brush_replay);
+        auto brush_scene = build_brush_scene(bsp_, brush_replay);
         std::optional<ExternalBspReplay> external_bsp_replay;
         std::optional<ExternalBspScene> external_bsp_scene;
         if (!options_.external_bsp_replay.empty())
@@ -159,9 +137,7 @@ class ReferenceRendererApplication
             ));
         return {
             std::move(brush_replay),
-            std::move(fly_brush_replay),
             std::move(alias_assets),
-            std::move(fly_aliases),
             std::move(brush_scene),
             std::move(external_bsp_replay),
             std::move(external_bsp_scene),
@@ -876,8 +852,6 @@ class ReferenceRendererApplication
             replay.particles ? &*replay.particles : nullptr,
             options.particles,
             options.inspect_packed_external_visibility,
-            replay.fly_brush_replay ? &*replay.fly_brush_replay : nullptr,
-            replay.fly_aliases ? &*replay.fly_aliases : nullptr,
             x2_weapon ? &*x2_weapon : nullptr,
             full_precision ? &*full_precision : nullptr
         );
@@ -932,8 +906,8 @@ class ReferenceRendererApplication
         std::optional<PackedTextureRaster> packed_projective_texture_raster;
         std::optional<TextureMappingFidelity> affine_texture_mapping_fidelity;
         std::optional<TextureMappingFidelity> projective_texture_mapping_fidelity;
-        std::optional<AliasCoverage> fly_alias_coverage;
-        std::size_t fly_alias_row{};
+        std::optional<AliasCoverage> camera_alias_coverage;
+        std::size_t camera_alias_row{};
         std::optional<PackedAudit> audit;
         std::optional<Comparison> comparison;
         std::optional<PackedTextureComparison> packed_texture_comparison;
@@ -1091,26 +1065,26 @@ class ReferenceRendererApplication
     {
         return options_.raw_owner_planes || !options_.report_only || !options_.packed_albedo_indices.empty() ||
                !options_.packed_lightmap_indices.empty() || !options_.packed_lightmap_levels.empty() ||
-               !options_.packed_render_indices.empty() || !options_.fly_alias_render_indices.empty();
+               !options_.packed_render_indices.empty() || !options_.camera_alias_render_indices.empty();
     }
 
     void render_static_packed_textures(StaticRenderState& state) const
     {
-        const auto authored_visibility = options_.fly_alias_render_indices.empty() ? std::vector<std::uint8_t>{} :
+        const auto authored_visibility = options_.camera_alias_render_indices.empty() ? std::vector<std::uint8_t>{} :
             authored_world_visibility(bsp_bytes_, bsp_, packed_view_transform(world_, options_.camera).origin);
         const auto render_selected_texture = [&](TextureRasterMode raster_mode) {
-            if (!options_.fly_alias_render_indices.empty())
+            if (!options_.camera_alias_render_indices.empty())
             {
                 auto brush_assets = load_packed_brush_assets(options_.data_dir);
-                const auto source_pose = static_cast<std::size_t>(options_.fly_source_pose);
+                const auto source_pose = static_cast<std::size_t>(options_.camera_source_pose);
                 auto visual_state = packed_brush_visual_state_at_pose(brush_assets, source_pose);
-                const auto fly = std::ranges::find(brush_assets.sections, "FLYSTATE", &PackedBrushSection::name);
-                if (fly == brush_assets.sections.end() || fly->record_bytes != 2 || visual_state > fly->record_count ||
-                    fly->bytes.size() != static_cast<std::size_t>(fly->record_count) * 2)
+                const auto complete_states = std::ranges::find(brush_assets.sections, "FLYSTATE", &PackedBrushSection::name);
+                if (complete_states == brush_assets.sections.end() || complete_states->record_bytes != 2 || visual_state > complete_states->record_count ||
+                    complete_states->bytes.size() != static_cast<std::size_t>(complete_states->record_count) * 2)
                 {
                     fail("QBSA FLYSTATE cannot complete the requested frozen state");
                 }
-                visual_state = read_u16(fly->bytes, (visual_state - 1) * 2);
+                visual_state = read_u16(complete_states->bytes, (visual_state - 1) * 2);
                 return render_packed_brush_pipeline(
                     required(state.quantized_world),
                     required(state.packet_selection),
@@ -1208,7 +1182,7 @@ class ReferenceRendererApplication
         write_file(options_.x2_weapon_output, composed);
     }
 
-    void write_static_fly_sky(
+    void write_fixed_camera_sky(
         const StaticRenderState& state,
         const PackedTextureRaster& selected_frame,
         std::span<const std::uint8_t> opaque,
@@ -1229,7 +1203,8 @@ class ReferenceRendererApplication
             required(state.quantized_world),
             packed_view_transform(required(state.quantized_world), options_.camera),
             options_.surface_time,
-            "command-line-override"
+            "command-line-override",
+            selected_frame.displayed_mips
         );
         sky.inspection["turbulence"] = quake_turbulence_inspection(selected_frame);
         const auto presented =
@@ -1240,12 +1215,12 @@ class ReferenceRendererApplication
                       selected_frame.depth_q6,
                       options_.camera,
                       alias_assets,
-                      state.fly_alias_row,
+                      state.camera_alias_row,
                       mode,
                       nullptr,
                       nullptr
                   );
-        sky.inspection["playbackMode"] = "static-fly";
+        sky.inspection["playbackMode"] = "fixed-camera";
         sky.inspection["surfaceTimeOverride"] = true;
         sky.inspection["camera"] = Json{
             {"x", options_.camera.x},
@@ -1257,7 +1232,7 @@ class ReferenceRendererApplication
         sky.inspection["ownerPlane"] = "post-opaque-world-brush-face-entity";
         sky.inspection["compositionOrder"] = Json::array({"opaque-world-brush", "quake-sky", "post-opaque-aliases"});
         sky.inspection["rawOutput"] = Json{
-            {"indicesPath", options_.fly_alias_render_indices.string()},
+            {"indicesPath", options_.camera_alias_render_indices.string()},
             {"indicesBytes", composed.size()},
             {"logicalWidth", kLogicalWidth},
             {"logicalHeight", kLogicalHeight}
@@ -1270,13 +1245,13 @@ class ReferenceRendererApplication
         };
         write_quake_sky_artifacts(options_.quake_sky_indices, presented, sky.inspection);
         write_x2_weapon(presented);
-        std::cout << "fly-sky=PASS contract=winquake-software-sky-v1"
+        std::cout << "camera-sky=PASS contract=winquake-software-sky-v1"
                   << " surfaceTime=" << options_.surface_time << " output=" << options_.quake_sky_indices << '\n';
     }
 
-    void render_static_fly_alias(StaticRenderState& state, RenderMode mode) const
+    void render_fixed_camera_alias(StaticRenderState& state, RenderMode mode) const
     {
-        if (options_.fly_alias_render_indices.empty())
+        if (options_.camera_alias_render_indices.empty())
         {
             return;
         }
@@ -1284,26 +1259,26 @@ class ReferenceRendererApplication
         const auto opaque = selected_render_indices(selected_frame, mode);
         auto alias_assets = load_alias_assets(options_.alias_assets);
         alias_assets.rotation_yaw_q8 = static_cast<std::uint8_t>(options_.alias_yaw_q8);
-        state.fly_alias_row = alias_fly_row(alias_assets, options_.camera);
+        state.camera_alias_row = alias_view_row(alias_assets, options_.camera);
         if (options_.no_entities)
         {
-            write_file(options_.fly_alias_render_indices, opaque);
-            write_static_fly_sky(state, selected_frame, opaque, alias_assets, opaque, mode);
+            write_file(options_.camera_alias_render_indices, opaque);
+            write_fixed_camera_sky(state, selected_frame, opaque, alias_assets, opaque, mode);
             return;
         }
-        state.fly_alias_coverage.emplace();
+        state.camera_alias_coverage.emplace();
         const auto composed = compose_post_opaque_alias_indices(
             opaque,
             selected_frame.depth_q6,
             options_.camera,
             alias_assets,
-            state.fly_alias_row,
+            state.camera_alias_row,
             mode,
-            &required(state.fly_alias_coverage),
+            &required(state.camera_alias_coverage),
             nullptr
         );
-        write_file(options_.fly_alias_render_indices, composed);
-        write_static_fly_sky(state, selected_frame, opaque, alias_assets, composed, mode);
+        write_file(options_.camera_alias_render_indices, composed);
+        write_fixed_camera_sky(state, selected_frame, opaque, alias_assets, composed, mode);
     }
 
     void write_static_raw_owner_planes(const StaticRenderState& state) const
@@ -1447,7 +1422,7 @@ class ReferenceRendererApplication
         const auto mode = static_render_mode();
         render_static_packed_textures(state);
         write_static_packed_planes(state, mode);
-        render_static_fly_alias(state, mode);
+        render_fixed_camera_alias(state, mode);
         write_static_raw_owner_planes(state);
         write_static_projection_ray_owner_planes(state);
         write_static_raster_diagnostics(state);
@@ -1600,8 +1575,8 @@ class ReferenceRendererApplication
         const auto& raster_layers = state.raster_layers;
         const auto& packed_affine_texture_raster = state.packed_affine_texture_raster;
         const auto& packed_projective_texture_raster = state.packed_projective_texture_raster;
-        const auto& fly_alias_coverage = state.fly_alias_coverage;
-        const auto fly_alias_row = state.fly_alias_row;
+        const auto& camera_alias_coverage = state.camera_alias_coverage;
+        const auto camera_alias_row = state.camera_alias_row;
         const auto& audit = state.audit;
         const auto& comparison = state.comparison;
         const auto& packed_texture_comparison = state.packed_texture_comparison;
@@ -1662,14 +1637,14 @@ class ReferenceRendererApplication
                       << " writes=" << packed_projective_texture_raster->stats.plot_writes
                       << " candidateWrites=" << packed_projective_texture_raster->stats.candidate_writes << '\n';
         }
-        if (fly_alias_coverage.has_value())
+        if (camera_alias_coverage.has_value())
         {
-            const auto& coverage = *fly_alias_coverage;
+            const auto& coverage = *camera_alias_coverage;
             const auto& selected_frame = *packed_projective_texture_raster;
             std::cout
-                << "fly-alias=PASS"
+                << "camera-alias=PASS"
                 << " aliasContract=current-camera-opaque-depth-clipped-v1"
-                << " flyAliasRow=" << fly_alias_row << " packedBrushMisses=" << selected_frame.misses << " aliasTokens="
+                << " cameraAliasRow=" << camera_alias_row << " packedBrushMisses=" << selected_frame.misses << " aliasTokens="
                 << coverage.tokens << " aliasProjected=" << coverage.projected << " aliasClipped=" << coverage.clipped
                 << " aliasModelMask=" << coverage.model_mask << " aliasMinArea=" << coverage.minimum_projected_area
                 << " aliasMaxArea=" << coverage.maximum_projected_area << " aliasPlotPixels="
@@ -1750,7 +1725,8 @@ int run_application(int argc, char** argv)
              {options.instrumentation_session, options.instrumentation_pipe},
              options.gameplay_face_colors,
              options.no_sound,
-             options.volume}
+             options.volume,
+             options.gameplay_mip_demand}
         );
     const RenderViewportScope viewport(parse_render_scale(options.render_scale), options.diagnostic_source_focal);
     if (options.self_test)

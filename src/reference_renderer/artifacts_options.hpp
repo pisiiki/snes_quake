@@ -152,7 +152,7 @@ struct Options
     fs::path packed_brush_render_indices;
     fs::path packed_alias_render_indices;
     fs::path quake_sky_indices;
-    fs::path fly_alias_render_indices;
+    fs::path camera_alias_render_indices;
     fs::path x2_weapon_assets;
     fs::path full_precision_replay;
     fs::path x2_weapon_output;
@@ -163,7 +163,6 @@ struct Options
     fs::path particle_replay;
     fs::path particle_output;
     fs::path alias_assets;
-    fs::path fly_alias_replay;
     fs::path ordered_replay;
     fs::path ordered_alias_visibility;
     fs::path packed_realtime_demo_track;
@@ -174,6 +173,7 @@ struct Options
     std::vector<fs::path> gameplay_assets;
     std::string gameplay_map{"start"};
     bool gameplay_face_colors{};
+    bool gameplay_mip_demand{};
     fs::path gameplay_script;
     fs::path gameplay_tape_dir;
     fs::path gameplay_record_dir;
@@ -182,7 +182,7 @@ struct Options
     std::string camera_label{"spawn"};
     int allowed_holes{};
     int demo_pose{-1};
-    int fly_source_pose{};
+    int camera_source_pose{};
     int x2_weapon_frame{-1};
     int x2_weapon_source_pose{-1};
     int alias_yaw_q8{};
@@ -232,9 +232,9 @@ struct OptionFacts
     bool precise_demo{};
     bool brush_demo{};
     bool packed_demo{};
-    bool static_fly{};
+    bool fixed_camera{};
     bool ordered_sky{};
-    bool fly_sky{};
+    bool camera_sky{};
     bool packed_brush_indices{};
     bool brush_indices{};
     bool raw_indices{};

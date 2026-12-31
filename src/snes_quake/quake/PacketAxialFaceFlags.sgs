@@ -2,6 +2,11 @@
 ; Publish the six signed low products once, before any face reads its tag.
 .assert BSP_QUAKEC_GAMEPLAY, error, "Axial face flags require staged Q2 camera"
 .assert GSU_PACKET_FACE_CAMERA_NEGATIVE + 6 <= WORLD_CAMERA_X, error, "Axial face products overlap world camera"
+.ifdef PLAYABLE_AXIAL_FACE_BOUNDS
+; The cull-first path does not store the legacy flat shade pair.
+PACKET_CAMERA_BOUND = PACKET_FACE_FLAT
+.assert PACKET_BATCH_SELECTOR, error, "Axial bounds require batched projection"
+.endif
 PacketPrepareFaceCameraProducts:
         iwt     R8, #PACKET_CAMERA_Q2_X
         iwt     R9, #GSU_PACKET_FACE_CAMERA_POSITIVE
@@ -25,6 +30,52 @@ PacketPrepareFaceCameraAxis:
         inc     R10
         loop
         nop
+.ifdef PLAYABLE_AXIAL_FACE_BOUNDS
+        ; For pitches -14..14 the linked sine/cosine table has cp >= 60
+        ; and |sp| <= 22. Otherwise disable the test with an unreachable
+        ; lower threshold. The camera bytes floor signed Q2 coordinates.
+        iwt     R8, #$C000
+        lm      R0, (PACKET_PITCH)
+        add     #14
+        lob
+        ibt     R1, #29
+        cmp     R1
+        bcs     @BoundReady
+        nop
+        lm      R1, (PACKET_CAMERA_X)
+        lm      R0, (PACKET_YAW_COS)
+        to      R8
+        mult    R1
+        lm      R1, (PACKET_CAMERA_Y)
+        lm      R0, (PACKET_YAW_SIN)
+        mult    R1
+        with    R8
+        add     R0
+        lm      R1, (PACKET_CAMERA_Z)
+        lm      R0, (PACKET_PITCH_SIN)
+        mult    R1
+        with    R8
+        add     R0
+        ; |64*sp/cp - sp| <= 2. Q2 residuals cost at most
+        ; (64 + 64 + 24)*3/4 = 114 more units in the camera dot.
+        moves   R0, R1
+        bpl     @AbsZ
+        nop
+        not
+        inc     R0
+@AbsZ:
+        add     R0
+        ibt     R1, #114
+        add     R1
+        with    R8
+        sub     R0
+@BoundReady:
+        sm      (PACKET_CAMERA_BOUND), R8
+.endif
+.if PACKET_BATCH_SELECTOR
+        ; Keep one worst-case face in reserve until the next enqueue.
+        iwt     R13, #PACKET_BATCH_WORDS-BSP_WORLD_MAX_FACE_VERTICES
+.endif
 .if .defined(PLAYABLE_PACKET_VIEW_REUSE) && (BSP_RENDER_SCALE = 2)
         GSU_ABSOLUTE_GOTO PacketInvalidateViewCache
 .else
@@ -33,8 +84,29 @@ PacketPrepareFaceCameraAxis:
         GSU_ABSOLUTE_GOTO PacketScanLoadByte
 .endif
 
+.ifdef PLAYABLE_AXIAL_FACE_BOUNDS
+; Keep the rare projection overflow fallback outside the expanded scan.
+.include "quake/PacketBatchFallback.i"
+.endif
+
 ; Sloped and uncommon axial coefficients retain the general signed dot.
+.ifdef PLAYABLE_MAP_ID
+  .if !((PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID))
+PacketGeneralFacePlaneDot:
+        GSU_SET_ROM_BUFFER_ADDRESS R4
+.ifdef PLAYABLE_COMPACT_FACE_PLANES
+        getb
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        getbh
+        to      R14                     ; gsu-lint: allow-r14-rom-buffer
+        add     R4
+.endif
+.include "quake/PacketFacePlaneDot.i"
+        ret
+  .endif
+.else
 PacketGeneralFacePlaneDot:
         GSU_SET_ROM_BUFFER_ADDRESS R4
 .include "quake/PacketFacePlaneDot.i"
         ret
+.endif

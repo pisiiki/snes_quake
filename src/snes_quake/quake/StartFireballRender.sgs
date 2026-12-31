@@ -1,7 +1,7 @@
 ; Both dynamic-state callers provide the decoded (token & $7f) * 8 in R0.
 ; In START, that range is partitioned into original QBA1 and frozen shots.
 .pushseg
-.segment "GSU_ALIAS_FLY_CODE"
+.segment "GSU_ALIAS_VISIBILITY_CODE"
 AliasStartFireballState:
         iwt     R1, #(GSU_START_FIREBALL_TOKEN & $7F)*8
         cmp     R1

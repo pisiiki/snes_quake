@@ -263,8 +263,7 @@ void GameplaySession::Impl::platforms_tick(const GamePoint& eye, const Json& mov
         auto& offset = exit_offsets_q4.at(index);
         if (vertical_pusher_blocked(eye, mover, index, offset, next))
         {
-            field(512, "HEALTH") = gw(gs(player("HEALTH")) - environmental_damage(1));
-            damage_flash = 4;
+            apply_environmental_damage(1);
             motion = motion == 1 ? 3 : 1;
             const auto duration = mover.at("ticksQ6").get<GameWord>();
             age = std::min<GameWord>(gw(duration - age), gw(duration - 1));
@@ -297,8 +296,10 @@ void GameplaySession::Impl::platforms_tick(const GamePoint& eye, const Json& mov
 
 std::uint32_t GameplaySession::Impl::exit_pose_word() const
 {
+    if (constant("QC_E1M2_MOTION"))
+        return castle_revision;
     std::uint32_t result = 0;
-    if (constant("QC_E1M3_GOLD_KEY"))
+    if (constant("QC_EXIT_MOVER_COUNT") > 16)
     {
         const auto& movers = metadata().at("stockExitMachinery").at("movers");
         for (std::size_t i = 0; i < movers.size(); ++i)

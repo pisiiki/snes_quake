@@ -15,14 +15,14 @@ LoadFramePipelineImage:
         BSP_STATIC_COPY __GSU_AUX_CODE_RUN__, BSP_CPU_CODE_ADDRESS(__GSU_AUX_CODE_LOAD__), __GSU_AUX_CODE_SIZE__
         BSP_STATIC_COPY __GSU_BRUSH_CODE_RUN__, BSP_CPU_CODE_ADDRESS(__GSU_BRUSH_CODE_LOAD__), __GSU_BRUSH_CODE_SIZE__
         RW_forced a16i16
-        jsr     EnsureFlyAliasCode
+        jsr     EnsureAliasCode
         RW_forced a16i16
 .ifdef PLAYABLE_FLAT_BRUSH_CODE
         lda     texture_renderer_code_variant
         cmp     #FLAT_BRUSH_CODE_VARIANT
         bne     :+
         ; The scale image overwrote code that can still be cached at A6A7.
-.if .defined(PLAYABLE_RESIDENT_WORLD) && (BSP_RENDER_SCALE = 2)
+.if .defined(PLAYABLE_RESIDENT_WORLD) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_RESIDENT_WORLD_X3))
         jsr     InvalidateFlatBrushCodeCache
 .else
         RW      a8
@@ -39,8 +39,8 @@ LoadFramePipelineImage:
         BSP_STATIC_COPY GSU_RECIPROCAL, QuakeBSPReciprocal, GSU_RECIPROCAL_RAM_BYTES
         BSP_STATIC_COPY GSU_TEXTURE_COORD_MAP, QuakeBSPTextureCoordinateMap, GSU_TEXTURE_COORD_MAP_BYTES
 .else
-        BSP_STATIC_COPY GSU_RECIPROCAL, Fly3Reciprocal, GSU_RECIPROCAL_RAM_BYTES
-        BSP_STATIC_COPY GSU_TEXTURE_COORD_MAP, Fly3CoordinateMap, GSU_TEXTURE_COORD_MAP_BYTES
+        BSP_STATIC_COPY GSU_RECIPROCAL, X3Reciprocal, GSU_RECIPROCAL_RAM_BYTES
+        BSP_STATIC_COPY GSU_TEXTURE_COORD_MAP, X3CoordinateMap, GSU_TEXTURE_COORD_MAP_BYTES
 .endif
         ; Clear the tile rows that back the active viewport.
 .ifdef QC_HEALTH_COUNT
@@ -60,7 +60,7 @@ LoadFramePipelineImage:
         stz     overlap_selector_active
         lda     #0
         sta     f:GSU_TELEMETRY+28
-.if .defined(PLAYABLE_RESIDENT_WORLD) && (BSP_RENDER_SCALE = 2)
+.if .defined(PLAYABLE_RESIDENT_WORLD) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_RESIDENT_WORLD_X3))
         sta     f:GSU_DATA_BASE+GSU_RESIDENT_WORLD_STATUS
 .endif
 .ifdef PLAYABLE_PACKET_VIEW_REUSE
@@ -70,9 +70,11 @@ LoadFramePipelineImage:
 .ifdef PLAYABLE_PACKET_SCREEN_REUSE
         sta     f:GSU_DATA_BASE+GSU_PACKET_SCREEN_READY
 .endif
-        lda     #$FFFF
-        sta     f:GSU_DATA_BASE+GSU_BRUSH_PVS_LEAF_OFFSET
+.ifdef PANEL_CHR_SEEK
+        lda     #BSP_VIEW_CENTER_Y * (2 * BSP_RENDER_SCALE - 3)
+        sta     f:GSU_DATA_BASE+WEAPON_BOB_DELTAS
+.endif
         lda     #BSP_RENDER_SCALE
         sta     active_render_scale
-        jsr     InvalidateScheduledFrameIdentity
+        InvalidateScheduledFrameIdentity
         rts

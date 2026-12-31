@@ -1,4 +1,5 @@
 #include "tests_reports.hpp"
+#include "frame_textures.hpp"
 #include "gameplay.hpp"
 #include "world.hpp"
 #include "packed_material_chunk_tests.hpp"
@@ -17,8 +18,6 @@
 #include "alias_storage_tests.hpp"
 #include "sky_tests.hpp"
 #include "turbulence.hpp"
-#include "fly_camera.hpp"
-#include "source_fly_scene.hpp"
 
 namespace quake_bsp_reference {
 
@@ -472,6 +471,21 @@ bool run_source_turbulence_self_test()
         for (std::size_t i = 0; i < row.size(); ++i)
             row[i] = static_cast<std::uint8_t>(255 - i);
 
+    auto levels = std::make_shared<MipTexture::LowerLevels>();
+    texture.lower_levels = levels;
+    for (unsigned level = 1; level <= 3; ++level)
+    {
+        const unsigned width = 64 >> level;
+        auto& image = levels->at(level - 1);
+        image.assign(width * width, 13);
+        // The ray lands at (-64.125, 128.875). Phase zero adds (128,134)
+        // in Q4, so the warped texel wraps to (7,9) before downsampling.
+        image[(9 >> level) * width + (7 >> level)] = 76;
+        const auto sample = sample_exact_texture(world, 0, {{}, {1, 0, 0}}, 0, level);
+        if (sample.index != 13 || sample.turbulent_index != 76)
+            return false;
+    }
+
     const auto& table = source_quake_turbulence_table();
     if (table[0] != 128 || table[32] != 255 || table[64] != 128 || table[96] != 0 || table[127] != 122)
         return false;
@@ -531,8 +545,13 @@ bool run_source_turbulence_self_test()
     std::vector<std::uint8_t> previous;
     for (const double time : {6.35, 6.4})
     {
+        FrameTextureCapture capture(world.texture_palette);
         auto composed = render_source_reference(world, bvh, camera, false, time);
         compose_source_external_bsp_models(scene, entities, 0, time, false, view, composed);
+        const auto images = capture.finish();
+        if (images.rows.size() != 1 || images.rows.begin()->first.catalog != 1 ||
+            images.rows.begin()->second.pixels != kLogicalPixels || images.total_bytes != 4096)
+            return false;
         const auto center = logical_pixel_index(64, 56);
         if (composed.entities[center] != 42 || !composed.turbulent_pixels[center] ||
             selected_render_indices(composed, warped)[center] !=
@@ -709,10 +728,14 @@ bool run_packed_texture_span_self_test()
         result.arbitration_groups.resize(kLogicalPixels, 0xffff);
         result.arbitration_depth_q6.resize(kLogicalPixels);
         result.turbulent_pixels.resize(kLogicalPixels);
+        result.displayed_mips.resize(kLogicalPixels);
         return result;
     };
     auto raster = make_raster();
-    const MipTexture texture{"packed", 4, 2, {0, 1, 2, 3, 4, 5, 6, 7}, true};
+    MipTexture texture{"packed", 4, 2, {0, 1, 2, 3, 4, 5, 6, 7}, true};
+    auto lower = std::make_shared<MipTexture::LowerLevels>();
+    lower->at(0) = {21, 22};
+    texture.lower_levels = std::move(lower);
     draw_packed_texture_span_projective(raster, world, texture, 9, 5, 10, 14, 1344, 1856, 0, 0, 64, 0, 64, 64);
     const auto pixel = [](int x, int y) { return logical_pixel_index(x, y); };
     const bool simple_span_passed =
@@ -725,6 +748,65 @@ bool run_packed_texture_span_self_test()
     if (!simple_span_passed)
     {
         return false;
+    }
+
+    auto mip = make_raster();
+    world.texture_colormap[1][22] = 81;
+    {
+        FrameTextureCapture capture(world.texture_palette);
+        mip.current_texture_id = 17;
+        draw_packed_texture_span_projective(mip, world, texture, 9, 5, 10, 14, 1344, 1856, 0, 0, 64, 0, 64, 64, 1);
+        const auto images = capture.finish();
+        if (images.total_bytes != 2 || images.rows.at({0, 17, 1}).pixels != 5)
+            return false;
+    }
+    if (mip.indices[pixel(11, 5)] != 21 || mip.indices[pixel(12, 5)] != 22 || mip.indices[pixel(14, 5)] != 21 ||
+        mip.lightmapped_indices[pixel(13, 5)] != 81 || mip.lightmap_levels != raster.lightmap_levels ||
+        mip.s_q4 != raster.s_q4 || mip.depth_q6 != raster.depth_q6 || mip.faces != raster.faces)
+        return false;
+
+    // At (0,0) phase 0 displaces both axes by 8 texels, phase 96 by zero.
+    // Check an exact request and the same image serving as a streaming preview.
+    MipTexture liquid{"*lava", 64, 64, std::vector<std::uint8_t>(4096, 99), true, true};
+    auto liquid_mips = std::make_shared<MipTexture::LowerLevels>();
+    liquid.lower_levels = liquid_mips;
+    world.turbulence_table = source_quake_turbulence_table();
+    for (unsigned level = 1; level <= 3; ++level)
+    {
+        auto& image = liquid_mips->at(level - 1);
+        const unsigned width = 64 >> level;
+        image.assign(width * width, 42);
+        image[(8 >> level) * (width + 1)] = 81;
+        FrameTextureCache cache;
+        {
+            FrameTextureCapture seed(world.texture_palette);
+            seed.record(0, 0, liquid, level);
+            cache.update(seed.finish(), 4096, 0, false);
+        }
+        for (const auto phase : {0, 96})
+        {
+            auto liquid_frame = make_raster();
+            liquid_frame.turbulence_phase = static_cast<std::uint8_t>(phase);
+            const auto draw = [&](unsigned request) {
+                draw_packed_texture_span_projective(
+                    liquid_frame, world, liquid, 9, 5, 10, 10, 1344, 1344, 0, 0, 0, 0, 64, 64, request
+                );
+                const auto p = pixel(10, 5);
+                const auto expected = phase == 0 ? 81 : 42;
+                return liquid_frame.indices[p] == expected && liquid_frame.lightmapped_indices[p] == expected &&
+                       liquid_frame.displayed_mips[p] == static_cast<int>(level);
+            };
+            if (!draw(level))
+                return false;
+            FrameTextureCapture preview(world.texture_palette, &cache);
+            ExactTextureSample sample{99, 0, 0, 0, true, 99, 0};
+            if (!draw(0) || preview.source(0, liquid, 0, sample, phase / 20.0) != static_cast<int>(level) ||
+                sample.index != 42 || sample.turbulent_index != liquid_frame.indices[pixel(10, 5)])
+                return false;
+            const auto captured = preview.finish();
+            if (captured.rows.at({0, 0, level}).preview_pixels != 2)
+                return false;
+        }
     }
 
     MipTexture split_texture{"split", 32, 1, std::vector<std::uint8_t>(32), true};
@@ -1159,71 +1241,6 @@ bool run_alias_visibility_encoding_self_test()
 }
 } // namespace
 
-namespace {
-bool run_fly_camera_self_test()
-{
-    const auto close = [](double a, double b) { return std::abs(a - b) < 1e-10; };
-    const auto close_vector = [&](const Vec3& a, const Vec3& b) {
-        return close(a.x, b.x) && close(a.y, b.y) && close(a.z, b.z);
-    };
-    SourceCamera native{{1432.0, 1124.0, 676.0}};
-    native.capture_basis = std::array{
-        Vec3{-0.34375, -0.9375, -0.09375},
-        Vec3{0.9375, -0.34375, 0.0},
-        Vec3{-0.0322265625, -0.087890625, 1.0}
-    };
-    for (const auto& original : {SourceCamera{{1.0, 2.0, 3.0}, 12.0, 43.0, 0.0}, native})
-    {
-        const auto before = source_view_transform(original);
-        auto camera = original;
-        if (advance_fly_camera(camera, {}, 1.0) || !exactly_equal(camera.origin, original.origin))
-            return false;
-        if (!advance_fly_camera(camera, {.forward = 1.0}, 0.05) ||
-            !close(length_squared(camera.origin - original.origin), 64.0))
-            return false;
-        const auto translated = source_view_transform(camera);
-        if (!exactly_equal(translated.forward, before.forward) ||
-            !exactly_equal(translated.screen_right, before.screen_right) || !exactly_equal(translated.up, before.up))
-            return false;
-        camera = original;
-        advance_fly_camera(camera, {.forward = 1.0, .right = 1.0, .vertical = 1.0}, 0.05);
-        if (!close(length_squared(camera.origin - original.origin), 64.0))
-            return false;
-        camera = original;
-        advance_fly_camera(camera, {.mouse_x = 20.0}, 0.0);
-        if (dot(source_view_transform(camera).forward - before.forward, before.screen_right) <= 0.0)
-            return false;
-        advance_fly_camera(camera, {.mouse_x = -20.0}, 0.0);
-        if (!close_vector(source_view_transform(camera).forward, before.forward))
-            return false;
-        camera = original;
-        advance_fly_camera(camera, {.mouse_y = -20.0}, 0.0);
-        const auto looked = source_view_transform(camera);
-        if (dot(looked.forward - before.forward, before.up) <= 0.0)
-            return false;
-        const std::array before_axes{before.forward, before.screen_right, before.up};
-        const std::array after_axes{looked.forward, looked.screen_right, looked.up};
-        for (std::size_t a = 0; a < 3; ++a)
-            for (std::size_t b = 0; b < 3; ++b)
-                if (!close(dot(before_axes[a], before_axes[b]), dot(after_axes[a], after_axes[b])))
-                    return false;
-        camera = original;
-        advance_fly_camera(camera, {.forward = 1.0, .fast = true}, 1000.0);
-        if (!close(length_squared(camera.origin - original.origin), 4096.0))
-            return false;
-        camera = original;
-        if (advance_fly_camera(camera, {.forward = 1.0}, -1.0))
-            return false;
-    }
-    SourceCamera vertical{};
-    vertical.capture_basis = std::array{Vec3{0, 0, 1}, Vec3{0, -1, 0}, Vec3{-1, 0, 0}};
-    advance_fly_camera(vertical, {.mouse_y = 10000.0}, 0.0);
-    const auto limited = source_view_transform(vertical);
-    return close(length_squared(limited.forward), 1.0) &&
-           std::abs(limited.forward.z) <= std::sin(89.0 * std::numbers::pi / 180.0) + 1e-10;
-}
-} // namespace
-
 bool run_self_test()
 {
     // The ROM rounds the odd X3 width upward: both raster projection and
@@ -1236,6 +1253,18 @@ bool run_self_test()
         const int center_x = x2 ? 64 : 43, center_y = x2 ? 56 : 37, focal = x2 ? 96 : 64;
         const auto view = source_view_transform(SourceCamera{});
         const auto ray = view_ray(view, center_x, center_y);
+        {
+            const RenderViewportScope play(scale, 64, ViewportLayout::Playable);
+            const auto play_ray = view_ray(view, center_x, 0);
+            const RenderViewportScope panel(scale, 64, ViewportLayout::Intermission);
+            const auto panel_ray = view_ray(view, center_x, x2 ? 6 : 4);
+            viewport_contract &= render_center_y() == center_y && render_focal_length() == focal &&
+                std::abs(dot(play_ray.direction, view.up) - dot(panel_ray.direction, view.up)) < 1e-12;
+            const auto next = view_ray(view, center_x, render_height());
+            const RenderViewportScope lower(scale, 64, ViewportLayout::IntermissionTail);
+            const auto first = view_ray(view, center_x, render_height() - (x2 ? 16 : 8));
+            viewport_contract &= std::abs(dot(next.direction, view.up) - dot(first.direction, view.up)) < 1e-12;
+        }
         viewport_contract &=
             render_center_x() == center_x && render_center_y() == center_y && render_focal_length() == focal &&
             std::abs(dot(ray.direction, view.screen_right) - 0.5 / focal) < 1e-12 &&
@@ -1279,7 +1308,6 @@ bool run_self_test()
     };
     check(viewport_contract, "native_viewport_projection_contract");
     check(run_brush_reference_self_test(), "run_brush_reference_self_test");
-    check(run_source_fly_scene_self_test(), "run_source_fly_scene_self_test");
     check(run_quake_audio_self_test(), "run_quake_audio_self_test");
     check(run_gameplay_self_test(), "run_gameplay_self_test");
     check(run_inline_brush_pose_self_test(), "run_inline_brush_pose_self_test");
@@ -1316,7 +1344,6 @@ bool run_self_test()
     check(run_span_endpoint_self_test(), "run_span_endpoint_self_test");
     check(run_demo_timing_self_test(), "run_demo_timing_self_test");
     check(run_precise_demo_self_test(), "run_precise_demo_self_test");
-    check(run_fly_camera_self_test(), "run_fly_camera_self_test");
     check(run_packed_alias_occlusion_self_test(), "run_packed_alias_occlusion_self_test");
     check(run_alias_storage_loader_self_test(), "run_alias_storage_loader_self_test");
     check(run_packed_alias_projection_self_test(), "run_packed_alias_projection_self_test");

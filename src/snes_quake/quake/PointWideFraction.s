@@ -1,9 +1,22 @@
 ; Both full operands must match before the division can be bypassed.
 ; Tagged values retain the high four quotient bits for strict world splits.
+.if PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID
+POINT_WIDE_FRACTION_SLOTS = 16
+.else
 POINT_WIDE_FRACTION_SLOTS = 64
+.endif
 POINT_WIDE_PREFIX_TAG = $8000
 POINT_WIDE_PREFIX_BITS = $0F00
 .pushseg
+.if PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID
+.segment "LORAM"
+PointWideFractionDenHigh: .res 2 * POINT_WIDE_FRACTION_SLOTS
+PointWideFractionDenLow:  .res 2 * POINT_WIDE_FRACTION_SLOTS
+PointWideFractionNumHigh: .res 2 * POINT_WIDE_FRACTION_SLOTS
+PointWideFractionNumLow:  .res 2 * POINT_WIDE_FRACTION_SLOTS
+PointWideFractionValue:   .res 2 * POINT_WIDE_FRACTION_SLOTS
+.assert * <= $002000, lderror, "E1M2 wide fractions must fit in low WRAM"
+.else
 .segment "PLAYABLE_STREAM_CACHE"
 PointWideFractionDenHigh: .res 2 * POINT_WIDE_FRACTION_SLOTS
 PointWideFractionDenLow:  .res 2 * POINT_WIDE_FRACTION_SLOTS
@@ -13,6 +26,7 @@ PointWideFractionValue:   .res 2 * POINT_WIDE_FRACTION_SLOTS
 .assert PointWideFractionDenHigh = SpriteStreamWramData + SPRITE_WRAM_SLOTS * SPRITE_WRAM_SLOT_BYTES, lderror, "Wide fractions must follow sprite raster storage"
 .assert * - PointWideFractionDenHigh <= SPRITE_WRAM_SLOT_BYTES, error, "Wide fractions exceed one sprite slot"
 .assert .bankbyte(PointWideFractionDenHigh) = $7E && .bankbyte(*-1) = $7E, lderror, "Wide fractions must fit in bank $7E"
+.endif
 
 .segment "BSP_CPU_POINT_WIDE_CACHE"
 ; A is the nonzero denominator high word. Endpoint evaluation has finished,

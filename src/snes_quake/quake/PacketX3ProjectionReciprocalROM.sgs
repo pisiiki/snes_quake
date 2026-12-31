@@ -2,6 +2,7 @@
 ; limbs. Round that reciprocal down to X3's 2^14 projection numerator.
 ; R5 is twice the Q2 depth index. All 1024 indices fit the first ROM bank.
 PacketX3ProjectionRomReciprocal:
+        .assert GSU_RECIPROCAL_RAM_BYTES >= 34, error, "X3 ROM reciprocal byte load requires d >= 17"
         move    R0, #GSU_DIVIDE_Q12_RECIPROCAL_FIRST_ROM_BANK
         romb
         from    R5
@@ -9,20 +10,24 @@ PacketX3ProjectionRomReciprocal:
         iwt     R4, #GSU_DIVIDE_Q12_RECIPROCAL_ROM_ADDRESS-4
         to      R14                     ; gsu-lint: allow-r14-rom-buffer
         add     R4
-        BSP_ROM_LOAD_WORD R8
+        move    R10, #16                ; Hides ROM fetch of hi_lo.
+        ; For all d >= 17, ceil(2^26 / d) >> 15 fits in 8 bits (<= 240).
+        to      R8
+        getb
         inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        with    R8
+        add     R8                      ; Hides ROM fetch of lo_hi.
+        with    R8
+        add     R8
         getb                            ; Only bits 8..14 of the low limb matter.
-        move    R10, #16
         add     R10
         ; 16 <= R0 <= 271, so ((R0 << 3) >> 8) == (R0 >> 5) in one fewer uncached byte.
         add     R0
         add     R0
         add     R0
         hib
-        with    R8
-        add     R8
-        with    R8
-        add     R8
         to      R8
         add     R8
         GSU_ABSOLUTE_GOTO PacketProjectionReciprocalReady

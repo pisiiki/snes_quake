@@ -22,13 +22,13 @@ PLAYABLE_FLAT_COMPONENT_PROJECTOR = 1
 PLAYABLE_FLAT_BRUSH_MATERIAL = 1
 PLAYABLE_FLAT_MONOTONE_RASTER = 1
   .endif
-  .if PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID
+  .if (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID)
 PLAYABLE_E1M1_SHADED_PROJECTOR = 1
   .endif
   .if .defined(PLAYABLE_FLAT_BRUSH_DEPTH) || .defined(PLAYABLE_FLAT_BRUSH_FRAGMENT)
 PLAYABLE_FLAT_BRUSH_CODE = 1
   .endif
-  .if (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID)
+  .if (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID)
 PLAYABLE_FLAT_X3_CODE = 1
   .endif
 .endif
@@ -58,7 +58,7 @@ BSP_START_LARGE_PACKET = 0
 ; retain their QBA1 ROM states and exact camera-independent facing records.
 ; BEGIN live-alias policy (QC_GRUNT_COUNT is intentionally absent for demos).
 .if BSP_QUAKEC_GAMEPLAY
-.if .defined(QC_GIB_FIRST_ROW) || .defined(QC_NAIL_COUNT)
+.if .defined(QC_GIB_FIRST_ROW) || .defined(QC_NAIL_COUNT) || .defined(QC_CASTLE_FOG_ROW)
 GSU_HIDDEN_ACTOR_POSE = $FFFF
 .else
 GSU_HIDDEN_ACTOR_POSE = $8000
@@ -74,12 +74,21 @@ GSU_BACKPACK_FIRST = QC_GRUNT_COUNT + QC_ARMOR_COUNT + .defined(QC_NAIL_COUNT)
 GSU_BACKPACK_FIRST = QC_GRUNT_COUNT
 .endif
 GSU_ALIAS_LIVE_COUNT = GSU_BACKPACK_FIRST + QC_BACKPACK_COUNT + 60 * .defined(QC_NAIL_COUNT) + .defined(QC_EXPLOBOX)
+GSU_ALIAS_TRANSIENT_COUNT = GSU_ALIAS_LIVE_COUNT
+.elseif .defined(QC_E1M2_NAIL_COUNT)
+GSU_SSG_SLOT = QC_GRUNT_COUNT + QC_ARMOR_COUNT + QC_POWERUP_COUNT
+GSU_KNIGHT_KEY_SLOT = GSU_SSG_SLOT + 1
+GSU_ALIAS_TRANSIENT_COUNT = GSU_KNIGHT_KEY_SLOT + 1 + 60
+GSU_ALIAS_LIVE_COUNT = GSU_ALIAS_TRANSIENT_COUNT + 30 * .defined(QC_CASTLE_FLAME_BASE)
 .elseif .defined(QC_ARMOR_COUNT)
 GSU_ALIAS_LIVE_COUNT = QC_GRUNT_COUNT + QC_ARMOR_COUNT
+GSU_ALIAS_TRANSIENT_COUNT = GSU_ALIAS_LIVE_COUNT
 .else
+GSU_KNIGHT_KEY_SLOT = QC_GRUNT_COUNT
 GSU_ALIAS_LIVE_COUNT = QC_GRUNT_COUNT + .defined(QC_KNIGHT_KEY_ROW) + 60*.defined(QC_CAMPAIGN_ITEMS)
+GSU_ALIAS_TRANSIENT_COUNT = GSU_ALIAS_LIVE_COUNT
 .endif
-  .if QC_GRUNT_COUNT > 0
+  .if GSU_ALIAS_LIVE_COUNT > 0
 BSP_ALIAS_LIVE_POSES = 1
   .else
 BSP_ALIAS_LIVE_POSES = 0
@@ -89,6 +98,14 @@ BSP_ALIAS_LIVE_POSES = 0
 .endif
 ; END live-alias policy
 .include "Data/QuakeBSPComposedCache.i"
+.ifdef PLAYABLE_MAP_ID
+  ; Both processors must agree on the playable image. Standalone cache
+  ; experiments can still supply a populated surface directory.
+  .assert .defined(PLAYABLE_EMPTY_COMPOSED), error, "Playable modules require composed surfaces disabled"
+  .assert BSP_COMPOSED_CACHE_SELECTED_FACE_COUNT = 0, error, "Playable composed cache has selected faces"
+  .assert BSP_COMPOSED_CACHE_USED_BANK_COUNT = 0, error, "Playable composed cache has payload banks"
+  .assert !(.defined(QUAKE_MSU_CACHE) || .defined(QUAKE_MSU_WORLD_KEEP)), error, "Playable modules cannot select precomposed MSU surfaces"
+.endif
 .include "Data/QuakeBSPAliasAssets.i"
 .include "Data/QuakeBSPAliasVisibility.i"
 .include "Data/QuakeBSPCollision.i"
@@ -99,7 +116,7 @@ BSP_ALIAS_LIVE_POSES = 0
 
 ; A complete single-bank brush stream needs neither bank arithmetic nor wrap checks.
 .if .defined(PLAYABLE_MAP_ID) && .defined(BSP_BRUSH_FRAGMENT_DESCRIPTOR_BANK_COUNT) && .defined(BSP_BRUSH_FRAGMENT_VERTEX_BANK_COUNT)
-  .if ((PLAYABLE_MAP_ID = 0) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID)) && (BSP_BRUSH_FRAGMENT_DESCRIPTOR_BANK_COUNT = 1) && (BSP_BRUSH_FRAGMENT_VERTEX_BANK_COUNT = 1)
+  .if ((PLAYABLE_MAP_ID = 0) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID)) && (BSP_BRUSH_FRAGMENT_DESCRIPTOR_BANK_COUNT = 1) && (BSP_BRUSH_FRAGMENT_VERTEX_BANK_COUNT = 1)
     .if (BSP_BRUSH_FRAGMENT_COUNT <= $1000) && (BSP_BRUSH_FRAGMENT_VERTEX_COUNT < $2000) && (BSP_BRUSH_FRAGMENT_DESCRIPTORS_ROM_ADDRESS + 8 * BSP_BRUSH_FRAGMENT_COUNT < $10000)
 BRUSH_SINGLE_BANK_STREAMS = 1
     .endif
@@ -109,13 +126,14 @@ BRUSH_SINGLE_BANK_STREAMS = 1
 .ifdef PLAYABLE_SPRITE_STREAM
 ; The complete opaque pass retires these colormap rows before alias sampling.
 SPRITE_STREAM_CACHE_OFFSET = $C000
-SPRITE_STREAM_CACHE_BYTES = $0600
+; The Ogre's wider poses retain the shared MDL density.
+SPRITE_STREAM_CACHE_BYTES = $0600 + $0800 * .defined(QC_OGRE_FIRE)
 .endif
 
 ; Large BASIC leaf groups reuse selector-idle space after its persistent
 ; eight-byte packet view cache. Keep all existing small-map/demo addresses.
 .ifdef QC_BASIC_GAMEPLAY
-  .if BSP_BRUSH_FLY_GROUP_FRAGMENT_MAX * 20 > 94 * 16 .or BSP_BRUSH_FLY_GROUP_PROJECTED_VERTEX_MAX * 10 + $100 > 1568 * 4
+  .if BSP_BRUSH_COMPLETE_GROUP_FRAGMENT_MAX * 20 > 94 * 16 .or BSP_BRUSH_COMPLETE_GROUP_PROJECTED_VERTEX_MAX * 10 + $100 > 1568 * 4
 BSP_BRUSH_REMAP_SCRATCH = 1
   .else
 BSP_BRUSH_REMAP_SCRATCH = 0
@@ -124,24 +142,15 @@ BSP_BRUSH_REMAP_SCRATCH = 0
 BSP_BRUSH_REMAP_SCRATCH = 0
 .endif
 
-.ifndef BSP_COLLISION_CPU_ROM_BASE
-.ifndef BSP_COLLISION_CPU_ROM_BASE
-BSP_COLLISION_CPU_ROM_BASE    = $F00000
-.endif
-.endif
-BSP_COLLISION_MAP_ROM         = BSP_COLLISION_CPU_ROM_BASE
-BSP_COLLISION_DICTIONARY_ROM  = BSP_COLLISION_CPU_ROM_BASE + BSP_COLLISION_DICTIONARY_OFFSET
-.assert BSP_COLLISION_PAYLOAD_BYTES <= $10000, error, "Fly collision payload exceeds one linear ROM bank"
 
 GSU_RAM_BANK_BYTES            = $10000
 GSU_BRUSH_CODE_OFFSET         = $8C00
 GSU_BRUSH_CODE_CAPACITY       = $25A0
-; Fly alias visibility occupies the otherwise-unused tail of the brush overlay,
-; but is loaded only when fly mode is entered so ordered boot stays unchanged.
-GSU_ALIAS_FLY_CODE_OFFSET     = $AA70
+; Each viewport installs its alias visibility code after the brush overlay.
+GSU_ALIAS_VISIBILITY_CODE_OFFSET     = $AA70
 GSU_AUX_CODE_OFFSET           = $B1A0
 GSU_AUX_CODE_CAPACITY         = $0E40
-GSU_ALIAS_FLY_CODE_CAPACITY   = GSU_AUX_CODE_OFFSET - GSU_ALIAS_FLY_CODE_OFFSET
+GSU_ALIAS_VISIBILITY_CODE_CAPACITY   = GSU_AUX_CODE_OFFSET - GSU_ALIAS_VISIBILITY_CODE_OFFSET
 GSU_CODE_OFFSET               = $C000
 GSU_CODE_CAPACITY             = $4000
 ; Technique 4 replaces the shared raster and its edge-mode dispatch. The
@@ -288,20 +297,16 @@ GSU_TURBULENCE_TABLE_BYTES   = BSP_TURBULENCE_TABLE_BYTES * 2
 GSU_VERTEX_REMAP_OFFSET       = $0300
 ; A level target sizes the remap for the complete source mesh. The packet
 ; arenas and row cache keep their existing addresses and capacities.
-  .ifdef QC_BASIC_GAMEPLAY
+  .ifdef QC_E1M2_NAIL_COUNT
+GSU_VERTEX_REMAP_CAPACITY = .max(BSP_WORLD_VERTEX_COUNT * 2, GSU_ALIAS_VISIBILITY_MASKS_END - GSU_VERTEX_REMAP_OFFSET)
+  .elseif .defined(QC_BASIC_GAMEPLAY)
 GSU_VERTEX_REMAP_CAPACITY     = .max(BSP_WORLD_VERTEX_COUNT * 2, GSU_BRUSH_ARBITER_METADATA_OFFSET + GSU_BRUSH_ARBITER_METADATA_BYTES - GSU_VERTEX_REMAP_OFFSET)
   .else
 GSU_VERTEX_REMAP_CAPACITY     = BSP_WORLD_VERTEX_COUNT * 2
   .endif
 GSU_VERTEX_REMAP_GUARD_OFFSET = GSU_VERTEX_REMAP_OFFSET + GSU_VERTEX_REMAP_CAPACITY
-; Persistent leaf PVS has its own cache in the unused remap/selection gap.
-; Neither selector remapping nor brush/alias arenas reach beyond their guard.
-GSU_BRUSH_PVS_OFFSET          = GSU_VERTEX_REMAP_GUARD_OFFSET + 2
-GSU_BRUSH_PVS_BYTES           = (BSP_BRUSH_LEAF_HEAD_COUNT + 7) / 8
-GSU_BRUSH_PVS_LEAF_OFFSET     = (GSU_BRUSH_PVS_OFFSET + GSU_BRUSH_PVS_BYTES + 1) & $FFFE
-; Fine Q6 camera tables occupy the unused persistent PVS/admission gap.
-; Keep the renderer's existing lookup instructions and all hot-code addresses.
-GSU_CAMERA_SIN_OFFSET        = GSU_BRUSH_PVS_LEAF_OFFSET + 2
+; The camera tables start immediately after the remap guard.
+GSU_CAMERA_SIN_OFFSET        = (GSU_VERTEX_REMAP_GUARD_OFFSET + 3) & $FFFE
 GSU_CAMERA_COS_OFFSET        = GSU_CAMERA_SIN_OFFSET + CAMERA_ANGLE_STEPS
 ; Keep the 8 hot view-matrix coefficients in retired low renderer-state words
 ; ($0156..$0164 < $0200) so every dot-product load uses 2-byte short LMS.
@@ -329,7 +334,6 @@ GSU_VIEW_MATRIX_END = GSU_VIEW_MATRIX_OFFSET + 18
 ; Use the full five-byte face record arena. The sidecar guard moves
 ; into spare visibility storage while the texture-coordinate map stays put.
 GSU_SELECTED_FACES_OFFSET     = (GSU_VIEW_MATRIX_END + 3) & $FFFC
-.assert GSU_BRUSH_PVS_LEAF_OFFSET + 2 <= GSU_SELECTED_FACES_OFFSET, error, "Brush PVS overlaps selector admission"
 .assert GSU_CAMERA_COS_OFFSET + CAMERA_ANGLE_STEPS <= GSU_SELECTED_FACES_OFFSET, error, "Fine camera tables overlap selector admission"
 .assert GSU_VIEW_MATRIX_END <= GSU_SELECTED_FACES_OFFSET, error, "View matrix overlaps selector admission"
 .assert (GSU_VIEW_MATRIX_OFFSET & 1) = 0, error, "View matrix must be word aligned"
@@ -337,7 +341,7 @@ GSU_SELECTED_FACES_CAPACITY   = .max($023E, (BSP_WORLD_FACE_BITSET_BYTES + 1) & 
 GSU_SELECTED_FACES_GUARD_OFFSET = GSU_SELECTED_FACES_OFFSET + GSU_SELECTED_FACES_CAPACITY
 GSU_PACKET_SIDECARS_OFFSET    = GSU_SELECTED_FACES_GUARD_OFFSET + 2
 GSU_PACKET_SIDECAR_RECORD_BYTES = 4
-.ifdef E1M1_FLY_LARGE_PACKET
+.ifdef E1M1_LARGE_PACKET
 GSU_PACKET_FACE_CAPACITY      = 456
 .elseif .defined(PLAYABLE_LARGE_VERTEX_PACKET)
 GSU_PACKET_FACE_CAPACITY      = 436
@@ -348,6 +352,10 @@ GSU_PACKET_FACE_CAPACITY      = 409
 .endif
 GSU_PACKET_SIDECARS_BYTES     = GSU_PACKET_FACE_CAPACITY * GSU_PACKET_SIDECAR_RECORD_BYTES
 GSU_PACKET_SIDECARS_GUARD_OFFSET = GSU_PACKET_SIDECARS_OFFSET + GSU_PACKET_SIDECARS_BYTES
+; The copied painter list outlives the source IDs that alias the mixed tokens.
+GSU_REUSE_PAINTER_FACES = .defined(PLAYABLE_MAP_ID) && .defined(PLAYABLE_AXIAL_NODE_RECORDS)
+GSU_PAINTER_FACES_END = GSU_PACKET_SIDECARS_OFFSET + (GSU_PACKET_FACE_CAPACITY + 1) * 2
+.assert GSU_PAINTER_FACES_END <= GSU_PACKET_SIDECARS_GUARD_OFFSET, error, "Painter face list escapes sidecars"
 GSU_PACKET_GUARD_VALUE        = $A55A
 
 ; PLOT always targets bank $70. Keep its logical screen and the expanded frame
@@ -424,8 +432,8 @@ GSU_DIVIDE_Q12_HOT_MIRROR_SAFE_ENTRIES = GSU_DIVIDE_Q12_HOT_MIRROR_SAFE_BYTES / 
 ; Packet vertices use four bytes: signed int8 xyz bases plus packed Q2
 ; residuals. Keep this cold near-clip stream above the projection cache so the
 ; established hot packet/index/raster layout does not move.
-.ifdef E1M1_FLY_LARGE_PACKET
-; Full-height Fly admits wider views than the playable viewport. Keep the
+.ifdef E1M1_LARGE_PACKET
+; Full-height Live admits wider views than the playable viewport. Keep the
 ; projected packet below raster scratch and the cold vertices below live actors.
 GSU_VERTICES_OFFSET           = $AAA0
 GSU_VERTICES_CAPACITY         = 1088 * 4
@@ -473,7 +481,7 @@ GSU_VERTICES_CAPACITY         = 692 * 4
 .endif
 GSU_VERTICES_OFFSET           = GSU_VERTICES_GUARD_OFFSET - GSU_VERTICES_CAPACITY
 .else
-.ifdef QC_DOG_FIRST
+.if .defined(QC_DOG_FIRST) || .defined(QC_OGRE_FIRE)
 GSU_VERTICES_OFFSET           = GSU_VERTICES_GUARD_OFFSET - GSU_VERTICES_CAPACITY
 .else
 GSU_VERTICES_OFFSET           = $AF40
@@ -484,7 +492,7 @@ GSU_VERTICES_CAPACITY         = $0DC0
 ; Keep the packet extent and leave space for all actor poses after its guard.
 GSU_VERTICES_GUARD_OFFSET     = $BBB8
 .else
-GSU_VERTICES_GUARD_OFFSET     = $BD00
+GSU_VERTICES_GUARD_OFFSET     = $BD00 - $100 * .defined(QC_OGRE_FIRE) - $100 * .defined(QC_CASTLE_FLAME_BASE)
 .endif
 GSU_INDICES_OFFSET            = $5200
 GSU_INDICES_CAPACITY          = $1000
@@ -501,7 +509,11 @@ GSU_VALID_OFFSET              = GSU_SOURCE_FACE_IDS_OFFSET + GSU_SOURCE_FACE_IDS
 GSU_VALID_CAPACITY            = GSU_VERTICES_CAPACITY / 4
 .ifdef PLAYABLE_E1M1_SHADED_PROJECTOR
 GSU_X2_WORLD_SCREEN_CACHE_OFFSET = GSU_DIVIDE_Q12_HOT_MIRROR_OFFSET + GSU_DIVIDE_Q12_HOT_MIRROR_SAFE_BYTES - GSU_VALID_CAPACITY * 4
+.if (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID)
+GSU_X2_WORLD_SCREEN_CODE_CAPACITY = $0230
+.else
 GSU_X2_WORLD_SCREEN_CODE_CAPACITY = $01B0
+.endif
 GSU_X2_WORLD_SCREEN_CODE_OFFSET = (GSU_X2_WORLD_SCREEN_CACHE_OFFSET - GSU_X2_WORLD_SCREEN_CODE_CAPACITY) & $FFF0
 .endif
 GSU_RASTER_SCRATCH_OFFSET     = $7900
@@ -512,6 +524,12 @@ GSU_TEXTURE_ENDPOINT_STAGE_OFFSET = $7DC8
 ; Brush rows run after the world polygon is retired. Keep their existing
 ; candidate-depth/filter allocation independent of the world endpoint stream.
 GSU_BRUSH_ROW_SCRATCH_OFFSET  = $7D50
+; Prebuilt whole-span {S, T} coordinates for BrushCachedMixedSpan reuse the
+; idle convex-clip arena while a dynamic brush row is being arbitrated.
+GSU_BRUSH_SPAN_COORDS_OFFSET  = GSU_RASTER_SCRATCH_OFFSET + $0180
+GSU_BRUSH_SPAN_COORDS_BYTES   = BSP_VIEW_WIDTH * 4
+.assert GSU_BRUSH_SPAN_COORDS_OFFSET >= GSU_RASTER_SCRATCH_OFFSET, error, "Brush span coords start below raster scratch"
+.assert GSU_BRUSH_SPAN_COORDS_OFFSET + GSU_BRUSH_SPAN_COORDS_BYTES <= GSU_BRUSH_ROW_SCRATCH_OFFSET, error, "Brush span coords overlap brush row scratch"
 GSU_TEXTURE_ENDPOINT_STAGE_RECORD_BYTES = 4
 GSU_TEXTURE_ENDPOINT_STAGE_RECORDS = 398
 GSU_TEXTURE_ENDPOINT_STAGE_BYTES = GSU_TEXTURE_ENDPOINT_STAGE_RECORDS * GSU_TEXTURE_ENDPOINT_STAGE_RECORD_BYTES
@@ -523,15 +541,19 @@ GSU_TEXTURE_ENDPOINT_STAGE_END = GSU_TEXTURE_ENDPOINT_STAGE_OFFSET + GSU_TEXTURE
 ; tail of raster scratch below the trigonometry tables.
 GSU_BRUSH_ARBITER_DEPTH_ROW_OFFSET = $7E80
 GSU_BRUSH_ARBITER_DEPTH_ROW_BYTES = $0100
-.ifdef QC_BASIC_GAMEPLAY
+.if .defined(QC_BASIC_GAMEPLAY) && (!.defined(QC_E1M2_NAIL_COUNT))
 ; Basic maps place brush metadata after the complete alias arena, including
 ; immutable ambient actors. The phase/end assertions below bound both users.
 GSU_BRUSH_ARBITER_METADATA_OFFSET = GSU_ALIAS_VISIBILITY_MASKS_END
+.elseif .defined(QC_E1M2_NAIL_COUNT)
+; Castle's lift raises the peak to 35 fragments. Place the smaller 16-byte
+; metadata in idle lightmap rows and the 20-byte records in raster scratch.
+GSU_BRUSH_ARBITER_METADATA_OFFSET = GSU_LIGHTMAP_ROW_STAGE_OFFSET
 .else
 GSU_BRUSH_ARBITER_METADATA_OFFSET = GSU_BRUSH_ARBITER_DEPTH_ROW_OFFSET + GSU_BRUSH_ARBITER_DEPTH_ROW_BYTES
 .endif
 GSU_BRUSH_ARBITER_METADATA_RECORD_BYTES = 16
-GSU_BRUSH_ARBITER_METADATA_BYTES = BSP_BRUSH_FLY_GROUP_FRAGMENT_MAX * GSU_BRUSH_ARBITER_METADATA_RECORD_BYTES
+GSU_BRUSH_ARBITER_METADATA_BYTES = BSP_BRUSH_COMPLETE_GROUP_FRAGMENT_MAX * GSU_BRUSH_ARBITER_METADATA_RECORD_BYTES
 GSU_BRUSH_ARBITER_SCREEN_RECORD_BYTES = 10
 
 GSU_SIN_OFFSET                = $8400
@@ -574,7 +596,7 @@ GSU_EXPAND_STATE_OFFSET       = $BFF0
 GSU_EXPAND_STATE_BYTES        = $000E
 ; The free bank-$71 gap below the index packet stages complete faces through
 ; 92 rows. Taller faces retain the exact direct row path.
-.ifdef E1M1_FLY_LARGE_PACKET
+.ifdef E1M1_LARGE_PACKET
 GSU_LIGHTMAP_ROW_STAGE_OFFSET = GSU_BRUSH_ARBITER_WINNER_ROW_OFFSET + GSU_BRUSH_ARBITER_WINNER_ROW_BYTES
 GSU_LIGHTMAP_ROW_STAGE_ROWS   = 92
 .elseif BSP_BRUSH_REMAP_SCRATCH .or .defined(QC_BASIC_GAMEPLAY) .or .defined(PLAYABLE_LARGE_VERTEX_PACKET)
@@ -590,7 +612,7 @@ GSU_LIGHTMAP_ROW_STAGE_BYTES  = GSU_LIGHTMAP_ROW_STAGE_ROWS * 16
 ; Between a world render and its successor, preserve the clean X2 pixels
 ; while staging the weapon composite. The selector does not use either range.
 WEAPON_UNDO_ROW_BYTES = 10
-.ifdef E1M1_FLY_LARGE_PACKET
+.ifdef E1M1_LARGE_PACKET
 WEAPON_UNDO_FIRST = WEAPON_BOB_DELTAS + 16
 WEAPON_UNDO_FIRST_ROWS = (GSU_INDICES_OFFSET - WEAPON_UNDO_FIRST) / WEAPON_UNDO_ROW_BYTES
 .else
@@ -608,18 +630,20 @@ GSU_LIGHTMAP_TALL_CHUNK_ROWS  = 23
 .assert GSU_LIGHTMAP_TALL_CHUNK_ROWS * (128 / 8 + 1) <= GSU_TEXTURE_ENDPOINT_STAGE_RECORDS, error, "Tall lightmap chunk exceeds endpoint staging"
 ; World faces and one dynamic-brush leaf group render serially. During a brush
 ; row the lightmap-row arena is idle and can hold one prepared 20-byte record
-; for every generated group fragment, including arbitrary fly-camera rows.
+; for every generated group fragment, including arbitrary camera rows.
 .if BSP_START_LARGE_PACKET
 ; Keep all persistent packet views below this scratch. START moves the
 ; independent material pool after the brush metadata in the remap tail.
 GSU_BRUSH_ROW_STAGE_OFFSET    = GSU_VERTEX_REMAP_OFFSET + GSU_VALID_CAPACITY * 8
 .elseif BSP_BRUSH_REMAP_SCRATCH
 GSU_BRUSH_ROW_STAGE_OFFSET    = GSU_BRUSH_MATERIAL_POOL_LIMIT
+.elseif .defined(QC_E1M2_NAIL_COUNT)
+GSU_BRUSH_ROW_STAGE_OFFSET    = GSU_BRUSH_ARBITER_DEPTH_ROW_OFFSET + GSU_BRUSH_ARBITER_DEPTH_ROW_BYTES
 .else
 GSU_BRUSH_ROW_STAGE_OFFSET    = GSU_LIGHTMAP_ROW_STAGE_OFFSET
 .endif
 GSU_BRUSH_ROW_STAGE_RECORD_BYTES = 20
-GSU_BRUSH_ROW_STAGE_RECORDS  = BSP_BRUSH_FLY_GROUP_FRAGMENT_MAX
+GSU_BRUSH_ROW_STAGE_RECORDS  = BSP_BRUSH_COMPLETE_GROUP_FRAGMENT_MAX
 GSU_BRUSH_ROW_STAGE_BYTES    = GSU_BRUSH_ROW_STAGE_RECORDS * GSU_BRUSH_ROW_STAGE_RECORD_BYTES
 ; Host tooling writes this one-shot block while a headless emulator is paused
 ; at power-on. The S-CPU consumes it after normal state initialization and
@@ -689,9 +713,13 @@ GSU_LIVE_POSE_ADDRESS = $700000 + GSU_LIVE_POSE_OFFSET
 .assert GSU_LIVE_POSE_OFFSET + GSU_ALIAS_LIVE_COUNT*8 <= GSU_TURBULENCE_HOT_CODE_OFFSET, error, "Live projectile poses overlap turbulence code"
 .else
 GSU_LIVE_POSE_ADDRESS = $710000 + GSU_GRUNT_POSES_OFFSET
-GSU_GRUNT_POSES_BYTES = GSU_ALIAS_LIVE_COUNT * GSU_GRUNT_POSE_BYTES + 2 * (.defined(QC_MEGA_COUNT) + .defined(QC_CAMPAIGN_ITEMS))
+GSU_GRUNT_POSES_BYTES = GSU_ALIAS_LIVE_COUNT * GSU_GRUNT_POSE_BYTES + 2 * (.defined(QC_MEGA_COUNT) + .defined(QC_CAMPAIGN_ITEMS)) + 4 * .defined(QC_E1M2_NAIL_COUNT)
 .ifdef QC_CAMPAIGN_ITEMS
 GSU_CAMPAIGN_POSE_COUNT = GSU_GRUNT_POSES_OFFSET + GSU_ALIAS_LIVE_COUNT * GSU_GRUNT_POSE_BYTES
+.ifdef QC_E1M2_NAIL_COUNT
+GSU_PICKUP_MASK_HIGH = GSU_CAMPAIGN_POSE_COUNT + 2
+GSU_PICKUP_MASK_TOP = GSU_PICKUP_MASK_HIGH + 2
+.endif
 .endif
 .ifdef QC_MEGA_COUNT
 GSU_PICKUP_MASK_HIGH = GSU_GRUNT_POSES_OFFSET + GSU_ALIAS_LIVE_COUNT * GSU_GRUNT_POSE_BYTES
@@ -700,21 +728,21 @@ GSU_PICKUP_MASK_HIGH = GSU_GRUNT_POSES_OFFSET + GSU_ALIAS_LIVE_COUNT * GSU_GRUNT
 .ifdef QC_CAMPAIGN_ITEMS
 ; Keep the complete knight/projectile list outside the alias mask backup.
 ; Displaced reciprocal entries use their ordinary byte-identical ROM suffix.
-GSU_GRUNT_POSES_OFFSET = $BD20
+GSU_GRUNT_POSES_OFFSET = $BD20 - $100 * .defined(QC_OGRE_FIRE) - $100 * .defined(QC_CASTLE_FLAME_BASE)
 GSU_ENTRANCE_VARIANTS_OFFSET = GSU_PROJECTED_OFFSET + GSU_PROJECTED_CAPACITY
-.elseif .defined(E1M1_FLY_LARGE_PACKET)
+.elseif .defined(E1M1_LARGE_PACKET)
 .ifdef QC_DOG_FIRST
 GSU_GRUNT_POSES_OFFSET = $BD20 - QC_GRUNT_COUNT * 8 + 2 * .defined(QC_BACKPACK_COUNT)
-; Standalone Fly does not use the two screen-bit cache words.
+; Standalone Live does not use the two screen-bit cache words.
 GSU_ENTRANCE_VARIANTS_OFFSET = GSU_PACKET_SCREEN_BIT_PTR
-.assert .defined(PLAYABLE_PACKET_SCREEN_REUSE_CODE) = 0, error, "Fly mover variants occupy the screen-bit words"
-.assert .defined(PLAYABLE_PACKET_SCREEN_REUSE) = 0, error, "Fly mover variants occupy the screen-bit words"
+.assert .defined(PLAYABLE_PACKET_SCREEN_REUSE_CODE) = 0, error, "Live mover variants occupy the screen-bit words"
+.assert .defined(PLAYABLE_PACKET_SCREEN_REUSE) = 0, error, "Live mover variants occupy the screen-bit words"
 .else
 GSU_GRUNT_POSES_OFFSET = $BC00
 GSU_ENTRANCE_VARIANTS_OFFSET = GSU_PACKET_SCREEN_BIT_MASK + 2
 .endif
-.assert GSU_VERTICES_GUARD_OFFSET + 2 <= GSU_GRUNT_POSES_OFFSET, error, "Fly actors overlap packet vertices"
-.assert GSU_GRUNT_POSES_OFFSET + GSU_GRUNT_POSES_BYTES <= GSU_RECIPROCAL_OFFSET, error, "Fly actors overlap reciprocals"
+.assert GSU_VERTICES_GUARD_OFFSET + 2 <= GSU_GRUNT_POSES_OFFSET, error, "Live actors overlap packet vertices"
+.assert GSU_GRUNT_POSES_OFFSET + GSU_GRUNT_POSES_BYTES <= GSU_RECIPROCAL_OFFSET, error, "Live actors overlap reciprocals"
 .assert WEAPON_BOB_DELTAS + 16 <= WEAPON_UNDO_FIRST, error, "Weapon bob overlaps undo rows"
 .elseif .defined(QC_DOG_FIRST)
 GSU_GRUNT_POSES_OFFSET = $BD20 - QC_GRUNT_COUNT * 8 + 2 * .defined(QC_BACKPACK_COUNT)
@@ -743,8 +771,12 @@ GSU_ENTRANCE_VARIANTS_BYTES = (QC_EXIT_VARIANT_SLOTS+1) & $FFFE
 .else
 GSU_ENTRANCE_VARIANTS_BYTES = 4
 .endif
-  .ifdef E1M1_FLY_LARGE_PACKET
-.assert GSU_ENTRANCE_VARIANTS_OFFSET + GSU_ENTRANCE_VARIANTS_BYTES <= GSU_GRUNT_POSES_OFFSET, error, "Entrance variants overlap Fly actors"
+.ifdef QC_CASTLE_FLAME_BASE
+GSU_CASTLE_TEXTURES = GSU_ENTRANCE_VARIANTS_OFFSET + GSU_ENTRANCE_VARIANTS_BYTES
+.assert GSU_CASTLE_TEXTURES + 14 <= GSU_RASTER_SCRATCH_OFFSET, error, "Castle texture selection overlaps scratch"
+.endif
+  .ifdef E1M1_LARGE_PACKET
+.assert GSU_ENTRANCE_VARIANTS_OFFSET + GSU_ENTRANCE_VARIANTS_BYTES <= GSU_GRUNT_POSES_OFFSET, error, "Entrance variants overlap Live actors"
   .else
 .assert GSU_ENTRANCE_VARIANTS_OFFSET + GSU_ENTRANCE_VARIANTS_BYTES <= GSU_RASTER_SCRATCH_OFFSET, error, "Entrance variants overlap raster scratch"
   .endif
@@ -783,26 +815,27 @@ GSU_BRUSH_TOKEN_COUNT_OFFSET   = GSU_FACE_PLANES_OFFSET + $2A
 GSU_BRUSH_TOKEN_CURSOR_OFFSET  = GSU_BRUSH_RASTER_RETURN_OFFSET + $06
 BSP_OVERLAY_DYNAMIC_BRUSHES   = $01
 BSP_OVERLAY_ALIAS_ENTITIES    = $02
-BSP_OVERLAY_FLY_STATICS       = $04
+BSP_OVERLAY_STATIC_BRUSHES       = $04
 BSP_OVERLAY_SKY_DEFER         = $10
 BSP_OVERLAY_EXTERNAL_BSP      = $20
 .if BSP_QUAKEC_GAMEPLAY
   .ifdef QC_HEALTH_COUNT
-    .ifdef QC_NAIL_COUNT
-.assert BSP_EXTERNAL_BSP_FLY_STATIC_COUNT = QC_SHELL_COUNT + QC_HEALTH_COUNT + QC_NAIL_COUNT + .defined(QC_EXPLOBOX), error, "Nail, shell and health masks do not cover the external brush links"
+    .ifdef QC_E1M2_NAIL_COUNT
+.assert BSP_EXTERNAL_BSP_STATIC_COUNT = QC_SHELL_COUNT + QC_HEALTH_COUNT + QC_E1M2_NAIL_COUNT, error, "Castle pickup roster differs from its brush links"
+    .elseif .defined(QC_NAIL_COUNT)
+.assert BSP_EXTERNAL_BSP_STATIC_COUNT = QC_SHELL_COUNT + QC_HEALTH_COUNT + QC_NAIL_COUNT + .defined(QC_EXPLOBOX), error, "Nail, shell and health masks do not cover the external brush links"
     .else
-.assert BSP_EXTERNAL_BSP_FLY_STATIC_COUNT = QC_SHELL_COUNT + QC_HEALTH_COUNT, error, "Pickup masks and external brush links disagree"
+.assert BSP_EXTERNAL_BSP_STATIC_COUNT = QC_SHELL_COUNT + QC_HEALTH_COUNT, error, "Pickup masks and external brush links disagree"
     .endif
   .else
-.assert BSP_EXTERNAL_BSP_FLY_STATIC_COUNT = QC_SHELL_COUNT, error, "Shell mask and external brush links disagree"
+.assert BSP_EXTERNAL_BSP_STATIC_COUNT = QC_SHELL_COUNT, error, "Shell mask and external brush links disagree"
   .endif
-.assert BSP_EXTERNAL_BSP_FLY_STATIC_COUNT <= (16 + 16 * .defined(QC_MEGA_COUNT)), error, "Gameplay external brush links exceed the pickup mask"
+.assert BSP_EXTERNAL_BSP_STATIC_COUNT <= (16 + 16 * .defined(QC_MEGA_COUNT) + 32 * .defined(QC_E1M2_NAIL_COUNT)), error, "Gameplay external brush links exceed the pickup mask"
 .elseif BSP_EXTERNAL_BSP_SUPPORTED
-.assert BSP_EXTERNAL_BSP_ACTIVE_ROW_BYTES = 3, error, "External BSP active rows no longer fit the 24-bit fly mask"
+.assert BSP_EXTERNAL_BSP_ACTIVE_ROW_BYTES = 3, error, "External BSP active rows no longer fit the 24-bit live mask"
 .endif
 BSP_SKY_FLAG_ENABLED          = $01
 BSP_SKY_FLAG_PRESENTED        = $02
-.include "quake/fly_full/Config.i"
 GSU_TELEMETRY_OFFSET          = $8820
 GSU_TELEMETRY_BYTES           = $40
 ; Geometry-stage observation counters are optional telemetry.  $FFFF exceeds
@@ -847,10 +880,10 @@ GSU_SOURCE_FACE_IDS_BYTES     = GSU_PACKET_FACE_CAPACITY * 2
 ; with one tagged world/fragment token stream after world selection.
 GSU_BRUSH_MIXED_TOKENS_OFFSET = GSU_SOURCE_FACE_IDS_OFFSET
 ; In E1M1 each visible actor, brush link and leaf delimiter needs its own
-; token, even in the largest fully populated fly frame.
-.ifdef QC_NAIL_COUNT
-GSU_FACE_PLANES_OFFSET = GSU_SOURCE_FACE_IDS_OFFSET + 2*(GSU_PACKET_FACE_CAPACITY+BSP_BRUSH_FLY_LINK_MAX+BSP_BRUSH_FLY_LEAF_MARKER_MAX+GSU_ALIAS_LIVE_COUNT)
-.elseif .defined(E1M1_FLY_LARGE_PACKET)
+; token, even in the largest fully populated live frame.
+.if .defined(QC_NAIL_COUNT) || .defined(QC_E1M2_NAIL_COUNT)
+GSU_FACE_PLANES_OFFSET = GSU_SOURCE_FACE_IDS_OFFSET + 2*(GSU_PACKET_FACE_CAPACITY+BSP_BRUSH_COMPLETE_LINK_MAX+BSP_BRUSH_COMPLETE_LEAF_MARKER_MAX+GSU_ALIAS_LIVE_COUNT)
+.elseif .defined(E1M1_LARGE_PACKET)
 GSU_FACE_PLANES_OFFSET        = $90F8
 .else
 GSU_FACE_PLANES_OFFSET        = $91B0
@@ -861,11 +894,11 @@ GSU_BRUSH_MIXED_TOKENS_END    = GSU_GRUNT_POSES_OFFSET
 GSU_BRUSH_MIXED_TOKENS_END    = GSU_FACE_PLANES_OFFSET
 .endif
 GSU_BRUSH_MIXED_TOKEN_CAPACITY = (GSU_BRUSH_MIXED_TOKENS_END - GSU_BRUSH_MIXED_TOKENS_OFFSET) / 2
-.ifdef QC_NAIL_COUNT
+.if .defined(QC_NAIL_COUNT) || .defined(QC_E1M2_NAIL_COUNT)
 GSU_FACE_PLANES_GUARD_OFFSET = .max($99A8, (GSU_FACE_PLANES_OFFSET+GSU_PACKET_FACE_CAPACITY*BSP_FACE_PLANE_RECORD_BYTES+5) & $FFFC) - 2
 GSU_FACE_PLANES_CAPACITY = GSU_FACE_PLANES_GUARD_OFFSET+2-GSU_FACE_PLANES_OFFSET
 GSU_BRUSH_MATERIAL_POOL_BYTES = $03FE
-.elseif .defined(E1M1_FLY_LARGE_PACKET)
+.elseif .defined(E1M1_LARGE_PACKET)
 GSU_FACE_PLANES_GUARD_OFFSET  = $99E6
 GSU_FACE_PLANES_CAPACITY      = GSU_FACE_PLANES_GUARD_OFFSET + 2 - GSU_FACE_PLANES_OFFSET
 GSU_BRUSH_MATERIAL_POOL_BYTES = $03FE
@@ -893,7 +926,7 @@ GSU_BRUSH_MATERIAL_POOL_OFFSET = GSU_FACE_PLANES_GUARD_OFFSET - GSU_BRUSH_MATERI
 .endif
 GSU_BRUSH_MATERIAL_POOL_LIMIT = GSU_BRUSH_MATERIAL_POOL_OFFSET + GSU_BRUSH_MATERIAL_POOL_BYTES
 ; Later unique projections use selector scratch until admission.
-.if BSP_START_LARGE_PACKET .or .defined(PLAYABLE_LARGE_VERTEX_PACKET) .or .defined(E1M1_FLY_LARGE_PACKET) .or .defined(QC_DOG_FIRST)
+.if BSP_START_LARGE_PACKET .or .defined(PLAYABLE_LARGE_VERTEX_PACKET) .or .defined(E1M1_LARGE_PACKET) .or .defined(QC_DOG_FIRST) .or .defined(QC_E1M2_NAIL_COUNT)
 GSU_PROJECTION_CACHE_OFFSET   = GSU_FACE_PLANES_OFFSET + GSU_FACE_PLANES_CAPACITY
 GSU_PROJECTION_CACHE_ENTRIES  = (GSU_VERTICES_OFFSET - 8 - GSU_PROJECTION_CACHE_OFFSET) / 4
 .else
@@ -906,7 +939,7 @@ GSU_PROJECTION_CACHE_ENTRIES  = 1380
 .endif
 GSU_PROJECTION_CACHE_RECORD_BYTES = 4
 GSU_PROJECTION_CACHE_BYTES    = GSU_PROJECTION_CACHE_ENTRIES * GSU_PROJECTION_CACHE_RECORD_BYTES
-.if BSP_START_LARGE_PACKET .or .defined(PLAYABLE_LARGE_VERTEX_PACKET) .or .defined(E1M1_FLY_LARGE_PACKET) .or .defined(QC_DOG_FIRST)
+.if BSP_START_LARGE_PACKET .or .defined(PLAYABLE_LARGE_VERTEX_PACKET) .or .defined(E1M1_LARGE_PACKET) .or .defined(QC_DOG_FIRST)
 GSU_PROJECTION_CACHE_GUARD_OFFSET = GSU_VERTICES_OFFSET - 8
 .elseif .defined(QC_BASIC_GAMEPLAY)
 GSU_PROJECTION_CACHE_GUARD_OFFSET = GSU_VERTICES_OFFSET - 8
@@ -923,7 +956,7 @@ GSU_BRUSH_ARBITER_SCREEN_OFFSET = GSU_FACE_PLANES_OFFSET + $03F8
 .else
 GSU_BRUSH_ARBITER_SCREEN_OFFSET = GSU_PROJECTION_CACHE_OFFSET
 .endif
-GSU_BRUSH_ARBITER_SCREEN_BYTES = BSP_BRUSH_FLY_GROUP_PROJECTED_VERTEX_MAX * GSU_BRUSH_ARBITER_SCREEN_RECORD_BYTES
+GSU_BRUSH_ARBITER_SCREEN_BYTES = BSP_BRUSH_COMPLETE_GROUP_PROJECTED_VERTEX_MAX * GSU_BRUSH_ARBITER_SCREEN_RECORD_BYTES
 ; Contested dynamic-brush rows may visit candidates near-to-far. Preserve the
 ; reference renderer's exact equal-depth authority with one metadata pointer
 ; per logical X.
@@ -938,19 +971,19 @@ GSU_BRUSH_LEAF_HEADS_OFFSET   = GSU_VERTEX_REMAP_OFFSET + BSP_WORLD_FACE_COUNT *
 GSU_BRUSH_LEAF_HEADS_BYTES    = BSP_BRUSH_LEAF_HEAD_COUNT * 2
 GSU_BRUSH_LEAF_HEADS_END      = GSU_BRUSH_LEAF_HEADS_OFFSET + GSU_BRUSH_LEAF_HEADS_BYTES
 ; Links follow the direct heads in the remap tail. Rejecting QBSF solid
-; buckets proves 393 live replay+signon fragments for fly; reserve 625 records
+; buckets proves 393 live replay+signon fragments for live; reserve 625 records
 ; so the runtime never depends on the smaller replay-only maximum.
 GSU_BRUSH_LINKS_OFFSET        = GSU_BRUSH_LEAF_HEADS_END
 ; Link word 1 packs a 9-bit one-based next index and a 7-bit unified slot.
 BSP_BRUSH_TEN_BIT_LINKS = .defined(QC_BASIC_GAMEPLAY) .or .defined(QC_NAIL_COUNT)
 GSU_BRUSH_LINK_RECORD_BYTES   = 4
 .if BSP_BRUSH_TEN_BIT_LINKS
-GSU_BRUSH_LINK_CAPACITY       = BSP_BRUSH_FLY_LINK_MAX
+GSU_BRUSH_LINK_CAPACITY       = BSP_BRUSH_COMPLETE_LINK_MAX
 .elseif .defined(QC_ARMOR_COUNT)
 ; Each extra sorted model needs four sort bytes and a two-byte visibility
 ; pointer. Keep the original head/link layout and its map-derived lower bound.
 GSU_BRUSH_LINK_CAPACITY       = 511 - (QC_ARMOR_COUNT * 6 + 3) / 4
-.assert GSU_BRUSH_LINK_CAPACITY >= BSP_BRUSH_FLY_LINK_MAX, error, "E1M1 brush link budget"
+.assert GSU_BRUSH_LINK_CAPACITY >= BSP_BRUSH_COMPLETE_LINK_MAX, error, "E1M1 brush link budget"
 .else
 GSU_BRUSH_LINK_CAPACITY       = 511
 .endif
@@ -959,7 +992,7 @@ GSU_BRUSH_LINKS_END           = GSU_BRUSH_LINKS_OFFSET + GSU_BRUSH_LINK_CAPACITY
 ; origin leaf. These tables share the selector-idle remap tail with brush links.
 GSU_ALIAS_GROUPS_OFFSET       = GSU_BRUSH_LINKS_END
 ; A live 30 Hz inspection snapshot can contain more actors than the initial
-; fly row. Reserve the complete seven-bit token domain, independent of the
+; live row. Reserve the complete seven-bit token domain, independent of the
 ; smaller maxima observed in the packaged demo-camera rows.
 .if BSP_ALIAS_LIVE_POSES
 GSU_ALIAS_MAX_STATES          = GSU_ALIAS_LIVE_COUNT
@@ -981,8 +1014,8 @@ GSU_ALIAS_MAX_STATES          = 1
 GSU_ALIAS_MAX_GROUPS          = 1
 .endif
 GSU_ALIAS_GROUP_RECORD_BYTES = 6
-.ifdef QC_BACKPACK_COUNT
-GSU_ALIAS_GROUPS_BYTES        = 0 ; Live E1M1 sort records have their own table.
+.if .defined(QC_BACKPACK_COUNT) || .defined(QC_OGRE_FIRE)
+GSU_ALIAS_GROUPS_BYTES        = 0 ; Large live rosters have their own table.
 .elseif BSP_ALIAS_LIVE_POSES
 GSU_ALIAS_GROUPS_BYTES        = GSU_ALIAS_MAX_STATES * 4 ; Sort only; no leaf groups.
 .elseif GSU_ALIAS_MAX_STATES * 4 > GSU_ALIAS_MAX_GROUPS * GSU_ALIAS_GROUP_RECORD_BYTES
@@ -1000,6 +1033,9 @@ GSU_ALIAS_GROUPS_END          = GSU_ALIAS_GROUPS_OFFSET + GSU_ALIAS_GROUPS_BYTES
 GSU_ALIAS_RENDER_SORT_OFFSET = GSU_BACKPACK_TOKEN_COUNT + 4 + 2 * GSU_ALIAS_MAX_STATES
 .elseif .defined(QC_BACKPACK_COUNT)
 GSU_ALIAS_RENDER_SORT_OFFSET  = GSU_GRUNT_POSES_OFFSET + GSU_GRUNT_POSES_BYTES
+.elseif .defined(QC_OGRE_FIRE)
+; The sort writes the final token order before the first world or brush row.
+GSU_ALIAS_RENDER_SORT_OFFSET = GSU_LIGHTMAP_ROW_STAGE_OFFSET
 .else
 GSU_ALIAS_RENDER_SORT_OFFSET  = GSU_ALIAS_GROUPS_OFFSET
 .endif
@@ -1075,7 +1111,14 @@ GSU_RECIPROCAL_OFFSET         = $BD20
 .endif
 .assert GSU_PACKET_SCREEN_BIT_MASK + 2 <= GSU_RECIPROCAL_OFFSET, error, "Packet caches overlap reciprocal table"
 .ifdef PLAYABLE_RESIDENT_WORLD
+.ifdef BSP_WORLD_SLIPGATE_FRAME_0
+GSU_RESIDENT_WORLD_STATUS  = GSU_START_SLIPGATE_TEXTURE_OFFSET + 2
+.elseif .defined(QC_BACKPACK_COUNT)
+.assert !.defined(PLAYABLE_PACKET_SCREEN_REUSE_CODE), error, "Backpack resident world borrows unused screen-cache words"
+GSU_RESIDENT_WORLD_STATUS  = GSU_PACKET_SCREEN_READY
+.else
 GSU_RESIDENT_WORLD_STATUS  = GSU_PACKET_SCREEN_BIT_MASK + 2
+.endif
 GSU_RESIDENT_WORLD_COMMAND = GSU_RESIDENT_WORLD_STATUS + 2
 GSU_RESIDENT_WORLD_MASK    = GSU_RESIDENT_WORLD_COMMAND + 2
 .ifdef PLAYABLE_RESIDENT_WORLD_SNAPSHOT
@@ -1083,8 +1126,14 @@ GSU_RESIDENT_WORLD_MASK    = GSU_RESIDENT_WORLD_COMMAND + 2
 ; snapshot borrows that word and the CPU returns it to 2 before resuming.
 RESIDENT_WORLD_SAVE = 3
 RESIDENT_WORLD_RESTORE = 4
+RESIDENT_SAVED = 4
 .endif
-.assert GSU_RESIDENT_WORLD_STATUS = $BD16, error, "Resident world state moved"
+.if .defined(QC_OGRE_FIRE) || .defined(QC_CASTLE_FLAME_BASE)
+.assert GSU_RESIDENT_WORLD_STATUS = $BD16 - $100 * .defined(QC_OGRE_FIRE) - $100 * .defined(QC_CASTLE_FLAME_BASE), error, "Resident world state moved"
+.endif
+.ifdef QC_BACKPACK_COUNT
+.assert GSU_RESIDENT_WORLD_MASK + 2 <= GSU_BACKPACK_TOKEN_COUNT, error, "Resident world overlaps backpack token count"
+.endif
 .ifdef GSU_ENTRANCE_VARIANTS_BYTES
 .assert GSU_ENTRANCE_VARIANTS_OFFSET + GSU_ENTRANCE_VARIANTS_BYTES <= GSU_RESIDENT_WORLD_STATUS, error, "Resident world overlaps entrance variants"
 .endif
@@ -1096,9 +1145,23 @@ RESIDENT_WORLD_RESTORE = 4
 ; source face, since one source face owns one unclipped contour in the packet.
 .assert !BSP_BRUSH_REMAP_SCRATCH, error, "Packet screen cache would overlap relocated brush scratch"
 GSU_PACKET_SCREEN_COORDS      = GSU_VERTEX_REMAP_OFFSET + GSU_VALID_CAPACITY * 8
-GSU_PACKET_SCREEN_FACE_BITS   = GSU_PACKET_SCREEN_COORDS + GSU_VALID_CAPACITY * 4
 GSU_PACKET_SCREEN_FACE_BITS_BYTES = (BSP_WORLD_FACE_BITSET_BYTES + 1) & $FFFE
+.if .defined(QC_OGRE_FIRE) && .defined(PLAYABLE_BASIC_PACKET_VERTICES)
+; PacketBuildFaceLookup consumes the admission sidecars before the screen
+; cache is populated. PacketBegin invalidates the cache before rewriting them.
+.if GSU_REUSE_PAINTER_FACES
+; The merge reads the painter list, so the admission bitset retires at packet finalization.
+GSU_PACKET_SCREEN_FACE_BITS   = GSU_SELECTED_FACES_OFFSET
+.assert GSU_PACKET_SCREEN_FACE_BITS_BYTES <= GSU_SELECTED_FACES_CAPACITY, error, "Screen bits exceed admission mask"
+.else
+GSU_PACKET_SCREEN_FACE_BITS   = GSU_PACKET_SIDECARS_OFFSET
+.endif
+.assert GSU_PACKET_SCREEN_COORDS + GSU_VALID_CAPACITY * 4 <= GSU_BRUSH_LEAF_HEADS_OFFSET, error, "Packet screen coordinates overlap live brush heads"
+.assert GSU_PACKET_SCREEN_FACE_BITS_BYTES <= GSU_PACKET_SIDECARS_BYTES, error, "Packet screen bits exceed retired sidecars"
+.else
+GSU_PACKET_SCREEN_FACE_BITS   = GSU_PACKET_SCREEN_COORDS + GSU_VALID_CAPACITY * 4
 .assert GSU_PACKET_SCREEN_FACE_BITS + GSU_PACKET_SCREEN_FACE_BITS_BYTES <= GSU_BRUSH_LEAF_HEADS_OFFSET, error, "Packet screen cache overlaps live brush heads"
+.endif
 .endif
 GSU_RECIPROCAL_ENTRIES        = 1024
 GSU_RECIPROCAL_BYTES          = GSU_RECIPROCAL_ENTRIES * 2
@@ -1123,19 +1186,19 @@ BSP_TEXTURE_UPLOAD_LAST_CHUNK_BYTES = GSU_TEXTURE_VISIBLE_BYTES - BSP_TEXTURE_UP
 .assert GSU_PACKET_FACE_CAPACITY * BSP_FACE_PLANE_RECORD_BYTES <= GSU_FACE_PLANES_GUARD_OFFSET - GSU_FACE_PLANES_OFFSET, error, "START face planes overlap guard"
 .endif
 .assert GSU_PACKET_FACE_CAPACITY * BSP_FACE_RECORD_BYTES <= GSU_FACES_CAPACITY, error, "Runtime face packet exceeds cartridge RAM"
-; Fly always selects packets from the full World streams; its legacy spawn
+; Live always selects packets from the full World streams; its legacy spawn
 ; preview is an offline diagnostic and is never staged into these arenas.
 .assert GSU_VALID_CAPACITY * 4 = GSU_VERTICES_CAPACITY, error, "Runtime vertex packet and validity capacities differ"
 .assert GSU_VALID_CAPACITY * 4 = GSU_PROJECTED_CAPACITY, error, "Runtime projected and validity capacities differ"
-.ifdef E1M1_FLY_LARGE_PACKET
+.ifdef E1M1_LARGE_PACKET
 ; Bank $70 holds the sky code. The live bank $71 painter stack and polygon
 ; scratch start at the sky code's upper bound.
-.assert GSU_PROJECTED_OFFSET + GSU_PROJECTED_CAPACITY <= GSU_SKY_COMPOSITOR_SCRATCH_OFFSET, error, "Fly projected packet overlaps painter scratch"
+.assert GSU_PROJECTED_OFFSET + GSU_PROJECTED_CAPACITY <= GSU_SKY_COMPOSITOR_SCRATCH_OFFSET, error, "Live projected packet overlaps painter scratch"
 .else
 .assert GSU_PROJECTED_OFFSET + GSU_PROJECTED_CAPACITY <= GSU_RASTER_SCRATCH_OFFSET, error, "Projected packet overlaps raster scratch"
 .endif
 .assert GSU_VERTEX_REMAP_OFFSET + BSP_WORLD_VERTEX_COUNT * 2 <= GSU_VALID_OFFSET, error, "World vertex remap overlaps validity"
-.assert GSU_VALID_OFFSET + GSU_VALID_CAPACITY <= GSU_BRUSH_MIXED_TOKENS_END, error, "Fly selector validity escapes retired brush-token space"
+.assert GSU_VALID_OFFSET + GSU_VALID_CAPACITY <= GSU_BRUSH_MIXED_TOKENS_END, error, "Live selector validity escapes retired brush-token space"
 .assert BSP_WORLD_FACE_BITSET_BYTES <= GSU_WORLD_VISIBILITY_CAPACITY, error, "Full-map face visibility row exceeds cartridge RAM"
 .assert BSP_TEXTURE_UPLOAD_LAST_CHUNK_BYTES > 0, error, "Texture upload tail must be non-empty"
 .assert (BSP_TEXTURE_UPLOAD_LAST_CHUNK_BYTES & 1) = 0, error, "Texture upload tail must be word aligned"
@@ -1238,8 +1301,8 @@ BSP_TEXTURE_UPLOAD_LAST_CHUNK_BYTES = GSU_TEXTURE_VISIBLE_BYTES - BSP_TEXTURE_UP
 .assert GSU_SOURCE_FACE_IDS_OFFSET + GSU_SOURCE_FACE_IDS_BYTES <= GSU_BRUSH_MIXED_TOKENS_END, error, "Source-face sidecar exceeds mixed-token arena"
 .if BSP_BRUSH_DYNAMIC_REPLAY_SUPPORTED
 .assert GSU_BRUSH_MIXED_TOKEN_CAPACITY >= 1028, error, "Brush mixed-token capacity regressed"
-.assert GSU_BRUSH_MIXED_TOKEN_CAPACITY >= GSU_PACKET_FACE_CAPACITY + BSP_BRUSH_FLY_LINK_MAX + BSP_BRUSH_FLY_LEAF_MARKER_MAX, error, "Brush mixed tokens cannot hold the proven fly snapshot and leaf markers"
-.assert GSU_BRUSH_MIXED_TOKEN_CAPACITY >= GSU_PACKET_FACE_CAPACITY + BSP_BRUSH_FLY_LINK_MAX + BSP_BRUSH_FLY_LEAF_MARKER_MAX + GSU_ALIAS_MAX_STATES, error, "Mixed tokens cannot hold the proven brush and alias maxima"
+.assert GSU_BRUSH_MIXED_TOKEN_CAPACITY >= GSU_PACKET_FACE_CAPACITY + BSP_BRUSH_COMPLETE_LINK_MAX + BSP_BRUSH_COMPLETE_LEAF_MARKER_MAX, error, "Brush mixed tokens cannot hold the proven live snapshot and leaf markers"
+.assert GSU_BRUSH_MIXED_TOKEN_CAPACITY >= GSU_PACKET_FACE_CAPACITY + BSP_BRUSH_COMPLETE_LINK_MAX + BSP_BRUSH_COMPLETE_LEAF_MARKER_MAX + GSU_ALIAS_MAX_STATES, error, "Mixed tokens cannot hold the proven brush and alias maxima"
 .assert GSU_ALIAS_MAX_STATES >= BSP_ALIAS_MAX_VISIBLE_STATES, error, "Alias states exceed live capacity"
 .assert GSU_ALIAS_MAX_GROUPS >= BSP_ALIAS_MAX_GROUPS, error, "Alias groups exceed live capacity"
 .endif
@@ -1249,7 +1312,7 @@ BSP_TEXTURE_UPLOAD_LAST_CHUNK_BYTES = GSU_TEXTURE_VISIBLE_BYTES - BSP_TEXTURE_UP
 .assert BSP_BRUSH_SOLID_FALLBACK_LEAF = 0, error, "Brush solid fallback leaf moved"
 .assert GSU_BRUSH_LEAF_HEADS_END <= GSU_VERTEX_REMAP_GUARD_OFFSET, error, "Brush leaf heads escape the phase-separated remap tail"
 .if BSP_BRUSH_DYNAMIC_REPLAY_SUPPORTED
-.assert GSU_BRUSH_LINK_CAPACITY >= BSP_BRUSH_FLY_LINK_MAX, error, "Brush links cannot hold the proven fly snapshot"
+.assert GSU_BRUSH_LINK_CAPACITY >= BSP_BRUSH_COMPLETE_LINK_MAX, error, "Brush links cannot hold the proven live snapshot"
 .endif
 .if BSP_BRUSH_TEN_BIT_LINKS
 .assert GSU_BRUSH_LINK_CAPACITY <= 1023, error, "Basic brush links exceed packed ten-bit indices"
@@ -1260,6 +1323,8 @@ BSP_TEXTURE_UPLOAD_LAST_CHUNK_BYTES = GSU_TEXTURE_VISIBLE_BYTES - BSP_TEXTURE_UP
 .assert GSU_ALIAS_GROUPS_END <= GSU_VERTEX_REMAP_GUARD_OFFSET, error, "Alias groups escape the phase-separated remap tail"
 .ifdef QC_BACKPACK_COUNT
 .assert GSU_ALIAS_RENDER_SORT_END <= GSU_TEXTURE_COLORMAP_OFFSET-2, error, "Backpack pose and sort tables consume the entire RAM reciprocal prefix"
+.elseif .defined(QC_OGRE_FIRE)
+.assert GSU_ALIAS_RENDER_SORT_END <= GSU_INDICES_OFFSET, error, "Castle sort exceeds idle row arena"
 .else
 .assert GSU_ALIAS_RENDER_SORT_END <= GSU_ALIAS_GROUPS_END, error, "Alias render sort exceeds the retired group arena"
 .endif
@@ -1272,8 +1337,8 @@ BSP_TEXTURE_UPLOAD_LAST_CHUNK_BYTES = GSU_TEXTURE_VISIBLE_BYTES - BSP_TEXTURE_UP
 .endif
 .assert GSU_FACE_PLANES_OFFSET + GSU_FACE_PLANES_CAPACITY = GSU_PROJECTION_CACHE_OFFSET, error, "Projection cache moved away from face planes"
 .assert GSU_FACE_PLANES_GUARD_OFFSET + 2 <= GSU_FACE_PLANES_OFFSET + GSU_FACE_PLANES_CAPACITY, error, "Face-plane guard escapes its packet"
-.ifdef E1M1_FLY_LARGE_PACKET
-.assert GSU_PACKET_FACE_CAPACITY * BSP_FACE_PLANE_RECORD_BYTES <= GSU_FACE_PLANES_GUARD_OFFSET - GSU_FACE_PLANES_OFFSET, error, "Fly face planes overlap guard"
+.ifdef E1M1_LARGE_PACKET
+.assert GSU_PACKET_FACE_CAPACITY * BSP_FACE_PLANE_RECORD_BYTES <= GSU_FACE_PLANES_GUARD_OFFSET - GSU_FACE_PLANES_OFFSET, error, "Live face planes overlap guard"
 .endif
 .assert GSU_PROJECTION_CACHE_OFFSET + GSU_PROJECTION_CACHE_BYTES = GSU_PROJECTION_CACHE_GUARD_OFFSET, error, "Projection cache capacity disagrees with its guard"
 .assert GSU_PROJECTION_CACHE_GUARD_OFFSET + 2 <= GSU_RAM_BANK_BYTES, error, "Projection cache exceeds cartridge RAM bank $71"
@@ -1289,16 +1354,26 @@ BSP_TEXTURE_UPLOAD_LAST_CHUNK_BYTES = GSU_TEXTURE_VISIBLE_BYTES - BSP_TEXTURE_UP
 .assert GSU_TURBULENCE_TABLE_OFFSET + GSU_TURBULENCE_TABLE_BYTES <= GSU_VERTEX_REMAP_OFFSET, error, "Turbulence table exceeds the pre-remap gap"
 .assert GSU_TEXTURE_COORD_MAP_OFFSET + GSU_TEXTURE_COORD_MAP_BYTES <= GSU_RAM_BANK_BYTES, error, "Texture coordinate map exceeds data RAM"
 .assert GSU_TEXTURE_COLORMAP_OFFSET + GSU_LIGHTMAP_COLORMAP_BYTES = GSU_RAM_BANK_BYTES, error, "Natural lightmap colormap must fill the bank tail"
-.ifdef E1M1_FLY_LARGE_PACKET
-.assert GSU_LIGHTMAP_ROW_STAGE_OFFSET + GSU_LIGHTMAP_ROW_STAGE_BYTES <= GSU_PROJECTION_CACHE_GUARD_OFFSET, error, "Fly row stage exceeds retired projection cache"
+.ifdef E1M1_LARGE_PACKET
+.assert GSU_LIGHTMAP_ROW_STAGE_OFFSET + GSU_LIGHTMAP_ROW_STAGE_BYTES <= GSU_PROJECTION_CACHE_GUARD_OFFSET, error, "Live row stage exceeds retired projection cache"
 .else
 .assert GSU_LIGHTMAP_ROW_STAGE_OFFSET + GSU_LIGHTMAP_ROW_STAGE_BYTES <= GSU_INDICES_OFFSET, error, "Lightmap row stage overlaps packet indices"
 .endif
 .if BSP_BRUSH_DYNAMIC_REPLAY_SUPPORTED
 .ifdef QC_BASIC_GAMEPLAY
+.if BSP_ALIAS_LIVE_POSES && .defined(QC_CASTLE_FLAME_BASE)
+.assert GSU_ALIAS_MAX_STATES <= 256, error, "Castle live alias states exceed unsigned byte multiply"
+.else
 .assert GSU_ALIAS_MAX_STATES <= 128, error, "Basic alias states exceed packed seven-bit indices"
+.endif
+.ifdef QC_E1M2_NAIL_COUNT
+.assert GSU_ALIAS_VISIBILITY_MASKS_END <= GSU_VERTEX_REMAP_GUARD_OFFSET, error, "Castle aliases escape the remap tail"
+.assert GSU_BRUSH_ARBITER_METADATA_OFFSET >= GSU_LIGHTMAP_ROW_STAGE_OFFSET, error, "Castle metadata overlaps persistent state"
+.assert GSU_BRUSH_ARBITER_METADATA_OFFSET + GSU_BRUSH_ARBITER_METADATA_BYTES <= GSU_INDICES_OFFSET, error, "Castle metadata overlaps packet indices"
+.else
 .assert GSU_BRUSH_ARBITER_METADATA_OFFSET >= GSU_ALIAS_VISIBILITY_MASKS_END, error, "Basic brush metadata overlaps aliases"
 .assert GSU_BRUSH_ARBITER_METADATA_OFFSET + GSU_BRUSH_ARBITER_METADATA_BYTES <= GSU_VERTEX_REMAP_GUARD_OFFSET, error, "Basic brush metadata escapes the remap tail"
+.endif
 .else
 .assert GSU_BRUSH_ROW_STAGE_RECORDS <= 72, error, "Brush row stage exceeds its proven capacity"
 .endif
@@ -1313,6 +1388,9 @@ BSP_TEXTURE_UPLOAD_LAST_CHUNK_BYTES = GSU_TEXTURE_VISIBLE_BYTES - BSP_TEXTURE_UP
 .assert GSU_BRUSH_MATERIAL_POOL_LIMIT <= GSU_BRUSH_ROW_STAGE_OFFSET, error, "Brush row stage overlaps material pool"
 .endif
 .assert GSU_BRUSH_ROW_STAGE_OFFSET + GSU_BRUSH_ROW_STAGE_BYTES <= GSU_BRUSH_LEAF_HEADS_OFFSET, error, "Brush row stage overlaps persistent leaf heads"
+.elseif .defined(QC_E1M2_NAIL_COUNT)
+.assert GSU_BRUSH_ROW_STAGE_OFFSET >= GSU_BRUSH_ARBITER_DEPTH_ROW_OFFSET + GSU_BRUSH_ARBITER_DEPTH_ROW_BYTES, error, "Castle brush rows overlap depth row"
+.assert GSU_BRUSH_ROW_STAGE_OFFSET + GSU_BRUSH_ROW_STAGE_BYTES <= GSU_SIN_OFFSET, error, "Castle brush rows overlap trigonometry tables"
 .else
 .assert GSU_BRUSH_ROW_STAGE_OFFSET + GSU_BRUSH_ROW_STAGE_BYTES <= GSU_LIGHTMAP_ROW_STAGE_OFFSET + GSU_LIGHTMAP_ROW_STAGE_BYTES, error, "Brush row stage exceeds the idle lightmap-row arena"
 .endif

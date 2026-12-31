@@ -5,6 +5,7 @@ GSU bank/address. CPU-only storage must never be admitted to a GSU pointer.
 """
 from __future__ import annotations
 
+from bisect import bisect_left
 from dataclasses import dataclass, replace
 from hashlib import sha256
 import json
@@ -65,6 +66,7 @@ class Span:
     original_offset: int
     run: int
     payload: bytes
+    archive_pvs: bool = False
 
     @property
     def key(self):
@@ -77,9 +79,14 @@ class Placement:
     size: int
     storage: str
     cpu_code: bool = False
+    pvs_origin: int | None = None
 
     @property
     def link(self):
+        # Offline brush visibility uses the original bank and address in
+        # ld65's separate segment files. Only offset selects its MSU bytes.
+        if self.pvs_origin is not None:
+            return link_address(self.pvs_origin)
         if self.storage == "msu":
             return 0x400000 + self.offset - ROM_BYTES
         if self.storage == "cpu" and not self.cpu_code:
@@ -93,6 +100,8 @@ class Placement:
     def summary(self):
         result = dict(offset=self.offset, bytes=self.size, storage=self.storage,
                       linkerAddress=self.link, cpuAddress=self.cpu)
+        if self.pvs_origin is not None:
+            result["brushPvsOrigin"] = self.pvs_origin
         if self.storage == "gsu" or self.cpu_code:
             result["gsuBank"], result["gsuAddress"] = gsu_address(self.offset)
         return result
@@ -111,27 +120,31 @@ class Allocator:
 
     def reserve(self, start, size, key):
         end = start + size
-        if size <= 0 or any(start < b and a < end for a, b, _ in self.intervals):
+        # Sorted, disjoint half-open ranges can only collide with their neighbours.
+        index = bisect_left(self.intervals, (start,))
+        if (size <= 0 or (index and self.intervals[index - 1][1] > start)
+                or (index < len(self.intervals) and self.intervals[index][0] < end)):
             raise ValueError(f"overlapping or empty ROM allocation: {key}")
-        self.intervals.append((start, end, key))
-        self.intervals.sort()
+        self.intervals.insert(index, (start, end, key))
         return start
+
+    def _gaps(self, low, high):
+        """Walk only the requested ROM range, including any reservation spanning low."""
+        index = bisect_left(self.intervals, (low,))
+        cursor = max(low, self.intervals[index - 1][1]) if index else low
+        for begin, end, _ in self.intervals[index:]:
+            if begin >= high:
+                break
+            if begin > cursor:
+                yield cursor, begin
+            cursor = end
+        if cursor < high:
+            yield cursor, high
 
     def free_windows(self, *, low, high, alignment=2, window=True, bank_bytes=HALFBANK):
         """Return aligned free (offset, size) windows inside low..high."""
-        gaps, cursor = [], low
-        for begin, end, _ in sorted(self.intervals):
-            if begin >= high:
-                break
-            if end <= cursor:
-                continue
-            if begin > cursor:
-                gaps.append((cursor, min(begin, high)))
-            cursor = max(cursor, min(end, high))
-        if cursor < high:
-            gaps.append((cursor, high))
         windows = []
-        for begin, end in gaps:
+        for begin, end in self._gaps(low, high):
             at = (begin + alignment - 1) // alignment * alignment
             while at < end:
                 stop = min(end, (at // bank_bytes + 1) * bank_bytes) if window else end
@@ -144,17 +157,7 @@ class Allocator:
 
     def capacity_diagnostic(self, *, low, high, alignment=2, window=True, bank_bytes=HALFBANK):
         """Describe real free capacity separately from a bank-window limit."""
-        gaps, cursor = [], low
-        for begin, end, _ in sorted(self.intervals):
-            if begin >= high:
-                break
-            if end <= cursor:
-                continue
-            if begin > cursor:
-                gaps.append((cursor, min(begin, high)))
-            cursor = max(cursor, min(end, high))
-        if cursor < high:
-            gaps.append((cursor, high))
+        gaps = list(self._gaps(low, high))
         windows = self.free_windows(low=low, high=high, alignment=alignment,
                                     window=window, bank_bytes=bank_bytes)
         largest = max((size for _, size in windows), default=0)
@@ -166,22 +169,16 @@ class Allocator:
         if size <= 0:
             raise ValueError("empty allocation")
         candidates = []
-        cuts = [(low, low, "begin"),
-                *((max(low, a), min(high, b), k) for a, b, k in self.intervals
-                  if a < high and b > low), (high, high, "end")]
-        cursor = low
-        for begin, end, _ in sorted(cuts):
-            if begin > cursor:
-                at = (cursor + alignment - 1) & -alignment
-                while at + size <= begin:
-                    if not window:
-                        candidates.append((begin - at - size, at))
-                        break
-                    bank_end = min(begin, ((at // bank_bytes) + 1) * bank_bytes)
-                    if at + size <= bank_end:
-                        candidates.append((bank_end - at - size, at))
-                    at = ((at // bank_bytes) + 1) * bank_bytes
-            cursor = max(cursor, end)
+        for begin, end in self._gaps(low, high):
+            at = (begin + alignment - 1) & -alignment
+            while at + size <= end:
+                if not window:
+                    candidates.append((end - at - size, at))
+                    break
+                bank_end = min(end, ((at // bank_bytes) + 1) * bank_bytes)
+                if at + size <= bank_end:
+                    candidates.append((bank_end - at - size, at))
+                at = ((at // bank_bytes) + 1) * bank_bytes
         if not candidates:
             detail = self.capacity_diagnostic(low=low, high=high, alignment=alignment,
                                               window=window, bank_bytes=bank_bytes)
@@ -229,14 +226,14 @@ def read_spans(module: int, rom: Path, debug: Path) -> list[Span]:
 CPU_PREFIXES = ("BSP_CPU_", "BSP_WALK_", "BSP_SHOT_", "BSP_QUAKEC",
                 "BSP_COLLISION_", "BSP_WORLD_MARKSURFACES", "BSP_WORLD_VISIBILITY",
                 "BSP_DEMO_", "BSP_WEAPON_TABLES", "BSP_SOUNDTRACK",
-                "SMPCODE", "FLY_VIEWPORT_DATA", "HDMA_", "BSP_LIGHTMAP_COLORMAPS",
+                "SMPCODE", "VIEWPORT_DATA", "HDMA_", "BSP_LIGHTMAP_COLORMAPS",
                 "BSP_CAMERA_ANGLES", "LIBSFX_SMP")
 CODE_NAMES = {"CODE", "RODATA", "LIBSFX", "LIBSFX_PKG", "HEADER", "VECTORS", "NULL"}
 SHARED_PREFIXES = ("BSP_DIVIDE_Q12_RECIPROCAL_", "BSP_CPU_HDMA_",
                    "HDMA_", "BSP_LIGHTMAP_COLORMAPS", "BSP_CAMERA_ANGLES")
 # QuakeC code/table operands are VM-relative; the map sound overlay is raw BRR.
-SHARED_RAW_NAMES = frozenset(("BSPDATA", "BSP_CPU_MAP_TILEMAP", "BSP_WEAPON_DATA0",
-                             "FLY_VIEWPORT_DATA", "SMPCODE", "BSP_CPU_MENU_FONT",
+SHARED_RAW_NAMES = frozenset(("BSPDATA", "BSP_DEMO_TIMING", "BSP_CPU_MAP_TILEMAP", "BSP_WEAPON_DATA0",
+                             "VIEWPORT_DATA", "SMPCODE", "BSP_CPU_MENU_FONT",
                              "BSP_QUAKEC_BYTECODE", "BSP_QUAKEC_FUNCTIONS", "BSP_CPU_MAP_SOUND",
                              "BSP_CPU_WEAPON_SOUND", "LIBSFX_SMP", STOCK_QUAKEC_PROGRAM))
 
@@ -325,6 +322,8 @@ class LevelLayout:
             raise ValueError(f"unresolved map-{module} pointer {bank:02x}:{address:04x}")
         span = candidates[0]
         placement = self.placements[span.key]
+        if placement.pvs_origin is not None:
+            return bank, address
         return gsu_address(placement.offset + old - span.original_offset)
 
     def allocate(self, *, preferred_seed=None):
@@ -379,19 +378,23 @@ class LevelLayout:
         msu_cursor = ROM_BYTES
         pending = []
         sidecar_data = []
+        smpcode_spans = []
         shared_weapon_tables = []
+        stream_smpcode = bool(getattr(self, "stream_smpcode", False))
         for span in self.spans.values():
             key, size = span.key, len(span.payload)
             if key in self.placements:
                 continue
-            if self.hardware_weapon_obj and span.name == "BSP_WEAPON_TABLES" and span.module:
+            if stream_smpcode and span.name == "SMPCODE":
+                smpcode_spans.append(span)
+            elif self.hardware_weapon_obj and span.name == "BSP_WEAPON_TABLES" and span.module:
                 shared_weapon_tables.append(span)
             elif span.name in CODE_NAMES:
                 # All CPU segment offsets within their original bank remain
                 # unchanged, including libSFX absolute/near entrypoints.
                 self.placements[key] = Placement(span.module*HALFBANK
                     + span.original_offset % HALFBANK, size, "cpu", True)
-            elif (span.name in REFERENCE_ONLY_WORLD or span.name.startswith("BSP_WORLD_PVS_")
+            elif (span.archive_pvs or span.name in REFERENCE_ONLY_WORLD or span.name.startswith("BSP_WORLD_PVS_")
                   or (span.name.startswith("BSP_WORLD_TEXCOORD_")
                       and span.module in getattr(self, "world_coordinate_modules", ()))
                   or (span.name in WORLD_LIGHTMAP_SAMPLES and
@@ -409,13 +412,28 @@ class LevelLayout:
         # Streamed sprites use explicit MSU seeks and can follow the overlays.
         for span in sidecar_data:
             msu_cursor = (msu_cursor + 15) & -16
-            self.placements[span.key] = Placement(msu_cursor, len(span.payload), "msu")
+            self.placements[span.key] = Placement(msu_cursor, len(span.payload), "msu",
+                                                  pvs_origin=span.original_offset if span.archive_pvs else None)
             msu_cursor += len(span.payload)
-        vm = self._reserve_e1m1_vm()
+        if smpcode_spans:
+            smp_shared = {}
+            for span in smpcode_spans:
+                if span.payload in smp_shared:
+                    offset = smp_shared[span.payload]
+                else:
+                    msu_cursor = (msu_cursor + 255) & -256
+                    offset = msu_cursor
+                    smp_shared[span.payload] = offset
+                    msu_cursor += len(span.payload)
+                self.placements[span.key] = Placement(offset, len(span.payload), "msu")
+        vm = self._reserve_vm("e1m1")
         packed_blend = b""
         if vm is not None:
             vm_keys, blend_offset, packed_blend = vm
             pending = [span for span in pending if span.key not in vm_keys]
+        episode_vm = self._reserve_vm("e1m2")
+        if episode_vm is not None:
+            pending = [span for span in pending if span.key not in episode_vm[0]]
         # Allocate complete classic-bank runs first. Their readers advance
         # ROMB at 32 KiB boundaries, so arbitrary tail packing is invalid.
         for module in self.modules:
@@ -496,8 +514,7 @@ class LevelLayout:
             if s.module == -1:
                 return "cpu"
             return ("classic" if s.name.startswith("BSP_SHARED_TEXEL_") and len(s.payload) > HALFBANK else
-                    "cpu" if (s.name.startswith(CPU_PREFIXES) and s.name != "BSP_DEMO_TIMING")
-                             or (self.hardware_weapon_obj and s.name == "BSP_WEAPON_DATA0") else
+                    "cpu" if s.name.startswith(CPU_PREFIXES) and s.name != "BSP_DEMO_TIMING" else
                     "classic" if (s.name.startswith(CLASSIC_PREFIXES)
                                    and "DIRECTORY" not in s.name)
                                    or s.name == "BSP_BRUSH_RUNTIME_1" else "gsu")
@@ -531,15 +548,12 @@ class LevelLayout:
                 self.presentation_offsets[span.name] = offset
             else:
                 self.placements[span.key] = Placement(offset, size, "cpu" if kind == "cpu" else "gsu")
-        # All playable maps assemble the same live weapon tables against the
-        # same weapon pixel stream. Module zero also owns the trailing flash
-        # palette. Compose independently compares every final linked byte.
+        # All OBJ modules share identical frame schedules and flash flags.
+        # Module zero also owns the trailing flash palette.
         for span in shared_weapon_tables:
             master = self.placements[0, span.name]
-            pixels = self.placements[span.module, "BSP_WEAPON_DATA0"]
-            if (len(span.payload) + 512 != master.size or
-                    pixels != self.placements[0, "BSP_WEAPON_DATA0"]):
-                raise ValueError("playable weapon tables require one shared data extent and flash palette")
+            if len(span.payload) + 512 != master.size:
+                raise ValueError("shared OBJ weapon tables require one trailing flash palette")
             self.placements[span.key] = Placement(master.offset, len(span.payload), "cpu")
         self.affine_descriptor_offsets = {
             module: self.allocator.allocate(
@@ -556,20 +570,23 @@ class LevelLayout:
             self.pickup_blend_packed = True
         return self
 
-    def _reserve_e1m1_vm(self):
-        """Keep the E1M1 interpreter, bytecode and exact packed palette together."""
+    def _reserve_vm(self, name):
+        """Fit one interpreter and its statements in a CPU bank for indexed indirect JMP."""
         from snes_tooling.quake.quake_pickup_notice import pack_pickup_blend
 
         if not self.reclaim_module_tails:
             return None
-        module = MAP_NAMES.index("e1m1")
+        module = MAP_NAMES.index(name)
         keys = ((module, "BSP_QUAKEC_BYTECODE"), (module, "BSP_QUAKEC"))
         if not all(key in self.spans for key in keys):
             return None
         bytecode, code = (self.spans[key] for key in keys)
         code_offset = (len(bytecode.payload) + 15) & -16
         blend_offset = (code_offset + len(code.payload) + 1) & -2
-        blend = pack_pickup_blend(self.pickup_blend) if getattr(self, "pickup_blend", None) else b""
+        # Only E1M1 owns the shared pickup palette tail.
+        blend = b""
+        if name == "e1m1" and getattr(self, "pickup_blend", None):
+            blend = pack_pickup_blend(self.pickup_blend)
         extent = blend_offset + len(blend)
         if extent > 0x10000:
             return None

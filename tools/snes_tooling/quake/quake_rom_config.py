@@ -17,7 +17,7 @@ from typing import Any
 from snes_tooling.quake.quake_demo import discover_demo_map
 
 
-CONFIG_NAME = "fly-start.json"
+CONFIG_NAME = "map-start.json"
 CONFIG_SCHEMA = "quake-snes-rom-build-v1"
 DEFAULT_CONFIG = Workspace.discover().root / "config/snes_quake" / CONFIG_NAME
 DEFAULT_PLAYBACK_SAMPLE_RATE_HZ = 30
@@ -181,6 +181,10 @@ def load_rom_config(config_path: Path | None = None) -> dict[str, Any]:
         raise ValueError("ROM build config must contain a JSON object")
     if value.get("schema") != CONFIG_SCHEMA:
         raise ValueError(f"ROM build config schema must be {CONFIG_SCHEMA!r}")
+    # Normalize legacy map targets for every consumer, including sprite budgets.
+    target = value.get("target")
+    if isinstance(target, dict) and target.get("mode") == "fly":
+        target["mode"] = "map"
     return value
 
 
@@ -188,15 +192,15 @@ def configured_target(config_path: Path | None = None) -> dict[str, str]:
     """Select a demo recording or an independent level, never an implicit DEM."""
     config = load_rom_config(config_path)
     target = config.get("target", {"mode": "demo"})
-    if not isinstance(target, dict) or target.get("mode") not in ("demo", "fly"):
-        raise ValueError("target mode must be 'demo' or 'fly'")
+    if not isinstance(target, dict) or target.get("mode") not in ("demo", "map"):
+        raise ValueError("target mode must be 'demo' or 'map'")
     if target["mode"] == "demo":
         if set(target) != {"mode"}:
             raise ValueError("demo target selects its map from the recording")
     else:
         entry = target.get("map")
         if (
-            set(target) - {"mode", "map", "bspSha256", "gameplay", "standaloneFly"}
+            set(target) - {"mode", "map", "bspSha256", "gameplay"}
             or not isinstance(entry, str)
             or not entry.startswith("maps/")
             or not entry.endswith(".bsp")
@@ -204,26 +208,23 @@ def configured_target(config_path: Path | None = None) -> dict[str, str]:
             or "\\" in entry
             or ":" in entry
         ):
-            raise ValueError("fly target requires a safe maps/*.bsp entry")
+            raise ValueError("map target requires a safe maps/*.bsp entry")
         if "gameplay" in target and not (
             target["gameplay"] == "basic"
             or target["gameplay"] == "start-hub" and entry == "maps/start.bsp"
             or target["gameplay"] == "e1m1-button-door"
             and entry == "maps/e1m1.bsp"
         ):
-            raise ValueError("unsupported Fly gameplay slice")
-        if "standaloneFly" in target and (target["standaloneFly"] is not True
-                or target.get("gameplay") != "e1m1-button-door"):
-            raise ValueError("standaloneFly requires the E1M1 gameplay slice")
+            raise ValueError("unsupported map gameplay slice")
         if "demo" in config:
-            raise ValueError("fly target must not configure a demo")
+            raise ValueError("map target must not configure a demo")
         digest = target.get("bspSha256")
         if "bspSha256" in target and (
             not isinstance(digest, str)
             or len(digest) != 64
             or any(c not in "0123456789abcdef" for c in digest)
         ):
-            raise ValueError("fly target bspSha256 must be a lowercase SHA-256")
+            raise ValueError("map target bspSha256 must be a lowercase SHA-256")
     return dict(target)
 
 
@@ -231,7 +232,7 @@ def configured_demo_source(config_path: Path | None = None) -> DemoSource:
     path = (config_path or DEFAULT_CONFIG).resolve()
     config = load_rom_config(path)
     if configured_target(path)["mode"] != "demo":
-        raise ValueError("Fly-only target has no demo source")
+        raise ValueError("Standalone target has no demo source")
     demo = config.get("demo")
     if not isinstance(demo, dict):
         raise ValueError("ROM build config demo must be an object")
@@ -547,7 +548,7 @@ def configured_alias_sprites(config_path: Path | None = None) -> AliasSpriteConf
     count = alias.get("halfbankCount", DEFAULT_ALIAS_HALFBANK_COUNT)
     maximum = target.max_alias_halfbank_count
     level = config.get("target", {})
-    if level.get("mode") == "fly" and level.get("map") == "maps/e1m1.bsp":
+    if level.get("mode") == "map" and level.get("map") in ("maps/e1m1.bsp", "maps/e1m2.bsp"):
         from snes_tooling.quake.quake_target_layout import alias_halfbank_limit, asset_layout
         maximum = alias_halfbank_limit(target, asset_layout(False, level["map"]).alias_halfbanks)
     if (
@@ -612,7 +613,7 @@ def resolve_demo_source(
 
 
 def configured_input_paths(config_path: Path | None = None) -> tuple[Path, ...]:
-    if configured_target(config_path)["mode"] == "fly":
+    if configured_target(config_path)["mode"] == "map":
         return (
             (config_path or DEFAULT_CONFIG).resolve(),
             MDL_BILLBOARD_CONFIG.resolve(),

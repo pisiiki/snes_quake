@@ -1,0 +1,283 @@
+; Build exact QBSF view records for the Flat brush collector and Live masks.
+; Both consume geometry and Q6 depth. Zero S/T keeps the shared ten-byte
+; record layout for clipping and projection.
+; R13 retains the ROM bank and R9 the cursor across the shared RAM helpers.
+.segment "GSU_TEXTURE_TAIL_CODE"
+
+BrushDepthViewSlotStart:
+.ifndef BRUSH_DEPTH_VIEW_CACHED
+.if .defined(PLAYABLE_FLAT_BRUSH_MATERIAL) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_E1M1_X3_WORLD_CLIP))
+        .export BrushBuildDepthView
+.endif
+BrushBuildDepthView:
+        sm      (BRUSH_VERTEX_RETURN), R11
+        lm      R3, (BRUSH_FRAGMENT_FIRST_VERTEX_LO)
+.ifdef BRUSH_SINGLE_BANK_STREAMS
+        .assert BSP_BRUSH_FRAGMENT_VERTICES_FIRST_BANK < 128, error, "Brush vertex first bank exceeds IBT range"
+        ibt     R0, #BSP_BRUSH_FRAGMENT_VERTICES_FIRST_BANK
+        romb
+        .assert BSP_BRUSH_FRAGMENT_VERTICES_ROM_ADDRESS = $8000, error, "Compact vertex ROM offset requires $8000 base"
+        from    R3
+        add     R3
+        add     R0
+        iwt     R4, #BSP_BRUSH_FRAGMENT_VERTICES_ROM_ADDRESS
+        to      R14                     ; gsu-lint: allow-r14-rom-buffer
+        or      R4
+        iwt     R9, #TEXTURE_VIEW_A
+        iwt     R8, #$0F00
+        lm      R13, (BRUSH_FRAGMENT_VERTEX_COUNT)
+        sm      (CONVEX_OUTPUT_COUNT), R13
+        GSU_ABSOLUTE_GOTO BrushDepthVertexLoopCached
+BrushDepthViewDone:
+.else
+        ; Resolve the first occurrence's bank/address once. Subsequent records
+        ; advance R14 sequentially until its exact zero wrap selects a new bank.
+        from    R3
+        hib
+  .repeat 4
+        lsr
+  .endrepeat
+        to      R1
+        lsr
+        lm      R0, (BRUSH_FRAGMENT_FIRST_VERTEX_HI)
+        and     #1
+  .repeat 3
+        add     R0
+  .endrepeat
+        add     R1
+        .assert BSP_BRUSH_FRAGMENT_VERTICES_FIRST_BANK < 128, error, "Brush vertex first bank exceeds IBT range"
+        ibt     R2, #BSP_BRUSH_FRAGMENT_VERTICES_FIRST_BANK
+        add     R2
+        move    R13, R0
+        romb
+
+        .assert BSP_BRUSH_FRAGMENT_VERTICES_ROM_ADDRESS = $8000, error, "Compact vertex ROM offset requires $8000 base"
+        from    R3
+        add     R3
+        add     R0
+        iwt     R4, #BSP_BRUSH_FRAGMENT_VERTICES_ROM_ADDRESS
+        to      R14                     ; gsu-lint: allow-r14-rom-buffer
+        or      R4
+
+        iwt     R9, #TEXTURE_VIEW_A
+        iwt     R8, #$0F00
+        lm      R10, (BRUSH_FRAGMENT_VERTEX_COUNT)
+        sm      (CONVEX_OUTPUT_COUNT), R10
+BrushDepthVertexLoop:
+        BSP_ROM_LOAD_WORD R4
+        BSP_ROM_LOAD_WORD R7
+        ; BSP_ROM_LOAD_WORD ends with INC R14, leaving Z set only at $0000.
+        bne     BrushDepthVertexAddressReady
+        nop
+        inc     R13
+        move    R0, R13
+        romb
+        iwt     R0, #BSP_BRUSH_FRAGMENT_VERTICES_ROM_ADDRESS
+        GSU_SET_ROM_BUFFER_ADDRESS R0
+BrushDepthVertexAddressReady:
+.if .defined(GSU_PLATFORM_HEIGHTS) || .defined(QC_E1M2_MOTION)
+        moves   R0, R7
+        bmi     BrushDepthResolvePlatform
+        add     R0
+        bpl     BrushDepthPlatformDone
+        nop
+BrushDepthResolvePlatform:
+        jal     BrushResolvePlatformVertex
+BrushDepthPlatformDone:
+.endif
+        ; The shared cache unpacks the words and applies exact Q2 residuals.
+        ; ClipTransformQ2Deltas returns CLIP_UP in R10 under PLAYABLE_MAP_ID, so
+        ; preserve the multi-bank countdown in CONVEX_EDGE_COUNT across the call.
+.ifdef PLAYABLE_MAP_ID
+        sm      (CONVEX_EDGE_COUNT), R10
+.endif
+        jal     ClipTransformPackedQ2Registers
+        ; Reuse the transform's resident cache for classification and the
+        ; identical ten-byte record, preserving R13/R14's stream state.
+        jal     BrushDepthClassifyStore
+.ifdef PLAYABLE_MAP_ID
+        lm      R10, (CONVEX_EDGE_COUNT)
+.endif
+        dec     R10
+        bne     BrushDepthVertexLoop
+        nop
+.endif
+.ifdef BRUSH_SINGLE_BANK_STREAMS
+        sm      (CONVEX_EDGE_COUNT), R13
+.else
+        sm      (CONVEX_EDGE_COUNT), R10
+.endif
+        from    R8
+        lob
+        sm      (TEXTURE_CLIP_OUTCODE), R0
+        from    R8
+        hib
+        sm      (TEXTURE_CLIP_AND_OUTCODE), R0
+        sm      (CONVEX_OUTPUT_CURSOR), R9
+        lm      R11, (BRUSH_VERTEX_RETURN)
+        ret
+.endif
+.if .defined(PLAYABLE_MAP_ID) && .defined(BRUSH_SINGLE_BANK_STREAMS)
+; Reuse only private state published by a preceding cached block in this
+; same invariant span. Relocated into BrushBuildDepthView's single-bank
+; padding so TurbulenceCachedSpan expands inside $3E50..$4000.
+.if (BSP_RENDER_SCALE = 2)
+  .if (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID)
+BrushCachedSpanCheckMixed:
+        iwt     R1, #T4TextureSampleMixedResident
+        cmp     R1
+        bne     BrushCachedSpanFallback
+        nop
+        GSU_ABSOLUTE_GOTO BrushCachedMixedTramp
+  .else
+BrushCachedSpanContinueOrAdmit:
+        lm      R0, (BRUSH_ARBITER_BLOCK_PROOF)
+        moves   R0, R0
+        bpl     BrushCachedSpanAdmit
+        nop
+        iwt     R0, #BrushCachedSpan
+        GSU_ABSOLUTE_GOTO BrushCachedBuildCoordinateBlockRegisters
+  .endif
+.else
+BrushCachedSpanContinueOrAdmit:
+        lm      R0, (BRUSH_ARBITER_BLOCK_PROOF)
+        moves   R0, R0
+        bpl     BrushCachedSpanAdmit
+        nop
+        iwt     R0, #BrushCachedSpan
+        GSU_ABSOLUTE_GOTO BrushCachedBuildCoordinateBlockRegisters
+.endif
+BrushCachedSpanFallback:
+        iwt     R0, #BrushArbiterSpanCoordinateCursor
+        GSU_ABSOLUTE_GOTO TextureBuildCoordinateBlockRegisters
+
+BrushCachedSpanAdmit:
+        lm      R0, (TEXTURE_RENDER_MODE)
+        dec     R0
+        bne     BrushCachedSpanFallback
+        nop
+        lm      R0, (TEXTURE_WRAP_FLAGS)
+        moves   R0, R0
+        bmi     BrushCachedSpanFallback
+        nop
+        iwt     R5, #BrushCachedRowShift3
+        lm      R0, (LIGHTMAP_BLOCK_FAST)
+        moves   R0, R0
+        bmi     BrushCachedSpanInterior
+        nop
+        bne     BrushCachedSpanFallback
+        nop
+        lm      R0, (LIGHTMAP_ROM_BANK)
+        moves   R0, R0
+        bpl     BrushCachedSpanFallback
+        nop
+        iwt     R5, #BrushCachedMissingRowShift3
+BrushCachedSpanInterior:
+.if BSP_RENDER_SCALE = 2
+  .if (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID)
+BRUSH_CACHED_NON_P2_TARGET = BrushCachedSpanCheckMixed
+  .else
+BRUSH_CACHED_NON_P2_TARGET = BrushCachedSpanFallback
+  .endif
+.else
+BRUSH_CACHED_NON_P2_TARGET = BrushCachedSpanFallback
+.endif
+        lm      R0, (TEXTURE_SAMPLE_ROUTINE)
+        iwt     R1, #TextureSampleAbsolutePowerOfTwoSingleBankRegisters
+        cmp     R1
+        bne     BRUSH_CACHED_NON_P2_TARGET
+        nop
+        lm      R0, (BRUSH_ARBITER_DEPTH_ROUTINE)
+        iwt     R2, #BrushCachedDepthConstant
+        iwt     R1, #BrushArbiterDepthConstant
+        cmp     R1
+        beq     BrushCachedSpanDepthSelected
+        nop
+        iwt     R2, #BrushCachedDepthBuffered
+        iwt     R1, #BrushArbiterDepthBuffered
+        cmp     R1
+        beq     BrushCachedSpanDepthSelected
+        nop
+        iwt     R2, #BrushCachedDepthUnitRise
+        iwt     R1, #BrushArbiterDepthUnitRise
+        cmp     R1
+        bne     BrushCachedSpanFallback
+        nop
+BrushCachedSpanDepthSelected:
+        lm      R1, (TEXTURE_STEP_SHADE_Q8)
+        iwt     R3, #TextureSamplePowerOfTwoRowShift3
+        with    R1
+        sub     R3
+        from    R1
+        and     #1
+        bne     BrushCachedSpanFallback
+        nop
+        from    R1
+        sub     #7
+        bcs     BrushCachedSpanFallback
+        nop
+        with    R1
+        add     R5
+BrushCachedSpanPublish:
+        sm      (BRUSH_ARBITER_CACHED_ROW_SHIFT), R1
+        sm      (BRUSH_ARBITER_CACHED_DEPTH), R2
+        iwt     R0, #BrushCachedSpan
+.if BSP_RENDER_SCALE = 2
+        GSU_ABSOLUTE_GOTO BrushCachedPrimeCoordinateBlock
+.else
+        GSU_ABSOLUTE_GOTO BrushCachedBuildCoordinateBlockRegisters
+.endif
+.endif
+.if .defined(OCCLUSION_MASK_RAM_BRUSH_SCAN) || .defined(BRUSH_DEPTH_VIEW_CACHED)
+; Bank-$70 brush-link scanner invoked once per alias from ROM2 BrushMaskLink.
+; Setup stays uncached (cheaper than filling 2 single-use lines) and dispatches
+; the hot scan to the 1-line cached BrushMaskRunLoopPos at $709C00..$709C0E.
+; On X2, hoist loop-invariant OCCLUSION_MASK_DEPTH sign out of the inner scan loop.
+BrushMaskRunAllLinks:
+        lm      R0, (BRUSH_LINK_COUNT)
+        to      R12
+        sub     R5
+        beq     BrushMaskRunDone
+        nop
+        from    R5
+        add     R5
+        add     R0
+        iwt     R7, #BRUSH_LINKS
+        with    R7
+        add     R0
+        ibt     R4, #4
+  .if .defined(OCCLUSION_MASK_RAM_BRUSH_SCAN) && (BSP_RENDER_SCALE = 2)
+        lm      R3, (OCCLUSION_MASK_DEPTH)
+        moves   R3, R3
+        bmi     BrushMaskRunNegCold
+        nop
+  .endif
+        iwt     R13, #BrushMaskRunLoopPosBody
+        GSU_ABSOLUTE_GOTO BrushMaskRunLoopPos
+  .if .defined(OCCLUSION_MASK_RAM_BRUSH_SCAN) && (BSP_RENDER_SCALE = 2)
+BrushMaskRunNegCold:
+        ; Negative OCCLUSION_MASK_DEPTH admits tags 00/01/10 and skips only tag 11 ($C000+).
+        iwt     R2, #$4000
+        iwt     R13, #@NegLoop
+@NegLoop:
+        movew   R1, (R7)
+        from    R1
+        add     R2
+        bcc     BrushMaskRunAdmitJump
+        nop
+        with    R7
+        add     R4
+        loop
+        inc     R5
+  .endif
+BrushMaskRunDone:
+        GSU_ABSOLUTE_GOTO BrushMaskRunDoneLocal
+  .if .defined(OCCLUSION_MASK_RAM_BRUSH_SCAN) && (BSP_RENDER_SCALE = 2)
+BrushMaskRunAdmitJump:
+        GSU_ABSOLUTE_GOTO BrushMaskRunAdmitLocal
+  .endif
+.endif
+        ; Preserve the following tail-overlay PCs and segment size.
+        .res $D0 - (* - BrushDepthViewSlotStart)
+
+.assert * - AliasInitializeAxis <= GSU_TEXTURE_TAIL_CODE_CAPACITY, error, "Live brush depth view exceeds the texture-tail overlay"

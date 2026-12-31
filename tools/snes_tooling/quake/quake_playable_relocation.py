@@ -17,12 +17,14 @@ from dataclasses import dataclass
 from copy import deepcopy
 import hashlib
 import json
+from math import isqrt
 from pathlib import Path
 import re
 import struct
 import time
 from typing import Callable, Mapping
 
+from snes_tooling.quake.quake_include_scalars import integer_definitions
 from snes_tooling.quake.quake_playable_world_coordinates import (
     AFFINE_MODE_MASK, AFFINE_VARIANT_BIT, WORLD_FACE,
 )
@@ -33,12 +35,18 @@ TEXTURE = struct.Struct('<BHHHB')
 LIGHTMAP = struct.Struct('<BHBBbb')
 WORLD_PVS = struct.Struct('<HHHBB')
 WORLD_NODE = struct.Struct('<HhhHH')
+COMPACT_NODE = struct.Struct('<HHhh')
+DENSE_PLANE_FORMAT = 'first-face-ordinary-planes-v1'
 WORLD_PLANE = struct.Struct('<bbbh')
 POSITIVE_AXES = {(64, 0, 0): 1, (0, 64, 0): 2, (0, 0, 64): 3}
 WORLD_NODES_FILE = 'QuakeBSPWorldNodes.bin'
 WORLD_PLANES_FILE = 'QuakeBSPWorldPlanes.bin'
 WORLD_FACE_PLANES_FILE = 'QuakeBSPWorldFacePlanes.bin'
 AXIAL_FACE_TAG_MASK = 0x1c
+AXIAL_BOUND_MAPS = ('start', 'e1m1', 'e1m2')
+AXIAL_BOUND_FORMAT = 'xy-q0-radius-q5-v1'
+COMPACT_FACE_PLANE_MAPS = ('e1m3', 'e1m4')
+COMPACT_FACE_PLANE_FORMAT = 'axial-distance-relative-v1'
 AXIAL_FACE_TAGS = {
     (32, 0, 0): 1, (0, 32, 0): 2, (0, 0, 32): 3,
     (-32, 0, 0): 4, (0, -32, 0): 5, (0, 0, -32): 6,
@@ -138,6 +146,143 @@ def restore_axial_node_planes(nodes: bytes, planes: bytes) -> bytes:
             plane, count = original_plane, count & 31
         unpacked.extend(WORLD_NODE.pack(plane, front, back, first, count))
     return bytes(unpacked)
+
+
+def dense_node_planes(nodes: bytes, planes: bytes) -> tuple[bytes, bytes]:
+    """The axial tag already encodes its plane. Only ordinary nodes need a lookup."""
+    tagged = inline_axial_node_planes(nodes, planes)
+    records = tuple(WORLD_PLANE.iter_unpack(planes))
+    ordinary = {}
+    output = bytearray()
+    end = 0
+    for plane, front, back, first, count in WORLD_NODE.iter_unpack(tagged):
+        if first != end:
+            raise ValueError("non-contiguous node face ranges")
+        end = first + (count & 31 if plane >> 14 else count)
+        if not plane >> 14:
+            plane = ordinary.setdefault(records[plane], len(ordinary))
+        output.extend(COMPACT_NODE.pack(first, plane, front, back))
+    output.extend(struct.pack('<H', end))
+    return bytes(output), b"".join(WORLD_PLANE.pack(*row) for row in ordinary)
+
+
+def restore_dense_node_planes(nodes: bytes, planes: bytes) -> tuple[bytes, bytes]:
+    """Rebuild the source plane prefix in node order, keeping the archived tail separate."""
+    ordinary = tuple(WORLD_PLANE.iter_unpack(planes))
+    normals = {tag: normal for normal, tag in POSITIVE_AXES.items()}
+    original = {}
+    output = bytearray()
+    if len(nodes) < 2 or (len(nodes) - 2) % COMPACT_NODE.size:
+        raise ValueError("invalid compact node extent")
+    for pos in range(0, len(nodes) - 2, COMPACT_NODE.size):
+        first, plane, front, back = COMPACT_NODE.unpack_from(nodes, pos)
+        end, = struct.unpack_from('<H', nodes, pos + COMPACT_NODE.size)
+        if end < first:
+            raise ValueError("reversed compact node range")
+        axis = plane >> 14
+        if axis:
+            row = (*normals[axis], ((plane & 0x3fff) ^ 0x2000) - 0x2000)
+        else:
+            if plane >= len(ordinary):
+                raise ValueError("ordinary node plane index out of range")
+            row = ordinary[plane]
+        index = original.setdefault(row, len(original))
+        output.extend(WORLD_NODE.pack(index, front, back, first, end - first))
+    prefix = b"".join(WORLD_PLANE.pack(*row) for row in original)
+    if dense_node_planes(output, prefix) != (nodes, planes):
+        raise ValueError("noncanonical ordinary node planes")
+    return bytes(output), prefix
+
+
+def compact_face_planes(faces: bytes, planes: bytes) -> bytes:
+    """Store axial distances inline and relative offsets to shared planes otherwise."""
+    packed = bytearray(2 * (len(faces) // WORLD_FACE.size))
+    offsets = {}
+    for i, (face, plane) in enumerate(zip(
+            WORLD_FACE.iter_unpack(faces), WORLD_PLANE.iter_unpack(planes), strict=True)):
+        tag = (face[-1] & AXIAL_FACE_TAG_MASK) >> 2
+        if tag:
+            if AXIAL_FACE_TAGS.get(plane[:3]) != tag:
+                raise ValueError("compact face plane disagrees with axial tag")
+            struct.pack_into('<h', packed, 2 * i, plane[-1])
+        else:
+            if plane not in offsets:
+                offsets[plane] = len(packed)
+                packed.extend(WORLD_PLANE.pack(*plane))
+            struct.pack_into('<H', packed, 2 * i, offsets[plane] - 2 * i)
+    if len(packed) > 0x8000:
+        raise ValueError("compact face planes exceed one ROM bank")
+    return bytes(packed)
+
+
+def restore_compact_face_planes(faces: bytes, packed: bytes) -> bytes:
+    directory = 2 * (len(faces) // WORLD_FACE.size)
+    if len(packed) < directory:
+        raise ValueError("truncated compact face plane directory")
+    normals = {tag: normal for normal, tag in AXIAL_FACE_TAGS.items()}
+    planes = bytearray()
+    for i, face in enumerate(WORLD_FACE.iter_unpack(faces)):
+        tag = (face[-1] & AXIAL_FACE_TAG_MASK) >> 2
+        if tag:
+            if tag not in normals:
+                raise ValueError("invalid compact face plane tag")
+            distance, = struct.unpack_from('<h', packed, 2 * i)
+            planes.extend(WORLD_PLANE.pack(*normals[tag], distance))
+        else:
+            offset, = struct.unpack_from('<H', packed, 2 * i)
+            start = 2 * i + offset
+            end = start + WORLD_PLANE.size
+            if start < directory or end > len(packed) or (start - directory) % WORLD_PLANE.size:
+                raise ValueError("invalid compact face plane offset")
+            planes.extend(packed[start:end])
+    if compact_face_planes(faces, planes) != packed:
+        raise ValueError("noncanonical compact face planes")
+    return bytes(planes)
+
+
+def _axial_bound(points):
+    """Bound the yaw dot plus the vertical term for shallow pitches."""
+    x = min(127, (min(p[0] for p in points) + max(p[0] for p in points) + 4) // 8)
+    y = min(127, (min(p[1] for p in points) + max(p[1] for p in points) + 4) // 8)
+    # The Q6 yaw vector has norm <= 65. At cp>=60 and |sp|<=22,
+    # |64*sp/cp| <= 24. Round each upper bound outwards in Q2 space.
+    def upper(vx, vy, vz):
+        square = 65**2 * ((vx - 4*x)**2 + (vy - 4*y)**2)
+        return isqrt(square - 1) + 1 + 24*abs(vz) if square else 24*abs(vz)
+
+    radius = (max(upper(*v) for v in points) + 127) // 128
+    # The ROM uses signed byte MULT and a signed word compare. Its camera
+    # threshold has magnitude <= 128*(64+64+22+2)+114 = 19570.
+    if radius > 127 or 64*(abs(x)+abs(y)) + 32*radius > 32767 - 19570:
+        raise ValueError('axial face exceeds signed camera bound')
+    return struct.pack('<bbB', x, y, radius)
+
+
+def axial_face_bounds(faces, planes, vertices, indices, *, count_mask, restore=False):
+    """Replace redundant axial normals with checked bounds, or recover the original planes."""
+    normals = {tag: normal for normal, tag in AXIAL_FACE_TAGS.items()}
+    coords = [(4*x + (r & 3), 4*y + ((r >> 2) & 3), 4*z + ((r >> 4) & 3))
+              for x, y, z, r in struct.iter_unpack('<bbbB', vertices)]
+    ids = [i for i, in struct.iter_unpack('<H', indices)]
+    result = bytearray(planes)
+    for i, (face, plane) in enumerate(zip(WORLD_FACE.iter_unpack(faces), WORLD_PLANE.iter_unpack(planes), strict=True)):
+        first, count, _, _, flags = face
+        tag = (flags & AXIAL_FACE_TAG_MASK) >> 2
+        if not tag:
+            continue
+        count &= count_mask
+        if tag not in normals or count < 3 or flags & 3 or first + count > len(ids):
+            raise ValueError('invalid axial face or index range')
+        selected = ids[first:first + count]
+        if max(selected) >= len(coords):
+            raise ValueError('axial face vertex out of range')
+        bound = _axial_bound([coords[j] for j in selected])
+        normal = struct.pack('<bbb', *normals[tag])
+        start = i * WORLD_PLANE.size
+        if planes[start:start + 3] != (bound if restore else normal):
+            raise ValueError('axial face normal or bound differs from geometry')
+        result[start:start + 3] = normal if restore else bound
+    return bytes(result)
 
 
 def _axial_face_flags(faces: bytes, planes: bytes, *, restore: bool, mode_mask: int,
@@ -241,17 +386,6 @@ def relocate_brush_pvs(payload: bytes, mapper: GsuMapper) -> bytes:
         for new_bank, new_address in (mapped(mapper, bank, address),))
 
 
-def integer_definitions(text: str) -> dict[str, int]:
-    """Read generated scalar assignments; expressions are not evaluated."""
-    result = {}
-    for match in re.finditer(r'^[ \t]*([A-Za-z_][A-Za-z_0-9]*)[ \t]*=[ \t]*(\$[0-9A-Fa-f]+|[0-9]+)[ \t]*(?:;[^\r\n]*)?\r?$', text, re.M):
-        name, literal = match.groups()
-        if name in result:
-            raise ValueError(f'duplicate generated include scalar: {name}')
-        result[name] = int(literal[1:], 16) if literal.startswith('$') else int(literal)
-    return result
-
-
 def patch_include_values(text: str, values: Mapping[str, int], *, append=False) -> str:
     """Replace only explicitly named integer definitions, preserving newlines."""
     newline = '\r\n' if '\r\n' in text else '\n'
@@ -278,7 +412,8 @@ def patch_include_values(text: str, values: Mapping[str, int], *, append=False) 
 
 def pointer_include_patches(text: str, mapper: GsuMapper, cpu_mapper: CpuMapper = _cpu_identity,
                             *, extra_pairs=(), extra_bank_only=(), stream_world_visibility=False,
-                            stream_world_coordinates=False, world_lightmap_unpack_bank=None) -> dict[str, int]:
+                            stream_world_coordinates=False, world_lightmap_unpack_bank=None,
+                            omit_world_shading=False) -> dict[str, int]:
     """Explicit generated-include ABI; no broad suffix or byte-pattern scan."""
     source = integer_definitions(text)
     pairs = (
@@ -294,7 +429,7 @@ def pointer_include_patches(text: str, mapper: GsuMapper, cpu_mapper: CpuMapper 
         ('BSP_ALIAS_ROW_DIRECTORY_BANK', 'BSP_ALIAS_ROW_DIRECTORY_ADDRESS'),
         ('BSP_ALIAS_SPRITE_DIRECTORY_BANK', 'BSP_ALIAS_SPRITE_DIRECTORY_ADDRESS'),
         ('BSP_ALIAS_STATIC_STATES_BANK', 'BSP_ALIAS_STATIC_STATES_ADDRESS'),
-        ('BSP_ALIAS_FLY_FACING_BANK', 'BSP_ALIAS_FLY_FACING_ADDRESS'),
+        ('BSP_ALIAS_FACING_BANK', 'BSP_ALIAS_FACING_ADDRESS'),
         *extra_pairs,
     )
     bank_only = (
@@ -330,6 +465,8 @@ def pointer_include_patches(text: str, mapper: GsuMapper, cpu_mapper: CpuMapper 
         if stream_world_visibility and name == "BSP_WORLD_PVS_FIRST_GSU_ROM_BANK":
             continue
         if stream_world_coordinates and name == "BSP_WORLD_TEXTURE_COORD_FIRST_GSU_ROM_BANK":
+            continue
+        if omit_world_shading and name == "BSP_WORLD_SHADING_GSU_ROM_BANK":
             continue
         if world_lightmap_unpack_bank is not None:
             if name == "BSP_WORLD_LIGHTMAP_FIRST_GSU_ROM_BANK":
@@ -460,6 +597,8 @@ def _brush(files: _Files, mapper: GsuMapper):
             _rewrite_span(files, bank_files, bank, address, size, relocate_lightmaps(payload, mapper))
         new_bank, new_address = mapped(mapper, bank, address)
         records.append((pos, BRUSH_SECTION.pack(name_bytes, new_bank, new_address, size, record_bytes, count)))
+        if name == "FLYSTATE":
+            name = "COMPLETE_STATE"
         extra_pairs.append((f'BSP_BRUSH_{name}_BANK', f'BSP_BRUSH_{name}_ADDRESS'))
     output = bytearray(files.get(first_name))
     for pos, record in records:
@@ -561,7 +700,7 @@ def relocate_data(directory: Path, mapper: GsuMapper = _identity,
                   cpu_mapper: CpuMapper = _cpu_identity, *, metadata_outputs=False,
                   alias_pixel_mapper=None, stream_world_visibility=False,
                   stream_world_coordinates=False, world_lightmap_unpack_bank=None,
-                  skip_world_lightmap_relocation=False) -> RelocationResult:
+                  skip_world_lightmap_relocation=False, omit_world_shading=False) -> RelocationResult:
     """Return changed derived files without mutating Data or its receipts.
 
     Metadata outputs are opt-in: relocated JSON uses a new top-level marker and
@@ -592,7 +731,8 @@ def relocate_data(directory: Path, mapper: GsuMapper = _identity,
             patch = pointer_include_patches(text, mapper, cpu_mapper, extra_pairs=extra_pairs,
                                             stream_world_visibility=stream_world_visibility,
                                             stream_world_coordinates=stream_world_coordinates,
-                                            world_lightmap_unpack_bank=world_lightmap_unpack_bank)
+                                            world_lightmap_unpack_bank=world_lightmap_unpack_bank,
+                                            omit_world_shading=omit_world_shading)
             files.put(name, patch_include_values(text, patch).encode('utf-8'))
             patches[name] = patch
     if files.exists('QuakeBSPAliasAssets.s'):

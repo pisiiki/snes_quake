@@ -38,7 +38,11 @@ InitVideo:
         VRAM_memcpy VRAM_TEXTURE_TILES_A, StagedFrame0, BSP_VIEW_STAGE_BYTES
         VRAM_memcpy VRAM_TEXTURE_TILES_B, StagedFrame0, BSP_VIEW_STAGE_BYTES
 .if BSP_RENDER_SCALE = 3
-        VRAM_memcpy VRAM_FLY3_TILEMAP, BSP_CPU_CODE_ADDRESS(Fly3Tilemap), $0800
+  .if .defined(PLAYABLE_MAP_ID) && .defined(PLAYABLE_WEAPON_OBJ)
+        jsl     BuildPlayableX3Tilemap
+  .else
+        VRAM_memcpy VRAM_X3_TILEMAP, BSP_CPU_CODE_ADDRESS(X3Tilemap), $0800
+  .endif
         lda     #BSP_UPLOAD_FORMAT_TEXTURE_X3
 .else
         lda     #BSP_UPLOAD_FORMAT_TEXTURE
@@ -53,9 +57,13 @@ InitVideo:
         jsr     WeaponObjBoot
   .endif
 .endif
+.ifdef RUNTIME_MENU_FONT_MSU_SEEK
+        jsl     RuntimeMenuFontLoadMsu
+.else
         VRAM_memcpy VRAM_RUNTIME_MENU_TILES, RuntimeMenuFont, RUNTIME_MENU_FONT_BYTES
-.ifdef PLAYABLE_MAP_ID
+  .ifdef PLAYABLE_MAP_ID
         VRAM_memcpy VRAM_RUNTIME_MENU_HIGHLIGHT, RuntimeMenuHighlightFont, RuntimeMenuHighlightFontBytes
+  .endif
 .endif
         ; OBJ palette 7 shares the texture-palette tail. Flat presentation
         ; deliberately leaves the tail untouched.
@@ -89,7 +97,7 @@ InitVideo:
 .if BSP_RENDER_SCALE = 3
         lda     #bg12nba(VRAM_TEXTURE_TILES_A, 0)
         sta     BG12NBA
-        jsr     SetFly3MosaicDisplay
+        jsr     SetX3MosaicDisplay
         lda     #tm(ON, OFF, OFF, OFF, OFF)
         sta     TM
 .ifdef PLAYABLE_WEAPON_OBJ

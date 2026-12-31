@@ -95,9 +95,24 @@ WalkPointSolidFallback:
         bcc     :+
         jmp     WalkPointSolidOutside
 :
+.elseif .defined(PLAYABLE_E1M2_WALK_CLEAR_GRID)
+        jsl     ::WalkCompiled::PointClear
+        bcc     :+
+        jmp     WalkPointSolidOutside
+:
 .endif
 .if !.defined(QC_BASIC_GAMEPLAY)
         stz     a:w_entrance_probe_owner
+.endif
+.ifdef ::PLAYABLE_E1M2_INDEXED_MOVERS
+        QC_YIELD_COORDINATE_STREAM
+        ; Impact backoff has finished the segment trace. Reuse its scratch
+        ; for the point in reverse signed order throughout this descent.
+        .repeat 3, Axis
+        lda     a:w_result+2*Axis
+        eor     #$7fff
+        sta     z:w_biased_from_dp+2*Axis
+        .endrepeat
 .endif
         ldx     #WALK_TRACE_ROOT
 .if .defined(WALK_EXPLOBOX_ROOT) .and !.defined(POINT_SHOT)
@@ -115,6 +130,53 @@ WalkPointSolidVisit:
         bpl     WalkPointSolidPositive
         jmp     WalkPointSolidTerminal
 WalkPointSolidPositive:
+.ifdef ::PLAYABLE_E1M2_INDEXED_MOVERS
+        .assert WALK_REGISTER_TRACE && !WALK_CHECK_AXIAL_OWNER, error, "Indexed Q4 point layout"
+        .assert qc_e1m2_threshold_q4 >= $8200, lderror, "Q4 cache page underflow"
+        ; Static nodes are ordered X, Z, Y. Only the cold prefix has
+        ; oblique planes or live mover thresholds.
+        cpx     #WALK_TRACE_E1M2_COLD_END
+        bcc     @Cold
+        lda     f:WalkHullData+6,x
+        cpx     #WALK_TRACE_E1M2_X_END
+        bcc     @X
+        cpx     #WALK_TRACE_E1M2_Z_END
+        bcc     @Z
+        bra     @Y
+@Cold:
+        lda     f:WalkHullData,x
+        bpl     @PointOblique
+        and     #$fbff                  ; Group skip applies only to sweeps.
+        tay
+        cmp     #$8200
+        bcs     @MoverZ
+        cmp     #$8100
+        bcc     @MoverX
+        lda     a:qc_e1m2_threshold_q4-$8100,y
+@Y:
+        cmp     z:w_biased_from_dp+2
+        bra     @Choose
+@MoverX:
+        lda     a:qc_e1m2_threshold_q4-$8000,y
+@X:
+        cmp     z:w_biased_from_dp
+        bra     @Choose
+@MoverZ:
+        lda     a:qc_e1m2_threshold_q4-$8200,y
+@Z:
+        cmp     z:w_biased_from_dp+4
+@Choose:
+        bcs     @PointFront             ; Equality belongs to the front child.
+        lda     f:WalkHullData+4,x
+        tax
+        bpl     WalkPointSolidPositive
+        jmp     WalkPointSolidTerminal
+@PointFront:
+        lda     f:WalkHullData+2,x
+        tax
+        bpl     WalkPointSolidPositive
+        jmp     WalkPointSolidTerminal
+.else
 .if !.defined(QC_BASIC_GAMEPLAY)
         lda     a:w_entrance_probe_owner
         beq     @Unbounded
@@ -154,13 +216,13 @@ WalkPointSolidPositive:
         bne     @LoadPlane
   .endif
         cmp     #$6000
-  .if WALK_LAZY_STATIC_OBLIQUE .and .defined(PLAYABLE_LARGE_DISTANCE_CACHE)
+  .if WALK_LAZY_STATIC_OBLIQUE .and (.defined(PLAYABLE_LARGE_DISTANCE_CACHE) .or .defined(PLAYABLE_E1M2_OBLIQUE_OPT))
         bcc     @PointOblique
   .else
         bcc     @LoadPlane
   .endif
-        cmp     #$c000
   .ifdef WALK_TRACE_EXIT_GUARD
+        cmp     #$c000
         bcc     :+
         cmp     #WALK_TRACE_EXIT_GUARD
         beq     @ExitTail
@@ -168,6 +230,7 @@ WalkPointSolidPositive:
         bra     @LoadPlane
 :
   .else
+        cmp     #$c000
     .ifdef QC_E1M2_GROUP_COUNT
         bcc     :+
         cmp     #$e000
@@ -222,7 +285,10 @@ WalkPointSolidPositive:
         ldy     #2
         bra     @StaticAxial
   .endif
-  .if WALK_LAZY_STATIC_OBLIQUE .and .defined(PLAYABLE_LARGE_DISTANCE_CACHE)
+.endif
+.endif
+.if WALK_REGISTER_TRACE
+  .if WALK_LAZY_STATIC_OBLIQUE .and (.defined(PLAYABLE_LARGE_DISTANCE_CACHE) .or .defined(PLAYABLE_E1M2_OBLIQUE_OPT))
 @PointOblique:
         bit     #6
         bne     @LoadPlane

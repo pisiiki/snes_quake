@@ -28,6 +28,14 @@ LightmapDifferenceLowerEntry:
 LightmapDifferenceHorizontalDone:
         bra     LightmapSampleHorizontalInterpolated
         with    R5
+.if .defined(PLAYABLE_MAP_ID) && ((BSP_RENDER_SCALE = 2) || (BSP_RENDER_SCALE = 3))
+T4MixedResidentBilinearSpanLoop:
+        move    R8, R5
+        move    R3, R5
+        move    R9, R6
+        iwt     R11, #T4MixedResidentBilinearTail
+        GSU_ABSOLUTE_GOTO T4TextureSampleMixedResident
+.endif
         .res $28 - (* - LightmapSampleLowerReady), $01
 LightmapSampleHorizontalZero:
         move    R4, R8

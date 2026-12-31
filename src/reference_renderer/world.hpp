@@ -332,7 +332,28 @@ struct MipTexture
     std::vector<std::uint8_t> level_zero;
     bool present{};
     bool turbulent{};
+    // Shared by the source world, packed materials and per-frame brush copies.
+    using LowerLevels = std::array<std::vector<std::uint8_t>, 3>;
+    std::shared_ptr<const LowerLevels> lower_levels{};
+
+    unsigned sampled_level(unsigned level) const
+    {
+        return level && lower_levels && !lower_levels->at(level - 1).empty() ? level : 0;
+    }
+
+    // Wrap in the original texture domain first, including for non-power-of-two axes.
+    std::uint8_t sample(std::size_t u, std::size_t v, unsigned level) const
+    {
+        if (sampled_level(level))
+        {
+            const auto& pixels = lower_levels->at(level - 1);
+            return pixels.at((v >> level) * (width >> level) + (u >> level));
+        }
+        return level_zero.at(v * width + u);
+    }
 };
+
+std::vector<MipTexture> parse_mip_textures(std::span<const std::uint8_t> bytes);
 
 struct TextureInfo
 {

@@ -58,6 +58,75 @@ SuperShotgunTouch:
 .endif
 ; The muzzle samples have the same Quake channel, so they cannot overlap.
 ; A swap keeps the other seven DSP voices and their BRR addresses untouched.
+.ifdef PLAYABLE_WEAPON_SOUND_SEEK
+.pushseg
+.segment "BSP_CPU_WALK_RUN"
+.if .defined(PLAYABLE_MAP_ID) && .defined(QC_E1M1_TELEPORT)
+SuperShotgunLoadSample:
+        RW_assume a16i16
+        cmp     f:super_shotgun_sample
+        bne     :+
+        rtl
+:       sta     f:super_shotgun_sample
+        jml     IndustrialLoadWeaponBulk
+.else
+SuperShotgunLoadSample:
+        RW_assume a16i16
+        cmp     f:super_shotgun_sample
+        bne     :+
+        rtl
+:       sta     f:super_shotgun_sample
+        phx
+        phb
+        RW_push set:a8i16
+        lda     #0
+        pha
+        plb
+        RW      a16
+        lda     f:super_shotgun_sample
+        beq     @SeekNail
+        lda     #.loword(PLAYABLE_WEAPON_SOUND_SEEK + 2 * QC_WEAPON_AUDIO_BYTES)
+        sta     playable_archive_seek
+        lda     #.hiword(PLAYABLE_WEAPON_SOUND_SEEK + 2 * QC_WEAPON_AUDIO_BYTES)
+        bra     @SeekReady
+@SeekNail:
+        lda     #.loword(PLAYABLE_WEAPON_SOUND_SEEK + 2 * QC_NAIL_AUDIO_OFFSET_0)
+        sta     playable_archive_seek
+        lda     #.hiword(PLAYABLE_WEAPON_SOUND_SEEK + 2 * QC_NAIL_AUDIO_OFFSET_0)
+@SeekReady:
+        sta     playable_archive_seek+2
+        jsl     PlayableSeekExclusiveLong
+        RW      a8
+        lda     f:shotgun_sound_token
+:       cmp     f:SMPIO3
+        bne     :-
+        lda     #GAMEPLAY_STREAM_WEAPON
+        sta     f:SMPIO2
+        jsr     @Handshake
+        ldx     #QC_WEAPON_SLOT_BYTES
+@Byte:  lda     f:$002001
+        sta     f:SMPIO2
+        lda     f:$002001               ; Discard paired archive byte.
+        jsr     @Handshake
+        dex
+        bne     @Byte
+        stz     playable_archive_busy
+        RW_pull
+        plb
+        plx
+        rtl
+@Handshake:
+        RW_assume a8i16
+        lda     f:shotgun_sound_token
+        inc
+        sta     f:shotgun_sound_token
+        sta     f:SMPIO3
+:       cmp     f:SMPIO3
+        bne     :-
+        rts
+.endif
+.popseg
+.else
         ssg_sample_address = BSP_CPU_CODE_ADDRESS(SuperShotgunSample)
         nail_sample_address = BSP_CPU_CODE_ADDRESS(QuakeWeaponAudio)+QC_NAIL_AUDIO_OFFSET_0
 SuperShotgunLoadSample:
@@ -102,11 +171,16 @@ SuperShotgunLoadSample:
 :       cmp     f:SMPIO3
         bne     :-
         rts
+.endif
 
 .ifdef QC_SSG_ROW
 SuperShotgunStage:
         RW_assume a16i16
+.ifdef QC_E1M2_NAIL_COUNT
+        ssg_base = GSU_SSG_SLOT*GSU_GRUNT_POSE_BYTES
+.else
         ssg_base = (GSU_BACKPACK_FIRST-1)*GSU_GRUNT_POSE_BYTES
+.endif
         lda     f:QuakeCSuperShotgunVisible
         beq     :+
         lda     a:.loword(armor_yaw)

@@ -16,6 +16,13 @@ TryCommitMetadataUpload:
         RW_assume a8i16
         lda     upload_metadata_only
         beq     @Pixels
+.ifdef PANEL_CHR_SEEK
+        bpl     :+
+        jsl     PANEL_ENTRY(PanelTailVBlank)
+        sec
+        rts
+:
+.endif
 .ifdef PLAYABLE_WEAPON_OBJ
 .ifdef PLAYABLE_MAP_ID
         jsl     WeaponObjPageCanPublish
@@ -39,23 +46,21 @@ TryCommitMetadataUpload:
         clc
         rts
 
-InvalidateScheduledFrameIdentity:
-        RW_assume a16i16
+.macro InvalidateScheduledFrameIdentity
+.if RENDERER_TELEMETRY
         stz     scheduled_frame_valid
-        rts
-
-InvalidateScheduledFrameHistory:
-        RW_assume a16i16
-        jsr     InvalidateScheduledFrameIdentity
-        rts
+.endif
+.endmacro
 
 InitTemporalReuse:
         RW_assume a16i16
-        jsr     InvalidateScheduledFrameHistory
+        InvalidateScheduledFrameIdentity
         stz     temporal_stage_metadata_only
         stz     upload_metadata_only
         stz     slot_metadata_only+0
         stz     slot_metadata_only+2
+.if RENDERER_TELEMETRY
         stz     texture_input_reuse_counter
+.endif
         stz     metadata_present_counter
         rts

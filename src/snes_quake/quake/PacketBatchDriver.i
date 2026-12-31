@@ -1,13 +1,95 @@
 ; Stage 2A entry and Stage 2B (100%-cached fan culling + near-straddler +
-; in-place admit compaction) for PACKET_BATCH_SELECTOR.
+; admission pointers) for PACKET_BATCH_SELECTOR.
 ; Stage 2A (PacketLoadProjectedWorldVertex) pre-projects every unseen world
 ; vertex across the <=256 front-facing faces, so Stage 2B fits lookup, fan
-; bounds, near-straddler, and batch compaction into one <=512-byte cache window.
+; bounds, near-straddler, and pointer output into one <=512-byte cache window.
 
-PacketBatchProjectBegin:
+GSU_CACHE_KERNEL_BEGIN PacketBatchProjectBegin
+        iwt     R13, #PacketBatchProjReadIndex
+.ifdef VISIBILITY_STREAM_REMAP
+        bra     PacketBatchDecodeStart
+        nop
+PacketBatchProjectSingle:
+        cache
+        ibt     R3, #$FF
+        iwt     R13, #PacketBatchProjReadAndClearIndex
+PacketBatchDecodeStart:
+.endif
+        ; Decode once into idle face-plane storage. Store remap addresses,
+        ; since admission may replace a projection tag with a local ID.
         iwt     R10, #PACKET_BATCH_BASE
-        sm      (PACKET_BATCH_READ_PTR), R10
+        lm      R7, (PACKET_BATCH_WRITE_PTR)
+        iwt     R8, #PACKET_BATCH_REMAPS-2
+        iwt     R5, #WORLD_VERTEX_REMAP
+        iwt     R6, #WORLD_INDICES_ROM_ADDRESS
+        .assert WORLD_INDICES_ROM_ADDRESS = $8000, error, "World index base changed"
+        .assert WORLD_INDICES1_ROM_BANK = WORLD_INDICES0_ROM_BANK + 1, error, "Nonconsecutive index banks"
+PacketBatchDecodeFace:
+        inc     R10
+        inc     R10
+        movew   R9, (R10)
+        from    R8
+        add     #2
+        movew   (R10), R0
+        inc     R10
+        inc     R10
+        movew   R12, (R10)
+        move    R1, #WORLD_INDICES0_ROM_BANK
+        from    R9
+        add     R9
+        bpl     PacketBatchSetBank
+        or      R6
+        inc     R1
+PacketBatchSetBank:
+        from    R1
+        romb
+        GSU_SET_ROM_BUFFER_ADDRESS R0
+        inc     R10
+.ifdef VISIBILITY_STREAM_REMAP
+        jmp     R13
+        inc     R10
+.else
+        inc     R10
+.endif
+        ; The generator pads each face to stay in one 8192-entry S/T
+        ; bank. Its parallel 16-bit index stream therefore also stays in-bank.
+        .assert BSP_WORLD_TEXTURE_COORD_RECORD_BYTES = 4 && BSP_WORLD_INDEX_COUNT <= $8000, error, "World index bank layout changed"
+.macro PACKET_DECODE_INDEX clear
+        getb
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        inc     R8
+        inc     R8
+        getbh
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        add     R0
+        add     R5
+  .if clear
+        ; Decode the entire packet before projection. Duplicate writes are safe.
+        movew   (R0), R3
+  .endif
+        loop
+        movew   (R8), R0
+.endmacro
+PacketBatchProjReadIndex:
+        PACKET_DECODE_INDEX 0
+.ifdef VISIBILITY_STREAM_REMAP
+        bra     PacketBatchDecodeNext
+        nop
+PacketBatchProjReadAndClearIndex:
+        PACKET_DECODE_INDEX 1
+.endif
+.delmacro PACKET_DECODE_INDEX
+PacketBatchDecodeNext:
+        from    R10
+        cmp     R7
+        bne     PacketBatchDecodeFace
+        nop
+        inc     R8
+        inc     R8
+        movew   (R8), R12              ; Zero terminates the projection pass.
+        iwt     R9, #PACKET_BATCH_REMAPS
         GSU_ABSOLUTE_GOTO PacketLoadProjectedWorldVertex
+GSU_CACHE_KERNEL_END PacketBatchProjectBegin
 
 .macro PACKET_BATCH_SIGNED_BRANCH opcode, target
         .byte opcode
@@ -16,191 +98,165 @@ PacketBatchProjectBegin:
 .endmacro
 
 GSU_CACHE_KERNEL_BEGIN PacketBatchFanBegin
-        iwt     R3, #WORLD_VERTEX_REMAP
-        iwt     R10, #PACKET_BATCH_BASE
-        sm      (PACKET_BATCH_READ_PTR), R10
-        sm      (PACKET_ADMIT_WRITE_PTR), R10
-PacketBatchFanLoadR10:
-        inc     R10
-        inc     R10                     ; Skip face_id; Stage 2B only needs first/vertices.
-        movew   R9, (R10)               ; R9 = face_first
-        inc     R10
-        inc     R10
-        movew   R12, (R10)              ; R12 = face_vertices
-        sub     R0
-        move    R8, R0                  ; R8[7:0]=ordinal, R8[15:8]=depth_flags
-        move    R13, R0
-PacketBatchFanLoadBank:
-        move    R1, #WORLD_INDICES0_ROM_BANK
-        iwt     R4, #WORLD_INDICES_ROM_ADDRESS
-        from    R9
-        add     R9
-        bpl     PacketBatchFanBankReady
-        or      R4
-        inc     R1
-PacketBatchFanBankReady:
-        from    R1
-        romb
-        GSU_SET_ROM_BUFFER_ADDRESS R0
-PacketBatchFanReadIndex:
-        getb
-PacketBatchFanReadIndexHi:
-        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
-        inc     R9                      ; Advance index cursor in ROM-fetch shadow.
-        getbh
-        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
-        add     R0                      ; R0 = 2 * source_index
-        to      R4
-        add     R3
-        movew   R1, (R4)
-        from    R1
-        to      R2
-        add     R1
-        bcs     PacketBatchFanNonValid
-        nop
-        bpl     PacketBatchFanLoadLocal
-        nop
-        iwt     R10, #PROJECTION_CACHE
-PacketBatchFanLoadPair:
-        from    R2
-        add     R2
-        with    R10
-        add     R0
-        movew   R6, (R10)
-        inc     R10
-        inc     R10
-        movew   R7, (R10)
-PacketBatchFanClassify:
-        ; Only valid vertices reach Classify; non-valid vertices jump straight
-        ; to PacketBatchFanApplyFar and skip FAN_X1/FAN_Y1 RAM writes.
-        from    R8
-        lob
-        beq     PacketBatchFanFirst
-        nop
-        from    R13
-        sub     #7
-        beq     PacketBatchFanThreeValidJump
-        nop
-PacketBatchFanSecond:
-PacketBatchFanAdvancePrev:
-        ; Overlap FAN_X1's RAM write with R13 update and loop counter before FAN_Y1.
-        ; When R12 reaches 0, PacketBatchFanOffscreen never reads FAN_Y1.
-        sm      (PACKET_FAN_X1), R6
-        with    R13
-        or      #6
-        dec     R12
-        beq     PacketBatchFanOffscreen
+        iwt     R10, #PACKET_BATCH_LIMIT
+        iwt     R8, #PACKET_BATCH_BASE
+        bra     PacketBatchFanLoad
         inc     R8
-        sm      (PACKET_FAN_Y1), R7
-        bra     PacketBatchFanStepROM
-        nop
-PacketBatchFanThreeValidJump:
-        GSU_ABSOLUTE_GOTO PacketBatchFanThreeValid
-PacketBatchFanFirst:
-        ; Every polygon has >=3 vertices, so vertex 0 never finishes the loop.
-        ; Keep FAN_X0 in R5 and FAN_Y0 in R11 across the face loop (zero RAM traffic).
-        move    R5, R6
-        ibt     R13, #1
-        dec     R12
-        inc     R8
-        move    R11, R7
-        bra     PacketBatchFanStepROM
-        nop
-PacketBatchFanNonValid:
-        bmi     PacketBatchFanFarOrUnseen
-        nop
-PacketBatchFanBehindWithFlag:
-        from    R2
-        add     R2
-        or      #2
-        swap
-        to      R8
-        or      R8
+        ; Keep the common three-vertex branch in range.
 PacketBatchFanApplyFar:
+        ibt     R2, #21                 ; Keep pending-behind and validity bits 0 and 2.
         with    R13
-        and     #5
-PacketBatchFanNext:
-        dec     R12
-        beq     PacketBatchFanOffscreen
-        inc     R8
-PacketBatchFanStepROM:
-        moves   R0, R14
-        bmi     PacketBatchFanReadIndexHi
-        getb
-        bra     PacketBatchFanLoadBank
+        and     R2
+        bra     PacketBatchFanNext
         nop
+.ifndef PACKET_FAN_OUTCODES
 PacketBatchFanFarOrUnseen:
         with    R2
         add     R2
         bpl     PacketBatchFanApplyFar
         nop
+        ; Only the overflow fallback needs the original remap address in R4.
+        from    R9
+        sub     #2
+        movew   R4, (R0)
         GSU_ABSOLUTE_GOTO PacketBatchFanUnseenCold
-PacketBatchFanLoadLocal:
-        GSU_ABSOLUTE_GOTO PacketBatchFanLoadLocalCold
-PacketBatchFanOffscreen:
-        ; Inline PacketNearStraddler in the same 512B cache window.
-        from    R8
-        hib
-        to      R1
-        and     #2
-        beq     PacketBatchFanReject
+.endif
+PacketBatchFanLoad:
+        inc     R8                      ; First increment was in the branch delay slot.
+        movew   R9, (R8)
+        inc     R8
+        inc     R8
+        movew   R12, (R8)               ; Keep the count address through fan tests.
+        ibt     R13, #8                 ; 8 = initial, 16 = behind with no valid vertex yet.
+PacketBatchFanReadIndex:
+.ifdef PACKET_FAN_OUTCODES
+        ; Every unseen vertex publishes a tag during projection. Local and
+        ; nonlocal tags retain exactly the same low nibble across batches.
+        ldw     (R9)
+        inc     R9
+        ldw     (R0)
+        inc     R9
+        to      R6
+        and     #15
+        from    R6
+        sub     #12
+        bcs     PacketBatchFanNonValid
         nop
+.else
+        ; R3/R1 retain the preceding fan vertex. Each path advances R9
+        ; a second time after testing the doubled tag's sign.
+        ldw     (R9)
+        inc     R9
+        ldw     (R0)
+        to      R2
+        add     R0
+        bcs     PacketBatchFanNonValid
+        nop
+        bpl     PacketBatchFanLoadLocal
+        inc     R9
+PacketBatchFanLoadPair:
+        movew   R6, (R2)
+        inc     R2
+        inc     R2
+        movew   R7, (R2)
+.endif
+PacketBatchFanClassify:
+        ; Values 0..7 track fan validity. 7 forms a triangle. A valid
+        ; vertex after a behind vertex (16) always straddles the near plane.
+        from    R13
+        sub     #7
+        beq     PacketBatchFanThreeValid
+        nop
+        bpl     PacketBatchFanFirst
+        dec     R0                      ; Initial 8 gives zero. Pending 16 gives eight.
+PacketBatchFanSecond:
+PacketBatchFanAdvancePrev:
+        move    R3, R6
+        with    R13
+        or      #6
+.ifndef PACKET_FAN_OUTCODES
+        move    R1, R7
+.endif
+        dec     R12
+        bne     PacketBatchFanReadIndex
+        nop
+        bra     PacketBatchFanOffscreen
+        nop
+PacketBatchFanFirst:
+        bne     PacketBatchFanAccept
+        dec     R12                     ; Dead on acceptance.
+        ; Every polygon has >=3 vertices, so vertex 0 never finishes the loop.
+        ; Keep FAN_X0 in R5 and FAN_Y0 in R11 across the face loop (zero RAM traffic).
+        move    R5, R6
+        ibt     R13, #1
+.ifndef PACKET_FAN_OUTCODES
+        move    R11, R7
+.endif
+        bra     PacketBatchFanReadIndex
+        nop
+PacketBatchFanNonValid:
+.ifdef PACKET_FAN_OUTCODES
+        sub     #2
+        beq     PacketBatchFanApplyFar
+        nop
+        ; Double here and again below to put the positive-near flag in bit 2.
+        from    R6
+        to      R2
+        add     R6
+.else
+        bmi     PacketBatchFanFarOrUnseen
+        inc     R9
+.endif
+PacketBatchFanBehindWithFlag:
+        from    R2
+        add     R2
+        ; Bit 2 is positive-near. Bit 0 or 2 in R13 means a valid
+        ; vertex was already seen. Neither condition can be undone.
         or      R13
         and     #5
         bne     PacketBatchFanAccept
         nop
-PacketBatchFanReject:
-        lm      R10, (PACKET_BATCH_READ_PTR)
-        with    R10
-        add     #6
-        bra     PacketBatchFanAdvanceR10
+        ibt     R13, #16
+PacketBatchFanNext:
+        dec     R12
+        bne     PacketBatchFanReadIndex
         nop
+        bra     PacketBatchFanOffscreen
+        nop
+.ifndef PACKET_FAN_OUTCODES
+PacketBatchFanLoadLocal:
+        GSU_ABSOLUTE_GOTO PacketBatchFanLoadLocalCold
+.endif
 PacketBatchFanAccept:
-        lm      R10, (PACKET_BATCH_READ_PTR)
-        lm      R4, (PACKET_ADMIT_WRITE_PTR)
-        from    R4
-        cmp     R10
-        beq     PacketBatchFanAcceptInPlace
-        nop
-        ; Batch all 3 reads before all 3 writes to avoid stw->ldw RAM stalls.
-        movew   R0, (R10)
+        movew   (R10), R8
         inc     R10
         inc     R10
-        movew   R1, (R10)
-        inc     R10
-        inc     R10
-        movew   R2, (R10)
-        inc     R10
-        inc     R10
-        movew   (R4), R0
-        inc     R4
-        inc     R4
-        movew   (R4), R1
-        inc     R4
-        inc     R4
-        movew   (R4), R2
-        inc     R4
-        inc     R4
-        bra     PacketBatchFanAcceptStore
-        nop
-PacketBatchFanAcceptInPlace:
-        with    R10
-        add     #6
-        move    R4, R10
-PacketBatchFanAcceptStore:
-        sm      (PACKET_ADMIT_WRITE_PTR), R4
-PacketBatchFanAdvanceR10:
+PacketBatchFanOffscreen:
+PacketBatchFanReject:
+        inc     R8
+        inc     R8
         lm      R1, (PACKET_BATCH_WRITE_PTR)
-        from    R10
+        from    R8
         cmp     R1
-        beq     PacketBatchFanDone
-        nop
-        sm      (PACKET_BATCH_READ_PTR), R10
-        GSU_ABSOLUTE_GOTO PacketBatchFanLoadR10
+        bne     PacketBatchFanLoad
+        inc     R8                      ; Dead when the batch ends.
 PacketBatchFanDone:
+        sub     R0
+        stw     (R10)
         GSU_ABSOLUTE_GOTO PacketBatchFanFinish
 PacketBatchFanThreeValid:
-        move    R0, R5
+.ifdef PACKET_FAN_OUTCODES
+        ; Reject only if all three points are outside the same half-space.
+        from    R5
+        and     R3
+        and     R6
+        beq     PacketBatchFanAccept
+        nop
+        move    R3, R6
+        bra     PacketBatchFanNext
+        nop
+.else
+        from    R5
         add     #BSP_VIEW_SCREEN_ADMISSION_GUARD
 .if (BSP_VIEW_WIDTH + 2*BSP_VIEW_SCREEN_ADMISSION_GUARD) <= 127
         ibt     R2, #BSP_VIEW_WIDTH + 2*BSP_VIEW_SCREEN_ADMISSION_GUARD
@@ -215,8 +271,7 @@ PacketBatchFanThreeValid:
         nop
         with    R2
         sub     #BSP_VIEW_SCREEN_ADMISSION_GUARD
-        lm      R4, (PACKET_FAN_X1)
-        from    R4
+        from    R3
         sub     R2
         bmi     PacketBatchFanXIntersects
         nop
@@ -227,8 +282,7 @@ PacketBatchFanThreeValid:
         bra     PacketBatchFanAdvanceThreeValid
         nop
 PacketBatchFanX0Left:
-        lm      R4, (PACKET_FAN_X1)
-        from    R4
+        from    R3
         add     #BSP_VIEW_SCREEN_ADMISSION_GUARD
         bpl     PacketBatchFanXIntersects
         nop
@@ -239,57 +293,53 @@ PacketBatchFanX0Left:
         bra     PacketBatchFanAdvanceThreeValid
         nop
 PacketBatchFanXIntersects:
-        move    R0, R11
+        from    R11
         add     #BSP_VIEW_SCREEN_ADMISSION_GUARD
         ibt     R2, #BSP_VIEW_HEIGHT + 2*BSP_VIEW_SCREEN_ADMISSION_GUARD
         cmp     R2
-        bcc     PacketBatchFanYIntersects
+        bcc     PacketBatchFanAccept
         nop
         moves   R0, R0
         bpl     PacketBatchFanHasNonnegY
         nop
-        ibt     R1, #($100 - BSP_VIEW_SCREEN_ADMISSION_GUARD)
-        lm      R4, (PACKET_FAN_Y1)
-        from    R4
-        cmp     R1
-        PACKET_BATCH_SIGNED_BRANCH $06, PacketBatchFanYIntersects
+        ibt     R2, #($100 - BSP_VIEW_SCREEN_ADMISSION_GUARD)
+        from    R1
+        cmp     R2
+        PACKET_BATCH_SIGNED_BRANCH $06, PacketBatchFanAccept
         nop
         from    R7
-        cmp     R1
-        PACKET_BATCH_SIGNED_BRANCH $06, PacketBatchFanYIntersects
+        cmp     R2
+        PACKET_BATCH_SIGNED_BRANCH $06, PacketBatchFanAccept
         nop
         bra     PacketBatchFanAdvanceThreeValid
         nop
 PacketBatchFanHasNonnegY:
         with    R2
         sub     #BSP_VIEW_SCREEN_ADMISSION_GUARD
-        lm      R4, (PACKET_FAN_Y1)
-        from    R4
+        from    R1
         cmp     R2
-        PACKET_BATCH_SIGNED_BRANCH $07, PacketBatchFanYIntersects
+        PACKET_BATCH_SIGNED_BRANCH $07, PacketBatchFanAccept
         nop
         from    R7
         cmp     R2
-        PACKET_BATCH_SIGNED_BRANCH $07, PacketBatchFanYIntersects
+        PACKET_BATCH_SIGNED_BRANCH $07, PacketBatchFanAccept
         nop
 PacketBatchFanAdvanceThreeValid:
-        sm      (PACKET_FAN_X1), R6
+        move    R3, R6
         dec     R12
         bne     @ThreeValidStoreY1
-        inc     R8
+        nop
         GSU_ABSOLUTE_GOTO PacketBatchFanOffscreen
 @ThreeValidStoreY1:
-        sm      (PACKET_FAN_Y1), R7
-        GSU_ABSOLUTE_GOTO PacketBatchFanStepROM
-PacketBatchFanYIntersects:
-        ; Stage 2A already pre-projected every vertex of this face — accept immediately.
-        GSU_ABSOLUTE_GOTO PacketBatchFanAccept
+        move    R1, R7
+        GSU_ABSOLUTE_GOTO PacketBatchFanReadIndex
+.endif
 GSU_CACHE_KERNEL_END PacketBatchFanBegin
 .delmacro PACKET_BATCH_SIGNED_BRANCH
 
 PacketBatchFanFinish:
-        lm      R0, (PACKET_ADMIT_WRITE_PTR)
-        iwt     R1, #PACKET_BATCH_BASE
+        iwt     R1, #PACKET_BATCH_LIMIT
+        from    R10
         cmp     R1
         beq     PacketBatchCheckResume
         nop
@@ -302,44 +352,34 @@ PacketBatchCheckResume:
         beq     PacketBatchAllDone
         nop
         sm      (PACKET_FACE_ID), R0
-        iwt     R0, #PACKET_BATCH_BASE
-        sm      (PACKET_BATCH_WRITE_PTR), R0
+        iwt     R13, #PACKET_BATCH_WORDS-BSP_WORLD_MAX_FACE_VERTICES
         GSU_ABSOLUTE_GOTO PacketScanNextBitPrime
 PacketBatchAllDone:
         GSU_ABSOLUTE_GOTO PacketBuildFaceLookup
+.ifndef PACKET_FAN_OUTCODES
 PacketBatchFanLoadLocalCold:
-        iwt     R10, #VALID
-        with    R10
-        add     R1
-        moveb   R0, (R10)
+        from    R2
+        lsr
+        iwt     R4, #VALID
+        with    R4
+        add     R0
+        moveb   R0, (R4)
         dec     R0
         beq     @BatchLocalValid
         nop
         GSU_ABSOLUTE_GOTO PacketProjectionLocalNonValidCold
 @BatchLocalValid:
-        iwt     R10, #PROJECTED
+        iwt     R4, #PROJECTED
+        with    R2                      ; Double the local index a second time.
+        add     R2
+        with    R2
+        add     R4
         GSU_ABSOLUTE_GOTO PacketBatchFanLoadPair
-PacketBatchFanUnseenCold:
-        ; Rare fallback when PROJECTION_CACHE overflowed during Stage 2A.
-        ; R9 (index cursor) is preserved across PacketProjectWorldVertex.
-        sm      (PACKET_FAN_X0), R5
-        sm      (PACKET_FAN_Y0), R11
-        sm      (PACKET_FAN_ORDINAL), R8
-        sm      (PACKET_LOCAL_VERTEX), R12
-        sm      (PACKET_FAN_VALID), R13
-        jal     PacketProjectWorldVertex
-        nop
-        iwt     R3, #WORLD_VERTEX_REMAP
-        ibt     R14, #0                 ; gsu-lint: allow-r14-rom-buffer
-        lm      R8, (PACKET_FAN_ORDINAL)
-        lm      R12, (PACKET_LOCAL_VERTEX)
-        lm      R13, (PACKET_FAN_VALID)
-        lm      R11, (PACKET_FAN_Y0)
-        move    R0, R5
-        lm      R5, (PACKET_FAN_X0)
-        moves   R0, R0
-        bne     @BatchUnseenValid
-        nop
-        GSU_ABSOLUTE_GOTO PacketBatchFanApplyFar
-@BatchUnseenValid:
-        GSU_ABSOLUTE_GOTO PacketBatchFanClassify
+.endif
+.ifndef PLAYABLE_AXIAL_FACE_BOUNDS
+.include "quake/PacketBatchFallback.i"
+.endif
+.ifdef PACKET_FAN_OUTCODES
+.include "quake/BrushPainterOverflow.i"
+        .res $13B - (* - PacketBatchFanBegin), $01  ; Preserve the reciprocal entry.
+.endif

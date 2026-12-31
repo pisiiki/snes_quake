@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import ctypes
 import os
 from pathlib import Path
@@ -12,6 +14,7 @@ import sys
 
 _RELATION_PROCESSOR_CORE = 0
 _ERROR_INSUFFICIENT_BUFFER = 122
+_CORE_BUDGET = ContextVar('physical_core_budget', default=None)
 
 
 def _windows_physical_core_count_from_buffer(data: bytes) -> int | None:
@@ -108,10 +111,22 @@ def _detected_physical_core_count() -> int | None:
 
 def physical_core_count() -> int:
     """Return physical cores, falling back to the host's logical CPU count."""
-    count = _detected_physical_core_count()
-    if count is not None:
-        return count
-    return max(1, os.cpu_count() or 1)
+    count = _detected_physical_core_count() or max(1, os.cpu_count() or 1)
+    budget = _CORE_BUDGET.get()
+    return count if budget is None else min(count, budget)
+
+
+@contextmanager
+def physical_core_budget(workers):
+    """Cap foreground work in this context without altering machine settings."""
+    if workers < 1:
+        raise ValueError("the physical core budget must be positive")
+    previous = _CORE_BUDGET.get()
+    token = _CORE_BUDGET.set(workers if previous is None else min(previous, workers))
+    try:
+        yield
+    finally:
+        _CORE_BUDGET.reset(token)
 
 
 def _windows_memory_status() -> tuple[int, int, int] | None:

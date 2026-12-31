@@ -221,14 +221,14 @@ def episode_exit_descriptor(entities, models, source):
     if len(exits) != 1:
         raise ValueError(f"original {source} requires one authored {target} exit")
     hub = dict(schema=EPISODE_EXIT_SCHEMA, skills=[], teleports=[], exits=exits)
-    if source in ("e1m1", "e1m4"):
+    if source in ("e1m1", "e1m2", "e1m4"):
         cameras = []
         for index, entity in enumerate(entities, 1):
             if entity["classname"] != "info_intermission":
                 continue
             pitch, yaw, roll = map(float, entity["mangle"].split())
             if roll:
-                raise ValueError("unsupported rolled E1M1 intermission camera")
+                raise ValueError(f"unsupported rolled {source} intermission camera")
             cameras.append(dict(entity=index, eyeQ4=_q4(map(float, entity["origin"].split()), origin),
                                 yaw=round(yaw * 256 / 360) & 255, pitch=-round(pitch * 256 / 360)))
         if len(cameras) != 4:
@@ -293,6 +293,34 @@ def episode_exit_descriptor(entities, models, source):
         hub["secretDoorHint"] = panel["message"]
         door, = (ent for ent in entities if ent.get("model") == "*38" and ent["classname"] == "func_door")
         hub["ordinaryDoorHint"] = door["message"]
+    elif source == "e1m2":
+        destinations = {e["targetname"]: (n, e) for n, e in enumerate(entities, 1)
+                        if e["classname"] == "info_teleport_destination"}
+        secrets, hints = [], []
+        for number, entity in enumerate(entities, 1):
+            kind = entity["classname"]
+            if kind == "trigger_teleport" and not entity.get("targetname"):
+                dest_number, dest = destinations[entity["target"]]
+                x, y, z = map(float, dest["origin"].split())
+                angle = int(dest["angle"])
+                if angle not in (90, 270) or int(entity.get("spawnflags", 0)) & ~1:
+                    raise ValueError("unsupported E1M2 player teleport")
+                hub["teleports"].append(dict(entityNumber=number, destinationEntity=dest_number,
+                    **_trigger_bounds(entity, models, origin), destinationYaw=angle * 256 // 360,
+                    destinationEyeQ4=_q4((x, y, z + 27 + 22), origin)))
+            elif kind == "trigger_secret":
+                if set(entity) - {"classname", "model", "sounds"} or entity.get("sounds", "1") != "1":
+                    raise ValueError("unsupported E1M2 secret")
+                secrets.append(dict(entityNumber=number, **_trigger_bounds(entity, models, origin)))
+            elif kind == "trigger_once" and "message" in entity:
+                hints.append(dict(entityNumber=number, message=entity["message"], spawnflags=0,
+                                  yawRange=[0, 255], **_trigger_bounds(entity, models, origin)))
+        if (len(hub["teleports"]), len(hints), len(secrets)) != (3, 1, 3):
+            raise ValueError("E1M2 player trigger roster changed")
+        hub["hints"] = dict(triggers=hints, removers=[], durationQ6=128, cooldownQ6=65535)
+        shortcut, = (e for e in entities if e.get("model") == "*49" and e.get("targetname") == "t122")
+        hub["doorMessages"] = [shortcut["message"], "You need the silver key"]
+        hub["secrets"] = dict(triggers=secrets, message="You found a secret area!", sound="misc/secret.wav")
     return hub
 
 
@@ -307,7 +335,7 @@ def hub_centerprints(hub):
             messages += (hub["secretDoorHint"],)
         if "ordinaryDoorHint" in hub:
             messages += (hub["ordinaryDoorHint"],)
-        return rows, messages
+        return rows, messages + tuple(hub.get("doorMessages", ()))
     warning = hub["registeredWarning"]
     rows = [dict(trigger, message=warning["message"]) for trigger in warning["triggers"]]
     rows.extend(hub.get("skillHints", ()))
@@ -326,9 +354,12 @@ def hub_outputs(hub=None):
         constants["QC_EPISODE_EXIT_ENABLED"] = 1
         if hub.get("terminal"):
             constants["QC_TERMINAL_EPISODE_EXIT"] = 1
-    if episode_exit and (hub["skills"] or len(hub["exits"]) != 1 or len(hub["teleports"]) > 1):
+    castle = episode_exit and len(hub["exits"]) == 1 and hub["exits"][0]["destination"] == "e1m3"
+    if episode_exit and (hub["skills"] or len(hub["exits"]) != 1 or len(hub["teleports"]) > (3 if castle else 1)):
         raise ValueError("invalid episode teleport or changelevel roster")
-    if episode_exit and hub["teleports"]:
+    if castle and hub["teleports"]:
+        constants["QC_E1M2_HINTS"] = 1
+    elif episode_exit and hub["teleports"]:
         constants["QC_E1M1_TELEPORT"] = 1
         destination = hub["teleports"][0]["destinationEyeQ4"]
         for axis, coordinate, offset, ambient in zip(
@@ -339,6 +370,8 @@ def hub_outputs(hub=None):
     if hub and "intermission" in hub:
         final = hub["intermission"]
         constants["QC_INTERMISSION_COUNT"] = len(final["cameras"])
+        if castle or hub.get("terminal"):
+            constants["QC_INTERMISSION_SINGLE_CACHE"] = 1
         if "totalSecrets" in final:
             constants["QC_INTERMISSION_TOTAL_SECRETS"] = final["totalSecrets"]
         for i, camera in enumerate(final["cameras"]):
@@ -408,7 +441,9 @@ def hub_outputs(hub=None):
                 raise ValueError("START centerprint has an invalid yaw range")
             payload += pack("<6h2H", *words, yaw_min, ((yaw_max - yaw_min) & 255) + 1)
         if episode_exit:
-            constants.update(QC_E1M1_HINTS=1, QC_HINT_REPEAT_Q6=warning["cooldownQ6"],
+            if not castle:
+                constants["QC_E1M1_HINTS"] = 1
+            constants.update(QC_HINT_REPEAT_Q6=warning["cooldownQ6"],
                              QC_HINT_DISMISS_OFFSET=len(payload))
             for remover in warning["removers"]:
                 gate = next(i for i, row in enumerate(rows) if row["targetname"] == remover["killtarget"])
@@ -423,6 +458,8 @@ def hub_outputs(hub=None):
                 constants["QC_SECRET_DOOR_HINT_GATE"] = messages.index(hub["secretDoorHint"]) + 1
             if "ordinaryDoorHint" in hub:
                 constants["QC_ORD_DOOR_HINT_GATE"] = messages.index(hub["ordinaryDoorHint"]) + 1
+            if "doorMessages" in hub:
+                constants["QC_CASTLE_DOOR_GATE"] = messages.index(hub["doorMessages"][0]) + 1
             for i, row in enumerate(secret_rows):
                 bounds = [v for pair in zip(row["triggerEyeMinQ4"], row["triggerEyeMaxQ4"], strict=True)
                           for v in pair]

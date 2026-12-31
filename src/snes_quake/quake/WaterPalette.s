@@ -130,7 +130,96 @@ WaterBuildPalette:
         cmp     #6
         bcs     :+
         jmp     @Channel
-:       lda     f:pickup_palette_build
+:
+.if (SHOT_HULL_STACK_ENTRIES * 8 >= 1280) .or (WALK_HULL_STACK_ENTRIES * 8 >= 1280)
+        WaterDryRed   = WalkTraceStack + 0
+        WaterDryBlue  = WalkTraceStack + 128
+        WaterDryGreen = WalkTraceStack + 256
+        .assert w_mul_b = w_mul_a+2, error, "Palette source pointer needs three consecutive bytes"
+        lda     f:pickup_palette_build
+        and     #3
+        asl
+        asl
+        tax
+        lda     f:WaterSceneSources,x
+        sta     z:w_mul_a
+        RW      a8
+        lda     f:WaterSceneSources+2,x
+        sta     z:w_mul_b
+        RW      a16
+        pea     $7f7f
+        plb
+        plb
+        ldx     #0
+        ldy     #0
+@ExpGreen:
+        lda     a:.loword(WaterPaletteChannels)+32,x
+        and     #31
+        .repeat 5
+        asl
+        .endrepeat
+        sta     a:.loword(WaterDryGreen),y
+        tya
+        clc
+        adc     #32
+        tay
+        inx
+        cpx     #32
+        bne     @ExpGreen
+        ldx     #0
+        ldy     #0
+@ExpBlue:
+        lda     a:.loword(WaterPaletteChannels)+64,x
+        and     #31
+        xba
+        asl
+        asl
+        sta     a:.loword(WaterDryBlue),y
+        iny
+        iny
+        iny
+        iny
+        inx
+        cpx     #32
+        bne     @ExpBlue
+        ldx     #31
+        ldy     #62
+@ExpRed:
+        lda     a:.loword(WaterPaletteChannels),x
+        and     #31
+        sta     a:.loword(WaterDryRed),y
+        dey
+        dey
+        dex
+        bpl     @ExpRed
+        ldy     #0
+@Color:
+        .repeat 2
+        lda     [w_mul_a],y
+        sta     z:w_mul_low
+        and     #31
+        asl
+        tax
+        lda     a:.loword(WaterDryRed),x
+        sta     z:w_mul_high
+        lda     z:w_mul_low
+        and     #$03e0
+        tax
+        lda     a:.loword(WaterDryGreen),x
+        tsb     z:w_mul_high
+        lda     z:w_mul_low+1
+        and     #$007c
+        tax
+        lda     a:.loword(WaterDryBlue),x
+        ora     z:w_mul_high
+        sta     a:.loword(PickupPalettePixels),y
+        iny
+        iny
+        .endrepeat
+        cpy     #512
+        bne     @Color
+.else
+        lda     f:pickup_palette_build
         and     #3
         asl
         asl
@@ -143,6 +232,7 @@ WaterBuildPalette:
         plb
         RW      a16
         PICKUP_COLOR_LOOP WaterPaletteChannels, 32
+.endif
         lda     f:pickup_palette_build
         sta     f:pickup_palette_ready
         ply

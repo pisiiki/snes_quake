@@ -57,7 +57,7 @@ Block:
 .endmacro
         CLEAR_TRACE_CACHE_TAGS point_trace_cache, POINT_TRACE_CACHE_BYTES, 32
         CLEAR_TRACE_CACHE_TAGS point_trace_cache+::ShotHull::POINT_TRACE_VICTIM_OFFSET, ::ShotHull::POINT_TRACE_WAY_BYTES, 32
-        CLEAR_TRACE_CACHE_TAGS point_moving_cache, POINT_MOVING_CACHE_BYTES, 8
+        CLEAR_TRACE_CACHE_TAGS point_moving_cache, POINT_MOVING_CACHE_BYTES, 2
 .delmacro CLEAR_TRACE_CACHE_TAGS
         ldx     #.loword(-8)            ; Match the original final moving-tag index.
         txa

@@ -10,6 +10,12 @@ static GameWord armor_saving(GameWord type, GameWord damage_q6)
 
 void GameplaySession::Impl::invoke(GameWord function)
 {
+    if (function == constant("QC_SCRAG_FIRE", -1))
+        return scrag_fire();
+    if (function == constant("QC_OGRE_SPRAY", -1))
+        return ogre_spray();
+    if (function == constant("QC_OGRE_FIRE", -1))
+        return ogre_fire();
     const auto& functions = bytes("QuakeBSPQuakeCFunctions.bin");
     const auto& code = bytes("QuakeBSPQuakeCCode.bin");
     const auto fp = std::size_t(function) * 16;
@@ -48,7 +54,7 @@ void GameplaySession::Impl::invoke(GameWord function)
             throw std::runtime_error("gameplay VM instruction budget/range exhausted");
         const auto encoded = game_u16(code, pc), a = game_u16(code, pc + 2), b = game_u16(code, pc + 4),
                    c = game_u16(code, pc + 6);
-        if (encoded & 1 || encoded >= 140)
+        if (encoded & 1 || encoded >= 144)
             throw std::runtime_error("uncovered gameplay opcode at " + std::to_string(pc));
         pc += 8;
         ++statements;
@@ -138,7 +144,10 @@ void GameplaySession::Impl::invoke(GameWord function)
         case 27:
         case 28:
         case 29:
-            g(c) = e(g(a), g(b));
+            // Return DAMAGE_NO to QuakeC before T_Damage spends armor or runs
+            // pain/death callbacks. Keep the actual player edict intact.
+            g(c) = god_mode && g(a) == 512 && g(b) == constant("QC_FIELD_TAKEDAMAGE", -1)
+                ? 0 : e(g(a), g(b));
             break;
         case 25:
             for (unsigned i = 0; i < 6; i += 2)
@@ -194,11 +203,38 @@ void GameplaySession::Impl::invoke(GameWord function)
         case 59:
             invoke(g(a));
             break;
-        case 60: {
-            const auto actor = global("SELF");
-            field(actor, "FRAME") = g(a);
-            field(actor, "NEXTTHINK") = gw(global("TIME") + 6);
-            field(actor, "THINK") = g(b);
+        case 60:
+        case 70:
+        case 71: {
+            if (op == 71)
+            {
+                for (unsigned i = 0; i < 6; i += 2)
+                    g(8 + i) = g(a + i);
+            }
+            else
+            {
+                const auto actor = global("SELF");
+                field(actor, "FRAME") = g(a);
+                field(actor, "NEXTTHINK") = gw(global("TIME") + 6);
+                field(actor, "THINK") = g(b);
+            }
+            if (op != 60)
+            {
+                auto charge = [&] {
+                    if (--budget <= 0)
+                        throw std::runtime_error("gameplay VM state tail budget exhausted");
+                    ++statements;
+                };
+                if (c)
+                {
+                    charge();
+                    invoke(g(c));
+                }
+                charge();
+                for (unsigned offset = 2; offset <= 6; offset += 2)
+                    g(offset) = g(0);
+                finished = true;
+            }
             break;
         }
         case 61:
@@ -276,6 +312,32 @@ void GameplaySession::Impl::play_vm_sound(GameWord sound)
         {"QC_LIFT_BUTTON_SOUND", "buttons/switch21.wav"},
         {"QC_QUAD_SOUND", "items/damage3.wav"},
         {"QC_GIB_SOUND", "player/udeath.wav"},
+        {"QC_KNIGHT_SOUND_0", "knight/kdeath.wav"},
+        {"QC_KNIGHT_SOUND_1", "knight/khurt.wav"},
+        {"QC_KNIGHT_SOUND_2", "knight/ksight.wav"},
+        {"QC_KNIGHT_SOUND_3", "knight/sword1.wav"},
+        {"QC_KNIGHT_SOUND_4", "knight/sword2.wav"},
+        {"QC_KNIGHT_SOUND_5", "knight/idle.wav"},
+        {"QC_OGRE_SOUND_0", "ogre/ogsawatk.wav"},
+        {"QC_OGRE_SOUND_1", "ogre/ogpain1.wav"},
+        {"QC_OGRE_SOUND_2", "ogre/ogdth.wav"},
+        {"QC_OGRE_PATROL_39", "ogre/ogdrag.wav"},
+        {"QC_OGRE_PATROL_45", "ogre/ogidle.wav"},
+        {"QC_OGRE_PATROL_71", "ogre/ogwake.wav"},
+        {"QC_OGRE_PATROL_72", "ogre/ogidle2.wav"},
+        {"QC_FIEND_SOUND_0", "demon/sight2.wav"},
+        {"QC_FIEND_SOUND_1", "demon/idle1.wav"},
+        {"QC_FIEND_SOUND_2", "demon/dpain1.wav"},
+        {"QC_FIEND_SOUND_3", "demon/ddeath.wav"},
+        {"QC_FIEND_SOUND_4", "demon/djump.wav"},
+        {"QC_FIEND_SOUND_5", "demon/dhit2.wav"},
+        {"QC_SCRAG_SOUND_0", "wizard/wsight.wav"},
+        {"QC_SCRAG_SOUND_1", "wizard/widle1.wav"},
+        {"QC_SCRAG_SOUND_2", "wizard/widle2.wav"},
+        {"QC_SCRAG_SOUND_3", "wizard/wpain.wav"},
+        {"QC_SCRAG_SOUND_4", "wizard/wdeath.wav"},
+        {"QC_SCRAG_SOUND_5", "wizard/wattack.wav"},
+        {"QC_SCRAG_SOUND_6", "wizard/hit.wav"},
         {"QC_GRUNT_SOUND_0", "soldier/sight1.wav"},
         {"QC_GRUNT_SOUND_1", "soldier/sattck1.wav"},
         {"QC_GRUNT_SOUND_2", "soldier/pain1.wav"},
@@ -381,7 +443,8 @@ void GameplaySession::Impl::builtin(std::int16_t function)
             g(2) = vector_length(false);
             return;
         }
-        if (constant("QC_EXPLOBOX") && self == constant("QC_EXPLOBOX"))
+        if ((constant("QC_EXPLOBOX") && self == constant("QC_EXPLOBOX")) ||
+            (constant("QC_OGRE_RADIUS_DAMAGE") && self == constant("QC_GRUNT_DROP")))
         {
             std::int64_t squared = 0;
             for (unsigned axis = 0; axis < 3; ++axis)
@@ -628,6 +691,7 @@ void GameplaySession::Impl::nail_attack(bool fire)
         player_aim();
     const auto direction = constant("QC_STOCK_AIM") ? 2 : constant("QC_GLOBAL_FORWARD");
     nail_frame = (nail_frame & 7) + 1;
+    slot->settled = false;
     slot->yaw = shot_yaw;
     slot->life = 120;
     for (unsigned axis = 0; axis < 3; ++axis)
@@ -688,12 +752,179 @@ void GameplaySession::Impl::tick_impacts()
     }
 }
 
+// The stock wizard helpers preserve the muzzle and enemy at attack start.
+// Only the target's position is sampled again when each spike launches.
+void GameplaySession::Impl::scrag_fire()
+{
+    const auto actor = global("SELF");
+    e(actor, scrag_ticks) = 16;
+    e(actor, scrag_enemy) = field(actor, "ENEMY");
+    g(8) = 0;
+    g(10) = field(actor, "ANGLES", 1) % (360 * 64);
+    make_vectors();
+    for (unsigned axis = 0; axis < 2; ++axis)
+    {
+        e(actor, scrag_right + 2 * axis) = g(constant("QC_GLOBAL_RIGHT") + 2 * axis);
+        const auto forward = g(constant("QC_GLOBAL_FORWARD") + 2 * axis);
+        e(actor, scrag_center + 2 * axis) = gw(field(actor, "ORIGIN", axis) + game_q6_mul(forward, 14 * 8));
+    }
+    e(actor, scrag_center + 4) = gw(field(actor, "ORIGIN", 2) + 30 * 8);
+    ++sounds;
+    play_sound("wizard/wattack.wav", actor, 1);
+}
+
+void GameplaySession::Impl::scrag_tick(GameWord actor)
+{
+    auto& ticks = e(actor, scrag_ticks);
+    if (gs(field(actor, "HEALTH")) <= 0)
+        ticks = 0;
+    if (!ticks || (--ticks != 10 && ticks != 0))
+        return;
+    auto slot = std::find_if(nails.begin(), nails.end(), [](const auto& shot) { return !shot.life; });
+    if (slot == nails.end())
+        return;
+    *slot = {};
+    slot->yaw = actor;
+    slot->life = 120;
+    for (unsigned axis = 0; axis < 3; ++axis)
+    {
+        const auto side = axis < 2 ? gs(e(actor, scrag_right + 2 * axis)) : 0;
+        const auto direction = gw(ticks ? -side : side);
+        slot->origin[axis] = gs(e(actor, scrag_center + 2 * axis) + game_q6_mul(direction, 14 * 8));
+        const auto target = field(e(actor, scrag_enemy), "ORIGIN", axis);
+        g(8 + 2 * axis) = gw(target - game_q6_mul(direction, 13 * 8) - slot->origin[axis]);
+    }
+    vector_length(true);
+    for (unsigned axis = 0; axis < 3; ++axis)
+        slot->delta[axis] = gs(15 * gs(g(2 + 2 * axis)));
+    ++sounds;
+    play_sound("wizard/wattack.wav", actor, 1);
+}
+
+// A nail yaw fits in a byte, leaving the higher values for monster owners.
+void GameplaySession::Impl::ogre_fire()
+{
+    auto slot = std::find_if(nails.begin(), nails.end(), [](const auto& shot) { return !shot.life; });
+    if (slot == nails.end())
+        return;
+    *slot = {};
+    slot->yaw = global("SELF");
+    const auto target = field(slot->yaw, "ENEMY");
+    for (unsigned axis = 0; axis < 3; ++axis)
+    {
+        slot->origin[axis] = gs(field(slot->yaw, "ORIGIN", axis));
+        g(8 + 2 * axis) = gw(field(target, "ORIGIN", axis) - slot->origin[axis]);
+    }
+    vector_length(true);
+    slot->delta = {gs(15 * gs(g(2))), gs(15 * gs(g(4))), 320};
+    slot->life = 50;
+    ++sounds;
+    play_sound("weapons/grenade.wav", slot->yaw, 1);
+}
+
+void GameplaySession::Impl::grenade_explode(NailProjectile& grenade)
+{
+    grenade.life = 0;
+    for (int i = 0; i < constant("QC_OGRE_BURSTS"); ++i)
+    {
+        const auto row = gib_records + 8*i;
+        if (e(burst_actor, row))
+            continue;
+        e(burst_actor, row) = gw(2 * constant("QC_OGRE_BURST_PHASES"));
+        for (unsigned axis = 0; axis < 3; ++axis)
+            e(burst_actor, row + 2 + 2*axis) = gw(grenade.origin[axis]);
+        break;
+    }
+    const auto projectile = gw(constant("QC_GRUNT_DROP"));
+    global("SELF") = projectile;
+    global("TIME") = clock;
+    for (unsigned axis = 0; axis < 3; ++axis)
+        field(projectile, "ORIGIN", axis) = gw(grenade.origin[axis]);
+    g(8) = projectile;
+    g(14) = field(projectile, "OWNER") = grenade.yaw;
+    g(20) = 40 * 64;
+    g(26) = 0; // world: no direct-hit exemption from T_RadiusDamage
+    budget = 32767;
+    invoke(gw(constant("QC_OGRE_RADIUS_DAMAGE")));
+    ++sounds;
+    play_sound("weapons/r_exp3.wav", projectile, 1);
+}
+
+void GameplaySession::Impl::grenade_flight(NailProjectile& grenade)
+{
+    if (global("TRACE_FRACTION") == 64)
+        return;
+
+    GamePoint normal{};
+    for (unsigned axis = 0; axis < 3; ++axis)
+    {
+        grenade.origin[axis] = gs(g(constant("QC_GLOBAL_TRACE_ENDPOS") + 2 * axis));
+        normal[axis] = gs(g(constant("QC_GLOBAL_TRACE_NORMAL") + 2 * axis));
+    }
+    const auto target = global("TRACE_ENT");
+    if (target && target != grenade.yaw && field(target, "TAKEDAMAGE") == 2 * 64)
+        return grenade_explode(grenade);
+
+    if (target != grenade.yaw)
+    {
+        ++sounds;
+        auto origin = grenade.origin;
+        origin[2] = gs(origin[2] - 22 * 8);
+        play_sound("weapons/bounce.wav", 0xf201, 2, 255, 64, sound_position_q3(origin));
+    }
+
+    // MOVETYPE_BOUNCE clips only the normal component with overbounce 1.5.
+    int dot = 0;
+    for (unsigned axis = 0; axis < 3; ++axis)
+    {
+        // One Q3 quantum of contact skin prevents the rounded endpoint
+        // from starting the next sweep inside a sloped BSP plane.
+        grenade.origin[axis] += (normal[axis] > 0) - (normal[axis] < 0);
+        dot += gs(game_q6_mul(gw(grenade.delta[axis]), gw(normal[axis])));
+    }
+    const auto impulse = game_q6_mul(gw(dot), 96);
+    for (unsigned axis = 0; axis < 3; ++axis)
+        grenade.delta[axis] = gs(grenade.delta[axis] - gs(game_q6_mul(impulse, gw(normal[axis]))));
+    // At corners the normal belongs to just one face. Back away from any
+    // adjacent solid face, falling back to the previous position if needed.
+    for (unsigned attempt = 0; attempt < 3; ++attempt)
+    {
+        if (!trace(grenade.origin, grenade.origin, true, false).hit)
+            break;
+        for (unsigned axis = 0; axis < 3; ++axis)
+        {
+            const auto prior = gs(g(8 + 2 * axis));
+            auto& coord = grenade.origin[axis];
+            coord = attempt == 2 ? prior : gs(coord + (prior > coord) - (prior < coord));
+        }
+    }
+    if (normal[2] >= 45 && grenade.delta[2] < 96) // normal.z > .7 and velocity.z < 60
+    {
+        grenade.delta = {};
+        grenade.remainder = {};
+        grenade.settled = true;
+    }
+}
+
 void GameplaySession::Impl::nail_tick()
 {
     for (auto& nail : nails)
     {
         if (!nail.life)
             continue;
+        const bool wizard = nail.yaw >= constant("QC_SCRAG_FIRST", 65536);
+        const bool grenade = !wizard && nail.yaw >= constant("QC_OGRE_FIRST", 65536);
+        if (grenade)
+        {
+            if (--nail.life == 0)
+            {
+                grenade_explode(nail);
+                continue;
+            }
+            if (nail.settled)
+                continue;
+            nail.delta[2] = gs(nail.delta[2] - 64);
+        }
         for (unsigned axis = 0; axis < 3; ++axis)
         {
             g(8 + 2 * axis) = gw(nail.origin[axis]);
@@ -703,10 +934,18 @@ void GameplaySession::Impl::nail_tick()
             g(14 + 2 * axis) = gw(nail.origin[axis]);
         }
         g(20) = 0;
-        g(26) = 512;
+        const bool trap = nail.yaw >= 256 && !grenade && !wizard;
+        const auto owner = gw(grenade || wizard ? nail.yaw : trap ? 0 : 512);
+        const auto damage = gw(trap && nail.yaw >= 512 ? 18 * 64 : 9 * 64);
+        g(26) = owner;
         const auto projectile = gw(constant("QC_GRUNT_DROP"));
         global("SELF") = projectile;
         trace_shot();
+        if (grenade)
+        {
+            grenade_flight(nail);
+            continue;
+        }
         if (global("TRACE_FRACTION") == 64)
         {
             --nail.life;
@@ -717,6 +956,12 @@ void GameplaySession::Impl::nail_tick()
         if (!target || !field(target, "TAKEDAMAGE"))
         {
             ++nail_world_hits;
+            if (wizard)
+            {
+                ++sounds;
+                play_sound("wizard/hit.wav", 0xf200, 0);
+                continue;
+            }
             spike_wall_impact();
             const auto random_byte = [this]() {
                 nail_effect_rng = gw((nail_effect_rng >> 1) ^ ((nail_effect_rng & 1) ? 0xb400 : 0));
@@ -744,21 +989,30 @@ void GameplaySession::Impl::nail_tick()
                 field(projectile, "ORIGIN", axis) = g(constant("QC_GLOBAL_TRACE_ENDPOS") + 2 * axis);
                 field(projectile, "VELOCITY", axis) = gw(nail.delta[axis]);
             }
-            g(8) = 9 * 64;
+            g(8) = damage;
             budget = 4096;
+            const auto prior_rng = shot_rng;
             invoke(gw(constant("QC_NAIL_BLOOD")));
+            if (constant("QC_CASTLE_FOG_ROW"))
+                shot_rng = prior_rng;
         }
-        global("SELF") = projectile;
-        global("TIME") = clock;
-        g(8) = target;
-        g(14) = projectile;
-        g(20) = field(projectile, "OWNER") = 512;
-        g(26) = 9 * 64;
-        for (unsigned axis = 0; axis < 3; ++axis)
-            field(projectile, "ORIGIN", axis) = g(std::size_t(constant("QC_GLOBAL_TRACE_ENDPOS")) + 2 * axis);
-        budget = 4096;
-        invoke(gw(constant("QC_NAIL_DAMAGE_FUNCTION")));
+        projectile_damage(target, owner, damage);
     }
+}
+
+void GameplaySession::Impl::projectile_damage(GameWord target, GameWord owner, GameWord damage)
+{
+    const auto projectile = gw(constant("QC_GRUNT_DROP"));
+    global("SELF") = projectile;
+    global("TIME") = clock;
+    g(8) = target;
+    g(14) = projectile;
+    g(20) = field(projectile, "OWNER") = owner;
+    g(26) = damage;
+    for (unsigned axis = 0; axis < 3; ++axis)
+        field(projectile, "ORIGIN", axis) = g(std::size_t(constant("QC_GLOBAL_TRACE_ENDPOS")) + 2 * axis);
+    budget = 4096;
+    invoke(gw(constant("QC_NAIL_DAMAGE_FUNCTION")));
 }
 
 void GameplaySession::Impl::notify_pickup(PickupNotice message)
@@ -790,6 +1044,7 @@ void GameplaySession::Impl::shell_touch()
     if (blocked)
         return;
     const auto origin = assets().manifest.at("worldOrigin");
+    const auto previous_shells = shell_mask;
     for (unsigned i = 0; i < unsigned(constant("QC_SHELL_COUNT")); ++i)
     {
         if (!(shell_mask & (1u << i)))
@@ -813,6 +1068,8 @@ void GameplaySession::Impl::shell_touch()
             }
         }
     }
+    if (constant("QC_E1M2_NAIL_COUNT") && previous_shells != shell_mask)
+        ++revision;
     if (constant("QC_ARMOR_COUNT"))
     {
         armor_angle_step = (armor_angle_step + 1) % 72;
@@ -873,14 +1130,18 @@ void GameplaySession::Impl::powerup_attack()
 
 void GameplaySession::Impl::powerup_tick()
 {
-    auto update = [&](const char* deadline, GameWord& next_warning, GameWord& pulses, std::int64_t item_bit) {
+    auto update = [&](const char* deadline, GameWord& next_warning, GameWord& pulses, std::int64_t item_bit,
+                      std::string_view before, std::string_view after) {
         auto& finish = field(512, deadline);
         if (!finish)
             return;
         if (clock > finish)
         {
             finish = next_warning = 0;
+            // A display NMI can sample the powerup tint before this service ends.
+            checkpoint(before);
             items_high &= ~gw(item_bit);
+            checkpoint(after);
         }
         else if (finish - clock < 3 * 64 && clock > next_warning)
         {
@@ -890,13 +1151,13 @@ void GameplaySession::Impl::powerup_tick()
             next_warning = gw(clock + 64);
         }
     };
-    update("SUPER_DAMAGE_FINISHED", quad_warn_next, quad_warning_pulses, constant("QC_POWERUP_0_ITEM_HIGH"));
+    update("SUPER_DAMAGE_FINISHED", quad_warn_next, quad_warning_pulses, constant("QC_POWERUP_0_ITEM_HIGH"),
+           "powerup.quadBefore", "powerup.quadAfter");
     if (constant("QC_POWERUP_COUNT") >= 2)
-    {
-        update("RADSUIT_FINISHED", suit_warn_next, suit_warning_pulses, constant("QC_POWERUP_1_ITEM_HIGH"));
-        if (gs(player("HEALTH")) > 0)
-            liquid_effects();
-    }
+        update("RADSUIT_FINISHED", suit_warn_next, suit_warning_pulses, constant("QC_POWERUP_1_ITEM_HIGH"),
+               "powerup.suitBefore", "powerup.suitAfter");
+    if (!liquid_nodes.empty() && gs(player("HEALTH")) > 0)
+        liquid_effects();
 }
 
 void GameplaySession::Impl::nail_touch()
@@ -1001,19 +1262,25 @@ void GameplaySession::Impl::armor_touch()
     }
 }
 
-int GameplaySession::Impl::environmental_damage(int points)
+void GameplaySession::Impl::apply_environmental_damage(int points)
 {
-    if ((!constant("QC_ARMOR_COUNT") && !constant("QC_CAMPAIGN_ITEMS")) || !player("ARMORTYPE"))
-        return points * 64;
-    auto& armor = field(512, "ARMORVALUE");
-    const int saved = std::min<int>(armor, armor_saving(player("ARMORTYPE"), gw(points * 64)));
-    armor = gw(armor - saved);
-    if (!armor)
+    if (god_mode)
+        return;
+    int damage = points * 64;
+    if ((constant("QC_ARMOR_COUNT") || constant("QC_CAMPAIGN_ITEMS")) && player("ARMORTYPE"))
     {
-        field(512, "ARMORTYPE") = 0;
-        field(512, "ITEMS") &= 0x1fff;
+        auto& armor = field(512, "ARMORVALUE");
+        const int saved = std::min<int>(armor, armor_saving(player("ARMORTYPE"), gw(damage)));
+        armor = gw(armor - saved);
+        damage -= saved;
+        if (!armor)
+        {
+            field(512, "ARMORTYPE") = 0;
+            field(512, "ITEMS") &= 0x1fff;
+        }
     }
-    return points * 64 - saved;
+    field(512, "HEALTH") = gw(gs(player("HEALTH")) - damage);
+    damage_flash = 4;
 }
 
 void GameplaySession::Impl::health_touch()
@@ -1044,7 +1311,7 @@ void GameplaySession::Impl::health_touch()
             continue;
         health = std::min(health + box.at("amount").get<int>() * 64, mega ? 250 * 64 : maximum);
         field(512, "HEALTH") = gw(health);
-        health_mask = gw(health_mask & ~(1u << i));
+        health_mask &= ~(1u << i);
         if (mega)
         {
             const auto number = i - static_cast<std::size_t>(constant("QC_REGULAR_HEALTH_COUNT"));
@@ -1100,7 +1367,22 @@ void GameplaySession::Impl::trace_shot()
         global("TRACE_ENT") = gw(constant("QC_BUTTON"));
     const auto brush_terminal = result.terminal;
     trace_actors(result, start, end);
+    if (self == 512 && !castle_button && !g(20) && !global("TRACE_ENT") &&
+        constant("QC_CASTLE_SHOT_TERMINAL") && brush_terminal == constant("QC_CASTLE_SHOT_TERMINAL"))
+    {
+        castle_button = 1;
+        ++sounds;
+        play_sound("buttons/airbut1.wav", 0xf080, 2);
+    }
     const bool player_trace = self == 512 || (self == constant("QC_GRUNT_DROP") && g(26) == 512);
+    if (!castle_panel && player_trace && !g(20) && !global("TRACE_ENT") && result.fraction < 4096 &&
+        constant("QC_CASTLE_PANEL_TERMINAL") && brush_terminal == constant("QC_CASTLE_PANEL_TERMINAL"))
+    {
+        castle_panel = 1;
+        sounds += 2;
+        play_sound("doors/basesec2.wav", 0xf081, 2);
+        play_sound("doors/basesec1.wav", 0xf081, 2);
+    }
     if (constant("QC_SECRET_DOOR_COUNT") && player_trace && !g(20) && !global("TRACE_ENT"))
     {
         secret_door_shot(brush_terminal);

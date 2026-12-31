@@ -2,7 +2,7 @@
 ; entries. Ordinary faces fall through without changing any live register.
 .macro GSU_COMPOSED_GOTO_IF_SELECTED target
         .local Ordinary
-.ifdef PLAYABLE_LAZY_WORLD_LIGHTMAP
+.ifdef PLAYABLE_EMPTY_COMPOSED
         ; Preserve the following instruction slots for the playable overlays.
         GSU_ABSOLUTE_GOTO Ordinary
         .res 8, $01
@@ -31,7 +31,7 @@ Done:
 .endmacro
 
 .macro GSU_COMPOSED_GOTO_LIGHTMAP_BLOCK8 alternate, ordinary
-.ifdef PLAYABLE_LAZY_WORLD_LIGHTMAP
+.ifdef PLAYABLE_EMPTY_COMPOSED
         GSU_ABSOLUTE_GOTO ordinary
         .res 12, $01
 .else

@@ -1,0 +1,1335 @@
+; Batched 512-byte-cached GSU sky compositor passes.
+; Included from SkyRenderer.sgs inside segment GSU_SKY_ROM_CODE.
+;
+; Memory layout (all in bank $71, RAMBR = 1):
+;   SKY_RUN_BUF   ($7C00, 128 x 4 B): { byte y, byte start_x, byte end_x, byte pad }
+;   SKY_EP_BUF    ($7E00,  72 x 16 B):
+;     Stage 0 writes: { byte u, byte v, ... }
+;     Stage 1 writes: { long Nx (+0), long Ny (+4), word SumLo (+8), word SumMid (+10), word SumHi (+12) }
+;     Stage 2a overwrites +8..+11 with: { word RootLo (+8), word RootHi (+10) }
+;     Stage 2b overwrites +0..+7  with: { long S (+0), long T (+4) }
+;     Stage 3a writes +8..+15     with: { long dS (+8), long dT (+12) }
+;   SKY_CHUNK_BUF ($8280,  64 x 6 B): { word left_ep, byte y, byte x, byte end_x, byte count_flags }
+;     count_flags bit 7 = full 32-px chunk (floor >> 5); bits 6..0 = pixel count (1..32).
+
+; Precompute per-frame trig constants once before scanning sky rows.
+; All trig inputs are signed Q6 in [-64, +64], so every hoisted 16-bit
+; constant fits comfortably inside signed 16-bit [-8192, +8192].
+SkyPrecomputeFrameConstants:
+        lm      R0, (YAW_SIN)
+        .repeat 6
+          add   R0
+        .endrepeat
+        sm      (SKY_C_64_YS), R0
+
+        lm      R0, (YAW_COS)
+        .repeat 6
+          add   R0
+        .endrepeat
+        sm      (SKY_C_64_YC), R0
+
+.if BSP_RENDER_SCALE = 3
+        lm      R0, (SKY_FOCAL_PITCH_COS)
+        lm      R6, (YAW_COS)
+        lmult
+        sm      (SKY_C_NX0_LO), R4
+        sm      (SKY_C_NX0_HI), R0
+
+        lm      R0, (SKY_FOCAL_PITCH_COS)
+        lm      R6, (YAW_SIN)
+        lmult
+        sm      (SKY_C_NY0_LO), R4
+        sm      (SKY_C_NY0_HI), R0
+
+        lm      R0, (SKY_FOCAL_PITCH_SIN)
+        sm      (SKY_C_FOCAL_PS), R0
+.else
+        lm      R0, (PITCH_COS)
+        lm      R6, (SKY_C_64_YC)
+        lmult
+        sm      (SKY_C_NX0_LO), R4
+        sm      (SKY_C_NX0_HI), R0
+
+        lm      R0, (PITCH_COS)
+        lm      R6, (SKY_C_64_YS)
+        lmult
+        sm      (SKY_C_NY0_LO), R4
+        sm      (SKY_C_NY0_HI), R0
+
+        lm      R0, (PITCH_SIN)
+        .repeat 6
+          add   R0
+        .endrepeat
+        sm      (SKY_C_FOCAL_PS), R0
+.endif
+
+        lm      R0, (PITCH_SIN)
+        lm      R6, (YAW_COS)
+        lmult
+        sm      (SKY_C_PS_YC), R4
+
+        lm      R0, (PITCH_SIN)
+        lm      R6, (YAW_SIN)
+        lmult
+        sm      (SKY_C_PS_YS), R4
+        ret
+        nop
+
+; Called from Window 0 when SKY_RUN_BUF fills mid-frame.
+SkyFlushRunsAndResume:
+        lm      R0, (SKY_SCAN_Y)
+        sm      (SKY_SAVED_SCAN_Y), R0
+        lm      R0, (SKY_MAPPED_Y)
+        sm      (SKY_SAVED_MAPPED_Y), R0
+        sm      (SKY_SAVED_ROW_BASE), R3
+        jal     SkyFlushRuns
+        nop
+        ; Drain deferred sky PLOTs before resuming raw RAM reads in Window 0.
+        move    R1, #0
+        move    R2, #0
+        rpix
+        lm      R0, (SKY_SAVED_SCAN_Y)
+        sm      (SKY_SCAN_Y), R0
+        lm      R2, (SKY_SAVED_MAPPED_Y)
+        sm      (SKY_MAPPED_Y), R2
+        lm      R3, (SKY_SAVED_ROW_BASE)
+        lm      R8, (SKY_SCAN_X)
+        lm      R9, (SKY_ROW_SCAN_END)
+        move    R0, #1
+        sm      (SKY_SCAN_RESUMING), R0
+        GSU_ABSOLUTE_GOTO SkyScanWindowStart
+
+; Convert collected 4-byte runs [SKY_RUN_BUF .. SKY_RUN_PTR) into batched
+; endpoint and chunk records, flushing whenever a batch reaches its cap.
+SkyFlushRuns:
+        sm      (SKY_FLUSH_RETURN), R11
+        lm      R0, (SKY_RUN_PTR)
+        iwt     R1, #SKY_RUN_BUF
+        cmp     R1
+        bne     @HasRuns
+        nop
+        GSU_ABSOLUTE_GOTO @FlushDone
+@HasRuns:
+        iwt     R10, #SKY_RUN_BUF
+        iwt     R8, #SKY_EP_BUF
+        iwt     R9, #SKY_CHUNK_BUF
+
+@NextRun:
+        lm      R0, (SKY_RUN_PTR)
+        cmp     R10
+        bne     @CheckBatchSpace
+        nop
+        GSU_ABSOLUTE_GOTO @RunsExhausted
+@CheckBatchSpace:
+        ; Ensure a worst-case viewport-wide run fits in the current batch.
+        iwt     R1, #SKY_EP_FLUSH_LIMIT+1
+        move    R0, R8
+        cmp     R1
+        bcs     @ExecuteMidBatch
+        nop
+        iwt     R1, #SKY_CHUNK_FLUSH_LIMIT+1
+        move    R0, R9
+        cmp     R1
+        bcc     @RunFits
+        nop
+@ExecuteMidBatch:
+        sm      (SKY_RUN_CURSOR), R10
+        sm      (SKY_EP_END), R8
+        sm      (SKY_CHUNK_END), R9
+        jal     SkyExecuteBatch
+        nop
+        lm      R10, (SKY_RUN_CURSOR)
+        iwt     R8, #SKY_EP_BUF
+        iwt     R9, #SKY_CHUNK_BUF
+
+@RunFits:
+        ; Read { byte y, byte run_x, byte end_x, byte pad }.
+        move    R3, #0
+        moveb   R3, (R10)               ; R3 = y
+        inc     R10
+        move    R4, #0
+        moveb   R4, (R10)               ; R4 = run_x
+        inc     R10
+        move    R5, #0
+        moveb   R5, (R10)               ; R5 = run_end
+        inc     R10
+        inc     R10                     ; skip pad byte
+
+        ; remain = run_end - run_x + 1.
+        move    R6, R5
+        with    R6
+        sub     R4
+        inc     R6                      ; R6 = remain
+
+        ; Emit initial left endpoint (run_x, y) at R8.
+        moveb   (R8), R4
+        inc     R8
+        moveb   (R8), R3
+        move    R7, R8
+        dec     R7                      ; R7 = left_ep
+        iwt     R0, #15
+        with    R8
+        add     R0                      ; R8 += 16 total
+
+@BuildChunk:
+        move    R1, R6
+        iwt     R0, #BSP_SKY_SPAN_MAXIMUM
+        cmp     R1
+        bcs     @CountReady
+        nop
+        move    R1, R0                  ; R1 = count = min(remain, max)
+@CountReady:
+        with    R6
+        sub     R1                      ; remain -= count
+        moves   R6, R6
+        beq     @FinalChunkRec
+        nop
+        ; Full non-final chunk: right endpoint is run_x + count.
+        move    R2, R4
+        with    R2
+        add     R1                      ; R2 = end_x
+        move    R0, R1
+        iwt     R12, #$80
+        or      R12                     ; R0 = count | $80
+        bra     @WriteChunkRec
+        nop
+@FinalChunkRec:
+        move    R2, R4
+        with    R2
+        add     R1
+        dec     R2                      ; R2 = end_x = run_x + count - 1
+        move    R0, R1                  ; R0 = count
+@WriteChunkRec:
+        ; { word left_ep, byte y, byte run_x, byte end_x, byte count_flags }
+        movew   (R9), R7
+        inc     R9
+        inc     R9
+        moveb   (R9), R3
+        inc     R9
+        moveb   (R9), R4
+        inc     R9
+        moveb   (R9), R2
+        inc     R9
+        moveb   (R9), R0
+        inc     R9
+
+        ; Emit right endpoint only when count > 1 (1-px chunk has 0 step).
+        move    R0, R1
+        dec     R0
+        beq     @ChunkRecDone
+        nop
+        moveb   (R8), R2
+        inc     R8
+        moveb   (R8), R3
+        move    R7, R8
+        dec     R7                      ; next chunk reuses this right endpoint
+        iwt     R0, #15
+        with    R8
+        add     R0
+@ChunkRecDone:
+        with    R4
+        add     R1                      ; run_x += count
+        moves   R6, R6
+        bne     @BuildChunk
+        nop
+        GSU_ABSOLUTE_GOTO @NextRun
+
+@RunsExhausted:
+        iwt     R0, #SKY_CHUNK_BUF
+        cmp     R9
+        beq     @ResetRunPtr
+        nop
+        sm      (SKY_EP_END), R8
+        sm      (SKY_CHUNK_END), R9
+        jal     SkyExecuteBatch
+        nop
+@ResetRunPtr:
+        iwt     R0, #SKY_RUN_BUF
+        sm      (SKY_RUN_PTR), R0
+@FlushDone:
+        lm      R11, (SKY_FLUSH_RETURN)
+        ret
+        nop
+
+SkyExecuteBatch:
+        sm      (SKY_BATCH_RETURN), R11
+        jal     SkyBatchStage1Rays
+        nop
+        jal     SkyBatchStage2aIsqrt
+        nop
+        jal     SkyBatchStage2bQuotients
+        nop
+        jal     SkyBatchStage3aDda
+        nop
+        jal     SkyBatchStage3bDraw
+        nop
+        lm      R11, (SKY_BATCH_RETURN)
+        ret
+        nop
+
+; ============================================================================
+; Window 1: Ray numerators + exact 48-bit squared magnitude (<= 512 B)
+; ============================================================================
+SkyBatchStage1Rays:
+        cache
+        sm      (SKY_STAGE_RETURN), R11
+        iwt     R10, #SKY_EP_BUF
+@Stage1Loop:
+        move    R0, #0
+        moveb   R0, (R10)               ; u
+        inc     R10
+        move    R1, #0
+        moveb   R1, (R10)               ; v
+        dec     R10
+        jal     SkyBuildRayNumerators
+        nop
+        move    R0, #0
+        sm      (SKY_SUM_LO), R0
+        sm      (SKY_SUM_MID), R0
+        sm      (SKY_SUM_HI), R0
+        lm      R4, (SKY_NX_LO)
+        movew   (R10), R4               ; ep+0 = Nx_lo
+        inc     R10
+        inc     R10
+        lm      R0, (SKY_NX_HI)
+        movew   (R10), R0               ; ep+2 = Nx_hi
+        inc     R10
+        inc     R10
+        jal     SkyAccumulateSignedComponent
+        nop
+        lm      R4, (SKY_NY_LO)
+        movew   (R10), R4               ; ep+4 = Ny_lo
+        inc     R10
+        inc     R10
+        lm      R0, (SKY_NY_HI)
+        movew   (R10), R0               ; ep+6 = Ny_hi
+        inc     R10
+        inc     R10
+        jal     SkyAccumulateSignedComponent
+        nop
+        lm      R4, (SKY_NZ_LO)
+        lm      R0, (SKY_NZ_HI)
+        jal     SkyAccumulateSignedComponent
+        nop
+        ; Store Sum48 (+8) into endpoint slot and advance to ep+16.
+        lm      R0, (SKY_SUM_LO)
+        movew   (R10), R0
+        inc     R10
+        inc     R10
+        lm      R0, (SKY_SUM_MID)
+        movew   (R10), R0
+        inc     R10
+        inc     R10
+        lm      R0, (SKY_SUM_HI)
+        movew   (R10), R0
+        move    R0, #4
+        with    R10
+        add     R0                      ; advance +16 total
+        lm      R0, (SKY_EP_END)
+        cmp     R10
+        beq     @Stage1Done
+        nop
+        GSU_ABSOLUTE_GOTO @Stage1Loop
+@Stage1Done:
+        lm      R11, (SKY_STAGE_RETURN)
+        ret
+        nop
+
+; Inputs: R0=u, R1=v. Outputs: SKY_NX/NY/NZ_LO/HI. Preserves R10, R11.
+; Direct leaf ABI so X2 SkyProjectExactEndpoint calls it unchanged.
+SkyBuildRayNumerators:
+.if BSP_RENDER_SCALE = 3
+        move    R2, R0
+        add     R0
+        add     R2
+        move    R2, R1
+        with    R1
+        add     R1
+        with    R1
+        add     R2
+.endif
+.ifndef PANEL_CHR_SEEK
+        move    R2, R0
+.endif
+.if BSP_RENDER_SCALE = 3
+        iwt     R3, #BSP_VIEW_CENTER_X * (2 * BSP_RENDER_SCALE - 3)
+.else
+        move    R3, #BSP_VIEW_CENTER_X * (2 * BSP_RENDER_SCALE - 3)
+.endif
+.ifdef PANEL_CHR_SEEK
+        lm      R2, (WEAPON_BOB_DELTAS)
+        to      R3
+        sub     R3
+        move    R7, R3                  ; R7 = du
+.else
+        with    R2
+        sub     R3
+        move    R7, R2                  ; R7 = du
+        move    R2, #BSP_VIEW_CENTER_Y * (2 * BSP_RENDER_SCALE - 3)
+.endif
+        with    R2
+        sub     R1
+        move    R8, R2                  ; R8 = dv
+
+        ; Nx = C_NX0 - du*C_64_YS - dv*C_PS_YC
+        move    R0, R7
+        lm      R6, (SKY_C_64_YS)
+        lmult
+        lm      R1, (SKY_C_NX0_LO)
+        lm      R2, (SKY_C_NX0_HI)
+        with    R1
+        sub     R4
+        with    R2
+        sbc     R0
+        move    R0, R8
+        lm      R6, (SKY_C_PS_YC)
+        lmult
+        with    R1
+        sub     R4
+        with    R2
+        sbc     R0
+        sm      (SKY_NX_LO), R1
+        sm      (SKY_NX_HI), R2
+
+        ; Ny = C_NY0 + du*C_64_YC - dv*C_PS_YS
+        move    R0, R7
+        lm      R6, (SKY_C_64_YC)
+        lmult
+        lm      R1, (SKY_C_NY0_LO)
+        lm      R2, (SKY_C_NY0_HI)
+        with    R1
+        add     R4
+        with    R2
+        adc     R0
+        move    R0, R8
+        lm      R6, (SKY_C_PS_YS)
+        lmult
+        with    R1
+        sub     R4
+        with    R2
+        sbc     R0
+        sm      (SKY_NY_LO), R1
+        sm      (SKY_NY_HI), R2
+
+        ; Nz = 192 * (focal_ps + dv*pc)
+        move    R0, R8
+        lm      R6, (PITCH_COS)
+        lmult
+        lm      R0, (SKY_C_FOCAL_PS)
+        add     R4
+        iwt     R6, #192
+        lmult
+        sm      (SKY_NZ_LO), R4
+        sm      (SKY_NZ_HI), R0
+        ret
+        nop
+
+; Convert signed R0:R4 to unsigned magnitude and accumulate its 48-bit square.
+; Preserves R10, R11.
+SkyAccumulateSignedComponent:
+        moves   R0, R0
+        bpl     @MagReady
+        nop
+        move    R1, #0
+        with    R1
+        sub     R4
+        move    R2, #0
+        with    R2
+        sbc     R0
+        move    R4, R1
+        move    R0, R2
+@MagReady:
+        move    R8, R4
+        move    R9, R0
+        move    R2, R9
+        with    R2
+        add     R2
+        move    R0, R8
+        moves   R0, R0
+        bpl     @BaseReady
+        nop
+        inc     R2
+@BaseReady:
+        iwt     R1, #$7FFF
+        with    R8
+        and     R1
+
+        move    R0, R8
+        move    R6, R8
+        lmult
+        move    R7, R4                  ; sq_lo
+        move    R3, R0                  ; sq_mid
+        move    R5, #0                  ; sq_hi
+
+        move    R0, R8
+        move    R6, R2
+        lmult
+        with    R3
+        add     R4
+        with    R5
+        adc     R0
+
+        move    R0, R2
+        move    R6, R2
+        lmult
+        move    R1, R4
+        with    R1
+        lob
+        with    R1
+        swap
+        .repeat 6
+          with  R1
+          add   R1
+        .endrepeat
+        move    R2, R4
+        with    R2
+        lsr
+        with    R2
+        lsr
+        with    R3
+        add     R1
+        with    R5
+        adc     R2
+
+        lm      R0, (SKY_SUM_LO)
+        add     R7
+        sm      (SKY_SUM_LO), R0
+        lm      R0, (SKY_SUM_MID)
+        adc     R3
+        sm      (SKY_SUM_MID), R0
+        lm      R0, (SKY_SUM_HI)
+        adc     R5
+        sm      (SKY_SUM_HI), R0
+        ret
+        nop
+SkyBatchStage1End:
+.assert SkyBatchStage1End - (SkyBatchStage1Rays & $FFFFF0) <= 512, lderror, "Sky stage 1 exceeds 512B cache"
+
+; ============================================================================
+; Window 2a: Restoring 48-bit integer square root (<= 512 B)
+; ============================================================================
+SkyBatchStage2aIsqrt:
+        cache
+        iwt     R10, #SKY_EP_BUF
+@Stage2aLoop:
+        move    R0, #8
+        with    R10
+        add     R0
+        movew   R4, (R10)               ; SumLo
+        inc     R10
+        inc     R10
+        movew   R5, (R10)               ; SumMid
+        inc     R10
+        inc     R10
+        movew   R6, (R10)               ; SumHi
+
+.if BSP_RENDER_SCALE = 2
+        ; X2: exact Q3 nearest root of SUM[41:0] << 6.
+        .repeat 6
+          with  R4
+          add   R4
+          with  R5
+          adc   R5
+          with  R6
+          adc   R6
+        .endrepeat
+        move    R8, R6
+        with    R8
+        hib
+        .repeat 6
+          with  R8
+          lsr
+        .endrepeat
+        move    R9, #0
+        move    R12, #0
+        move    R13, #0
+        moves   R8, R8
+        beq     @X2SeedReady
+        nop
+        inc     R12
+        dec     R8
+@X2SeedReady:
+        .repeat 2
+          with  R4
+          add   R4
+          with  R5
+          adc   R5
+          with  R6
+          adc   R6
+        .endrepeat
+        move    R7, #23
+@X2DigitLoop:
+        .repeat 2
+          with  R4
+          add   R4
+          with  R5
+          adc   R5
+          with  R6
+          adc   R6
+          with  R8
+          rol
+          with  R9
+          rol
+        .endrepeat
+        with    R12
+        add     R12
+        with    R13
+        adc     R13
+        move    R2, R12
+        move    R3, R13
+        with    R2
+        add     R2
+        with    R3
+        adc     R3
+        inc     R2
+        with    R8
+        sub     R2
+        with    R9
+        sbc     R3
+        bcc     @X2RestoreTrial
+        nop
+        inc     R12
+        bra     @X2DigitDone
+        nop
+@X2RestoreTrial:
+        with    R8
+        add     R2
+        with    R9
+        adc     R3
+@X2DigitDone:
+        dec     R7
+        bne     @X2DigitLoop
+        nop
+        with    R8
+        sub     R12
+        with    R9
+        sbc     R13
+        bcc     @PublishRoot
+        nop
+        with    R8
+        or      R9
+        beq     @PublishRoot
+        nop
+        move    R0, #1
+        with    R12
+        add     R0
+        move    R0, #0
+        with    R13
+        adc     R0
+.else
+        ; X3: exact 3/4 magnitude threshold rounding on SUM[42:0].
+        move    R2, R4
+        move    R3, R5
+        move    R8, R6
+        with    R8
+        hib
+        with    R8
+        and     #7
+        move    R9, #0
+        move    R12, #0
+        move    R13, #0
+        moves   R8, R8
+        beq     @X3TopReady
+        nop
+        move    R12, #1
+        move    R0, R8
+        and     #4
+        beq     @X3TopOne
+        nop
+        move    R12, #2
+        with    R8
+        sub     #3
+@X3TopOne:
+        dec     R8
+@X3TopReady:
+        with    R4
+        lob
+        with    R4
+        swap
+        with    R5
+        lob
+        with    R5
+        swap
+        with    R2
+        hib
+        with    R5
+        or      R2
+        with    R6
+        lob
+        with    R6
+        swap
+        with    R3
+        hib
+        with    R6
+        or      R3
+        move    R7, #20
+@X3DigitLoop:
+        .repeat 2
+          with  R4
+          add   R4
+          with  R5
+          adc   R5
+          with  R6
+          adc   R6
+          with  R8
+          rol
+          with  R9
+          rol
+        .endrepeat
+        with    R12
+        add     R12
+        with    R13
+        adc     R13
+        move    R2, R12
+        move    R3, R13
+        with    R2
+        add     R2
+        with    R3
+        adc     R3
+        inc     R2
+        with    R8
+        sub     R2
+        with    R9
+        sbc     R3
+        bcc     @X3RestoreTrial
+        nop
+        inc     R12
+        bra     @X3DigitDone
+        nop
+@X3RestoreTrial:
+        with    R8
+        add     R2
+        with    R9
+        adc     R3
+@X3DigitDone:
+        dec     R7
+        bne     @X3DigitLoop
+        nop
+        move    R4, R12
+        move    R5, R13
+        with    R5
+        lsr
+        with    R4
+        ror
+        with    R4
+        add     R12
+        with    R5
+        adc     R13
+        move    R0, R12
+        and     #1
+        inc     R0
+        with    R4
+        add     R0
+        move    R0, #0
+        with    R5
+        adc     R0
+        with    R8
+        sub     R4
+        with    R9
+        sbc     R5
+        bcc     @PublishRoot
+        nop
+        move    R0, #1
+        with    R12
+        add     R0
+        move    R0, #0
+        with    R13
+        adc     R0
+.endif
+
+@PublishRoot:
+        dec     R10
+        dec     R10                     ; R10 = ep + 10
+        movew   (R10), R13              ; RootHi
+        dec     R10
+        dec     R10                     ; R10 = ep + 8
+        movew   (R10), R12              ; RootLo
+        move    R0, #8
+        with    R10
+        add     R0                      ; R10 = ep + 16
+        lm      R0, (SKY_EP_END)
+        cmp     R10
+        beq     @Stage2aDone
+        nop
+        GSU_ABSOLUTE_GOTO @Stage2aLoop
+@Stage2aDone:
+        ret
+        nop
+SkyBatchStage2aEnd:
+.assert SkyBatchStage2aEnd - (SkyBatchStage2aIsqrt & $FFFFF0) <= 512, lderror, "Sky stage 2a exceeds 512B cache"
+
+; ============================================================================
+; Window 2b: Signed quotients + phase add (<= 512 B)
+; ============================================================================
+SkyBatchStage2bQuotients:
+        cache
+        sm      (SKY_STAGE_RETURN), R11
+        iwt     R10, #SKY_EP_BUF
+@Stage2bLoop:
+        move    R0, #8
+        with    R10
+        add     R0
+        movew   R0, (R10)               ; RootLo
+        sm      (SKY_ROOT_LO), R0
+        inc     R10
+        inc     R10
+        movew   R0, (R10)               ; RootHi
+        sm      (SKY_ROOT_HI), R0
+        move    R0, #10
+        with    R10
+        sub     R0                      ; R10 = ep + 0
+
+        ; S (+0) and T (+4) = signedQuotient(N, Root) + Phase
+        move    R12, #2
+@Stage2bAxisLoop:
+        movew   R4, (R10)
+        inc     R10
+        inc     R10
+        movew   R0, (R10)
+        jal     SkySignedQuotientReg
+        nop
+        lm      R2, (SKY_PHASE_LO)
+        lm      R3, (SKY_PHASE_HI)
+        to      R0
+        from    R4
+        add     R2
+        with    R5
+        adc     R3
+        dec     R10
+        dec     R10
+        movew   (R10), R0               ; S_lo / T_lo
+        inc     R10
+        inc     R10
+        movew   (R10), R5               ; S_hi / T_hi
+        inc     R10
+        inc     R10                     ; next axis
+        dec     R12
+        bne     @Stage2bAxisLoop
+        nop
+
+        move    R0, #8
+        with    R10
+        add     R0                      ; R10 = ep + 16
+        lm      R0, (SKY_EP_END)
+        cmp     R10
+        beq     @Stage2bDone
+        nop
+        GSU_ABSOLUTE_GOTO @Stage2bLoop
+@Stage2bDone:
+        lm      R11, (SKY_STAGE_RETURN)
+        ret
+        nop
+
+; Input: R0:R4 = signed numerator. Reads SKY_ROOT_LO/HI.
+; Output: R5:R4 = signed quotient. Preserves R10, R11.
+SkySignedQuotientReg:
+        move    R1, #0
+        sm      (SKY_SIGN), R1
+        moves   R0, R0
+        bpl     @QMagReady
+        nop
+        move    R1, #1
+        sm      (SKY_SIGN), R1
+        move    R1, #0
+        with    R1
+        sub     R4
+        move    R2, #0
+        with    R2
+        sbc     R0
+        move    R4, R1
+        move    R0, R2
+@QMagReady:
+        move    R8, R4
+        move    R9, R0
+        move    R2, R9
+        with    R2
+        add     R2
+        move    R0, R8
+        moves   R0, R0
+        bpl     @QBaseReady
+        nop
+        inc     R2
+@QBaseReady:
+        iwt     R1, #$7FFF
+        with    R8
+        and     R1
+        move    R0, R8
+        iwt     R6, #BSP_SKY_PROJECTION_SCALE
+        lmult
+        move    R8, R4
+        move    R9, R0
+        move    R0, R2
+        iwt     R6, #BSP_SKY_PROJECTION_SCALE
+        lmult
+        move    R1, R4
+        move    R2, R4
+        with    R1
+        and     #1
+        beq     @QLowReady
+        nop
+        iwt     R1, #$8000
+@QLowReady:
+        with    R2
+        lsr
+        with    R8
+        add     R1
+        with    R9
+        adc     R2
+.if BSP_RENDER_SCALE = 2
+        move    R7, #0
+        .repeat 3
+          with  R8
+          add   R8
+          with  R9
+          adc   R9
+          with  R7
+          adc   R7
+        .endrepeat
+        move    R5, R8                  ; numerator mid word
+        move    R4, #0                  ; numerator low word
+        move    R8, R9                  ; remainder lo (hi word)
+        move    R9, R7                  ; remainder hi (top word)
+.else
+        move    R5, R8                  ; numerator mid word
+        move    R4, #0                  ; numerator low word
+        move    R8, R9                  ; remainder lo (hi word)
+        move    R9, #0                  ; remainder hi
+.endif
+        lm      R2, (SKY_ROOT_LO)
+        lm      R3, (SKY_ROOT_HI)
+        move    R7, #32
+@DivideLoop:
+        with    R4
+        add     R4
+        with    R5
+        adc     R5
+        with    R8
+        rol
+        with    R9
+        rol
+        move    R0, R9
+        cmp     R3
+        bcc     @DivideNext
+        nop
+        bne     @SubtractDenom
+        nop
+        move    R0, R8
+        cmp     R2
+        bcc     @DivideNext
+        nop
+@SubtractDenom:
+        with    R8
+        sub     R2
+        with    R9
+        sbc     R3
+        inc     R4
+@DivideNext:
+        dec     R7
+        bne     @DivideLoop
+        nop
+        lm      R0, (SKY_SIGN)
+        moves   R0, R0
+        beq     @QDone
+        nop
+        move    R1, #0
+        with    R1
+        sub     R4
+        move    R2, #0
+        with    R2
+        sbc     R5
+        move    R4, R1
+        move    R5, R2
+@QDone:
+        ret
+        nop
+SkyBatchStage2bEnd:
+.assert SkyBatchStage2bEnd - (SkyBatchStage2bQuotients & $FFFFF0) <= 512, lderror, "Sky stage 2b exceeds 512B cache"
+
+; ============================================================================
+; Window 3a: Perspective chunk DDA steps (<= 512 B)
+; ============================================================================
+.if BSP_RENDER_SCALE = 2
+SkyBatchStage3aDda:
+        cache
+        sm      (SKY_STAGE_RETURN), R11
+        iwt     R10, #SKY_CHUNK_BUF
+@Stage3aLoop:
+        movew   R3, (R10)               ; R3 = left_ep
+        move    R0, #5
+        with    R10
+        add     R0
+        move    R0, #0
+        moveb   R0, (R10)               ; count_flags
+        inc     R10                     ; R10 = next chunk_rec
+        move    R1, R0
+        iwt     R2, #$7F
+        and     R2                      ; R0 = count (1..32)
+        sm      (SKY_CHUNK_COUNT), R0
+        dec     R0
+        bne     @HasIntervals
+        nop
+        ; 1-pixel chunk: zero dS and dT.
+        move    R0, #8
+        with    R3
+        add     R0
+        move    R1, #0
+        .repeat 4, idx
+          movew (R3), R1
+          .if idx < 3
+            inc R3
+            inc R3
+          .endif
+        .endrepeat
+        GSU_ABSOLUTE_GOTO @Stage3aNext
+@HasIntervals:
+        iwt     R2, #$80
+        with    R1
+        and     R2                      ; R1 = full flag
+        sm      (SKY_CHUNK_FULL), R1
+
+        ; S step (+0 -> +8) and T step (+4 -> +12): (left_ep+16) - left_ep
+        move    R12, #2
+@DdaAxisLoop:
+        movew   R4, (R3)
+        inc     R3
+        inc     R3
+        movew   R5, (R3)
+        move    R0, #14
+        with    R3
+        add     R0                      ; R3 = right_ep
+        movew   R0, (R3)
+        with    R0
+        sub     R4
+        move    R4, R0
+        inc     R3
+        inc     R3
+        movew   R0, (R3)
+        with    R0
+        sbc     R5
+        jal     SkyComputeDdaStepReg
+        nop
+        move    R0, #10
+        with    R3
+        sub     R0                      ; R3 = left_ep + 8 / +12
+        movew   (R3), R4
+        inc     R3
+        inc     R3
+        movew   (R3), R5
+        move    R0, #6
+        with    R3
+        sub     R0                      ; R3 = left_ep + 4 (for T)
+        dec     R12
+        bne     @DdaAxisLoop
+        nop
+@Stage3aNext:
+        lm      R0, (SKY_CHUNK_END)
+        cmp     R10
+        beq     @Stage3aDone
+        nop
+        GSU_ABSOLUTE_GOTO @Stage3aLoop
+@Stage3aDone:
+        lm      R11, (SKY_STAGE_RETURN)
+        ret
+        nop
+
+; Input: R0:R4 = signed 32-bit delta, SKY_CHUNK_FULL, SKY_CHUNK_COUNT.
+; Output: R5:R4 = signed DDA step. Preserves R3, R10, R11.
+SkyComputeDdaStepReg:
+        lm      R1, (SKY_CHUNK_FULL)
+        moves   R1, R1
+        beq     @PartialStep
+        nop
+        move    R5, R0
+        .repeat 5
+          with  R5
+          asr
+          with  R4
+          ror
+        .endrepeat
+        ret
+        nop
+@PartialStep:
+        move    R9, #0                  ; sign = 0
+        moves   R0, R0
+        bpl     @PDeltaPos
+        nop
+        move    R9, #1                  ; sign = 1
+        move    R1, #0
+        with    R1
+        sub     R4
+        move    R2, #0
+        with    R2
+        sbc     R0
+        move    R4, R1
+        move    R0, R2
+@PDeltaPos:
+        move    R5, R0                  ; R5:R4 = abs(delta)
+        lm      R6, (SKY_CHUNK_COUNT)
+        dec     R6                      ; R6 = denom (1..31)
+        move    R8, #0                  ; remainder (always <= 61)
+        move    R7, #32
+@PDivLoop:
+        with    R4
+        add     R4
+        with    R5
+        adc     R5
+        with    R8
+        rol
+        move    R0, R8
+        cmp     R6
+        bcc     @PNoSub
+        nop
+        with    R8
+        sub     R6
+        inc     R4
+@PNoSub:
+        dec     R7
+        bne     @PDivLoop
+        nop
+        moves   R9, R9
+        beq     @PDone
+        nop
+        move    R1, #0
+        with    R1
+        sub     R4
+        move    R2, #0
+        with    R2
+        sbc     R5
+        move    R4, R1
+        move    R5, R2
+@PDone:
+        ret
+        nop
+SkyBatchStage3aEnd:
+.assert SkyBatchStage3aEnd - (SkyBatchStage3aDda & $FFFFF0) <= 512, lderror, "Sky stage 3a exceeds 512B cache"
+
+; Cold ABI adapter preserved for X2 SkyExactRestartChunk.
+SkyPrepareDdaStep:
+        sm      (SKY_STEP_RETURN), R11
+        lm      R0, (SKY_CHUNK_COUNT)
+        dec     R0
+        bne     @AdaptIntervals
+        nop
+        move    R0, #0
+        sm      (SKY_WORK_LO), R0
+        sm      (SKY_WORK_HI), R0
+        bra     @AdaptDone
+        nop
+@AdaptIntervals:
+        lm      R4, (SKY_WORK_LO)
+        lm      R0, (SKY_WORK_HI)
+        jal     SkyComputeDdaStepReg
+        nop
+        sm      (SKY_WORK_LO), R4
+        sm      (SKY_WORK_HI), R5
+@AdaptDone:
+        lm      R11, (SKY_STEP_RETURN)
+        ret
+        nop
+.endif
+
+; ============================================================================
+; Window 3b: Textured two-layer sky pixel plotting (<= 512 B)
+; ============================================================================
+SkyBatchStage3bDraw:
+        cache
+        sm      (SKY_STAGE_RETURN), R11
+        iwt     R0, #SKY_CHUNK_BUF
+        sm      (SKY_CUR_PTR), R0
+        bra     SkyBatchStage3bChunkEntry
+        nop
+SkyBatchStage3bRecache:
+        cache
+SkyBatchStage3bChunkEntry:
+        lm      R10, (SKY_CUR_PTR)
+        movew   R11, (R10)              ; R11 = left_ep
+        inc     R10
+        inc     R10
+        move    R0, #0
+        moveb   R0, (R10)               ; y
+        sm      (SKY_SCAN_Y), R0
+        iwt     R1, #GSU_TEXTURE_COORD_MAP_OFFSET
+        with    R1
+        add     R0
+        moveb   R0, (R1)
+        sm      (SKY_MAPPED_Y), R0
+        inc     R10
+        move    R0, #0
+        moveb   R0, (R10)               ; chunk_x
+        sm      (SKY_CHUNK_X), R0
+.if BSP_RENDER_SCALE = 2
+        sm      (SF_CHUNK_START), R0
+        move    R1, #0
+        sm      (SF_CHUNK_EXACT), R1
+.endif
+        inc     R10
+        move    R1, #0
+        moveb   R1, (R10)               ; end_x
+        sm      (SKY_CHUNK_ENDPOINT_X), R1
+        inc     R10
+        move    R1, #0
+        moveb   R1, (R10)               ; count_flags
+        inc     R10
+        sm      (SKY_CUR_PTR), R10      ; saved next chunk_ptr
+        move    R2, R1
+        iwt     R12, #$80
+        with    R2
+        and     R12
+        sm      (SKY_CHUNK_FULL), R2
+        iwt     R12, #$7F
+        with    R1
+        and     R12
+        move    R12, R1                 ; R12 = count
+        sm      (SKY_CHUNK_COUNT), R1
+
+        ; Load DDA state { S_lo, S_hi, T_lo, T_hi, dS_lo, dS_hi, dT_lo, dT_hi } from left_ep.
+        movew   R3, (R11)
+        inc     R11
+        inc     R11
+        movew   R4, (R11)
+        inc     R11
+        inc     R11
+        movew   R5, (R11)
+        inc     R11
+        inc     R11
+        movew   R6, (R11)
+        inc     R11
+        inc     R11
+        movew   R7, (R11)
+        inc     R11
+        inc     R11
+        movew   R8, (R11)
+        inc     R11
+        inc     R11
+        movew   R9, (R11)
+        inc     R11
+        inc     R11
+        movew   R10, (R11)
+
+        iwt     R11, #GSU_TEXTURE_COORD_MAP_OFFSET
+        with    R11
+        add     R0                      ; R11 = coord_map + chunk_x
+.if BSP_RENDER_SCALE = 2
+        iwt     R13, #SkyPlotMaybeExactSample
+        bra     SkyPlotMaybeExactSample
+        nop
+SkyReloadChunkPixels:
+        lm      R3, (SKY_DDA_S_LO)
+        lm      R4, (SKY_DDA_S_HI)
+        lm      R5, (SKY_DDA_T_LO)
+        lm      R6, (SKY_DDA_T_HI)
+        lm      R7, (SKY_STEP_S_LO)
+        lm      R8, (SKY_STEP_S_HI)
+        lm      R9, (SKY_STEP_T_LO)
+        lm      R10, (SKY_STEP_T_HI)
+        lm      R0, (SKY_CHUNK_X)
+        lm      R12, (SKY_CHUNK_COUNT)
+        iwt     R11, #GSU_TEXTURE_COORD_MAP_OFFSET
+        with    R11
+        add     R0
+        iwt     R13, #SkyPlotSample
+        bra     SkyPlotSample
+        nop
+SkyPlotMaybeExactSample:
+        ; The complete Q3/float/DDA proof bounds either coordinate by 71 Q16.
+        ; A 72-unit closed envelope is conservative at both wrap boundaries.
+        iwt     R1, #72
+        iwt     R2, #144
+        move    R0, R3
+        add     R1
+        cmp     R2
+        bcc     @CheckEnvelope
+        nop
+        move    R0, R5
+        add     R1
+        cmp     R2
+        bcs     SkyPlotSample
+        nop
+@CheckEnvelope:
+        GSU_ABSOLUTE_GOTO SkyCheckColorEnvelope
+.else
+        iwt     R13, #SkyPlotSample
+.endif
+
+SkyPlotSample:
+.assert (BSP_SKY_COORD_MASK >> BSP_SKY_COORD_FRACTION_BITS) <= $7F, error, "Sky mask must fit positive IBT"
+        move    R2, #(BSP_SKY_COORD_MASK >> BSP_SKY_COORD_FRACTION_BITS)
+        lm      R1, (SKY_PHASE_HI)
+        to      R0
+        from    R4
+        add     R1
+        and     R2
+        to      R1
+        from    R6
+        add     R1
+        with    R1
+        and     R2
+        with    R1
+        swap
+        with    R1
+        add     R0
+        lm      R0, (SKY_TEXTURE_ADDRESS)
+        with    R1
+        add     R0
+        GSU_SET_ROM_BUFFER_ADDRESS R1
+        to      R0
+        getb
+        moves   R0, R0
+        bne     @SkyColorReady
+        nop
+
+        to      R0
+        from    R4
+        and     R2
+        to      R1
+        from    R6
+        and     R2
+        with    R1
+        swap
+        with    R1
+        add     R0
+        lm      R0, (SKY_TEXTURE_ADDRESS)
+        iwt     R2, #BSP_SKY_LAYER_SIZE
+        add     R2
+        with    R1
+        add     R0
+        GSU_SET_ROM_BUFFER_ADDRESS R1
+        to      R0
+        getb
+@SkyColorReady:
+        color
+        moveb   R1, (R11)
+        lm      R2, (SKY_MAPPED_Y)
+SkyPlotPixel:
+        plot
+        with    R3
+        add     R7
+        with    R4
+        adc     R8
+        with    R5
+        add     R9
+        with    R6
+        adc     R10
+        inc     R11
+        loop
+        nop
+        lm      R0, (SKY_CUR_PTR)
+        lm      R1, (SKY_CHUNK_END)
+        cmp     R1
+        beq     @Stage3bDone
+        nop
+.if BSP_RENDER_SCALE = 2
+        lm      R0, (SF_CHUNK_EXACT)
+        moves   R0, R0
+        beq     @Stage3bNext
+        nop
+        GSU_ABSOLUTE_GOTO SkyBatchStage3bRecache
+@Stage3bNext:
+.endif
+        GSU_ABSOLUTE_GOTO SkyBatchStage3bChunkEntry
+@Stage3bDone:
+        lm      R11, (SKY_STAGE_RETURN)
+        ret
+        nop
+SkyPixelLoopEnd:
+.assert SkyPixelLoopEnd - (SkyBatchStage3bDraw & $FFFFF0) <= 512, lderror, "Sky stage 3b exceeds 512B cache"

@@ -1,4 +1,4 @@
-; Fixed frame pipeline; code generation emits a separate fly3x copy.
+; Fixed frame pipeline; code generation emits a separate X3 copy.
 .include "Viewport.i"
 .include "FrameImage.s"
 FrameMain:
@@ -46,8 +46,26 @@ CheckRenderedRevision:
         lda     frame_ready
         beq     @QueueReady
 @QueueService:
-.ifdef PLAYABLE_E1M1_PREFETCH_GAMEPLAY
+.if .defined(PLAYABLE_E1M1_PREFETCH_GAMEPLAY) && .defined(PLAYABLE_FX3_PLANE_DISTANCE)
         jsl     ServiceQueueWaitGameplay
+        bra     @WaitForQueue
+.elseif .defined(PLAYABLE_E1M1_PREFETCH_GAMEPLAY)
+        ; With both pages occupied, use the upload wait for an already
+        ; admitted step. This map can simulate without taking the FX3.
+        lda     qc_input_tick
+        cmp     f:quakec_last_tick
+        beq     @WaitForQueue
+        lda     f:FX3_R15
+        ora     runtime_menu_open
+  .ifdef PLAYABLE_WEAPON_OBJ
+        ora     weapon_obj_menu_pending
+  .endif
+        bne     @WaitForQueue
+        lda     upload_active
+        beq     @WaitForQueue
+        lda     frame_ready
+        beq     @QueueReady
+        jsl     QuakeCService
         bra     @WaitForQueue
 .else
         lda     frame_ready
@@ -76,6 +94,10 @@ CheckRenderedRevision:
 .ifdef PLAYABLE_MAP_ID
         lda     render_death_view
         beq     :+
+  .ifdef PANEL_CHR_SEEK
+        lda     staging_death_view
+        bne     :+                      ; The exit already owns this page.
+  .endif
         lda     render_camera+10
         and     #$00FF
         cmp     #2
@@ -113,13 +135,17 @@ RendererOutputReady:
 .endif
 RendererCompositeReady:
 .ifdef PLAYABLE_MAP_ID
-        ; The death page borrows the hot mirror until its WRAM copy commits.
+        ; Both the death page and the lower panel pass need exclusive
+        ; ownership until the WRAM copy commits.
         lda     staging_death_view
-        bne     :+
+        bne     StageExclusive
 .endif
         jsr     TryStartOverlappedSelector
 .ifdef PLAYABLE_MAP_ID
-:
+  .ifndef PANEL_CHR_SEEK
+StageExclusive:
+  .endif
+StageOverlapDone:
 .endif
         RW      a8
         lda     temporal_stage_metadata_only
@@ -170,6 +196,17 @@ FrameReadyPublished:
         jsr     RestoreStagingWorld
 .endif
         jmp     MainLoop
+.ifdef PANEL_CHR_SEEK
+StageExclusive:
+        cmp     #2
+        bne     :+
+        stz     staging_death_view
+        stz     prefetched_selector_valid
+        stz     overlap_selector_active
+        jsl     PANEL_ENTRY(PanelCenterWorld)
+:
+        jmp     StageOverlapDone
+.endif
 DiscardStaleFrameBeforeSelector:
         stz     stage_frame_required
         jmp     MainLoop
@@ -260,10 +297,22 @@ StageCommandLiveCamera:
         sta     render_camera+8
 StageCommandCameraReady:
 .ifdef PLAYABLE_SWITCHED_LIGHTS
+  .if .defined(PLAYABLE_RESIDENT_WORLD) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_RESIDENT_WORLD_X3))
+        lda     switched_render_mask
+        pha
         jsl     SwitchedFrameMask
         sta     switched_render_mask
+        eor     1,s
+        beq     :+
+        lda     #0
+        sta     f:GSU_DATA_BASE+GSU_RESIDENT_WORLD_STATUS
+:       plx
+  .else
+        jsl     SwitchedFrameMask
+        sta     switched_render_mask
+  .endif
 .endif
-        ; Resolve into the unpublished snapshot; flight freezes its last seqlock state.
+        ; Bind the brush state to this unpublished camera snapshot.
         stz     render_brush_visual_state
         lda     technique
         and     #$00FF
@@ -279,28 +328,22 @@ StageCommandResolveBrushState:
         asl
         tax
         lda     f:BSP_BRUSH_ROWSTATE_CPU_ADDRESS,x
-        sta     render_brush_visual_state
-        bra     StageCommandCompleteFlyBrushState
 .else
         lda     brush_visual_state
-        sta     render_brush_visual_state
-        lda     render_brush_visual_state
-        bne     StageCommandCompleteFlyBrushState
-StageCommandLoadBrushState:
-        ldx     demo_track_pose
-        txa
+        bne     StageCommandCompleteBrushState
+        lda     demo_track_pose
         asl
         tax
         lda     f:BSP_BRUSH_ROWSTATE_CPU_ADDRESS,x
-        sta     render_brush_visual_state
 .endif
-StageCommandCompleteFlyBrushState:
-        ; Fill demo-camera omissions while preserving the accepted brush poses.
-        lda     render_brush_visual_state
+.if !BSP_QUAKEC_GAMEPLAY || !BSP_BRUSH_COMPLETE_STATE_IDENTITY
+StageCommandCompleteBrushState:
+        ; Fill any camera-dependent omissions in the source row.
         dec
         asl
         tax
-        lda     f:BSP_BRUSH_FLYSTATE_CPU_ADDRESS,x
+        lda     f:BSP_BRUSH_COMPLETE_STATE_CPU_ADDRESS,x
+.endif
         sta     render_brush_visual_state
 StageCommandBrushStateResolved:
 .if BSP_QUAKEC_GAMEPLAY
@@ -311,30 +354,25 @@ StageCommandBrushStateResolved:
         lda     dynamic_brushes_enabled
         beq     StageCommandAliases
         lda     render_camera+10
-        ora     #(BSP_OVERLAY_DYNAMIC_BRUSHES << 8)
-        sta     render_camera+10
-        lda     render_camera+10
-        ora     #(BSP_OVERLAY_FLY_STATICS << 8)
+        ora     #((BSP_OVERLAY_DYNAMIC_BRUSHES | BSP_OVERLAY_STATIC_BRUSHES) << 8)
         sta     render_camera+10
 StageCommandAliases:
         ; Include entities from the all-leaf initial-pose snapshot.
         lda     mdl_entities_enabled
         beq     StageCommandOverlayReady
-.if BSP_EXTERNAL_BSP_SUPPORTED
         lda     render_camera+10
+.if BSP_EXTERNAL_BSP_SUPPORTED
         ora     #(BSP_OVERLAY_EXTERNAL_BSP << 8)
-        sta     render_camera+10
 .endif
 .if .defined(QC_E1M2_GROUP_COUNT) && !BSP_ALIAS_LIVE_POSES
+        sta     render_camera+10
         lda     f:quakec_e1m2_key
         bne     StageCommandOverlayReady
-.endif
         lda     render_camera+10
+.endif
         ora     #(BSP_OVERLAY_ALIAS_ENTITIES << 8)
         sta     render_camera+10
 StageCommandOverlayReady:
-        lda     #$FFFF
-        sta     render_demo_pose
 .if BSP_ALIAS_LIVE_POSES
         lda     f:grunt_frame_wram
         tax
@@ -350,12 +388,11 @@ StageCommandOverlayReady:
         lsr
         lsr
         lsr
-        and     #(BSP_ALIAS_FLY_ROW_COUNT - 1)
+        and     #(BSP_ALIAS_VIEW_ROW_COUNT - 1)
         clc
-        adc     #BSP_ALIAS_FLY_ROW
+        adc     #BSP_ALIAS_VIEW_ROW
 .endif
         sta     render_camera+14
-        stz     render_demo_due_tick
 .if BSP_QUAKEC_GAMEPLAY
   .ifdef QC_HEALTH_COUNT
         jsr     QuakeCExternalPickupMask
@@ -363,12 +400,16 @@ StageCommandOverlayReady:
         lda     f:QuakeCShellMask       ; Live external brush links, in edict order.
   .endif
 .else
-        lda     demo_track_pose        ; Flight retains its accepted demo row.
+        lda     demo_track_pose        ; Fixed-camera capture selects the source row.
 .endif
         sta     f:GSU_COMMAND+14
-.ifdef QC_MEGA_COUNT
+.ifdef QC_HEALTH_COUNT
         lda     pickup_render_high
         sta     f:GSU_DATA_BASE+GSU_PICKUP_MASK_HIGH
+.ifdef QC_E1M2_NAIL_COUNT
+        lda     pickup_render_top
+        sta     f:GSU_DATA_BASE+GSU_PICKUP_MASK_TOP
+.endif
 .endif
         ; Bind technique, flags, entity pose, and brush replay to one revision.
         jsr     StageSkyCommand
@@ -384,18 +425,16 @@ StageCommandOverlayReady:
         beq     :+
         jmp     StageCommandRetry
 :
-        lda     dynamic_brushes_enabled
-        bne     :+
-        lda     mdl_entities_enabled
-        and     #BSP_EXTERNAL_BSP_SUPPORTED
-        beq     StageCommandSnapshotReady
-:
+        ; Resolved rows are one-based. Zero leaves the last published pose intact.
         lda     render_brush_visual_state
+        beq     StageCommandSnapshotReady
         sta     brush_visual_state
 StageCommandSnapshotReady:
         jsr     EnsureBrushCode
 .ifdef PLAYABLE_SWITCHED_LIGHTS
         jsr     SwitchedStageFlat
+.elseif .defined(CASTLE_LIGHT_STRIDE)
+        jsr     CastleStageLights
 .endif
 .ifdef PLAYABLE_E1M1_SHADED_PROJECTOR
   .if (BSP_RENDER_SCALE = 2) && (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID)
@@ -475,6 +514,11 @@ StageCommandSnapshotReady:
         cmp     f:start_torch_staged_clock
         beq     StageCommandFrozen
         jmp     StageCommandRetry
+.elseif .defined(QC_CASTLE_FLAME_BASE)
+        lda     f:castle_visual_clock
+        cmp     f:castle_staged_clock
+        beq     StageCommandFrozen
+        jmp     StageCommandRetry
 .endif
 StageCommandFrozen:
         jmp     StageAliasVisibilityArchive
@@ -496,8 +540,13 @@ RenderStageSelectorCommand:
         stz     FX3_SCMR
         jsr     StageCommand
         RW_forced a16i16
+.ifdef SELECTOR_ROSTER
+        jsl     GruntStageRoster
+.endif
+.if RENDERER_TELEMETRY
         lda     coverage_debug
         sta     render_coverage_mode       ; Bind the mode to this frame job.
+.endif
 .if BSP_RENDER_SCALE = 2 && !BSP_QUAKEC_GAMEPLAY
         jsr     SelectRenderWeapon
 .endif
@@ -509,7 +558,7 @@ RenderRequired:
         ; unchanged instead of repeating the full-world selector/painter pass.
         ; Packet geometry depends on camera pose, not technique, diagnostic
         ; mode or the bookkeeping revision. Keep the
-        ; full-Q8 position so every fly-camera movement still invalidates the
+        ; full-Q8 position so every camera movement still invalidates the
         ; selector even before it crosses a packed whole-unit boundary.
         REQUIRE_ACTIVE_PACKET_CAMERA_MATCH RenderRunSelector
         bra     RenderReusePacket
@@ -518,7 +567,7 @@ RenderReusePacket:
         jmp     RenderSelectorComplete
 
 RenderRunSelector:
-.if .defined(PLAYABLE_RESIDENT_WORLD) && (BSP_RENDER_SCALE = 2)
+.if .defined(PLAYABLE_RESIDENT_WORLD) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_RESIDENT_WORLD_X3))
         RW_forced a16i16
         lda     #0
         sta     f:GSU_DATA_BASE+GSU_RESIDENT_WORLD_STATUS

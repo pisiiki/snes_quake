@@ -22,6 +22,19 @@ GruntTouchCorner:
         rts
 :
         .endrepeat
+.ifdef QC_OGRE_PATROL_39
+        ; t_movetarget plays an extra chain drag for a passing Ogre.
+        cpy     #QC_OGRE_FIRST
+        bcc     :+
+        cpy     #QC_FIEND_FIRST
+        bcs     :+
+        phx
+        phy
+        jsr     CastleCornerSound
+        ply
+        plx
+:
+.endif
         lda     f:GruntCorners+6,x
         sta     a:qce+QC_FIELD_MOVETARGET,y
         sta     a:qce+QC_FIELD_GOALENTITY,y

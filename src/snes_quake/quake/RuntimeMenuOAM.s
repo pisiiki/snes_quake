@@ -361,6 +361,10 @@ WriteRuntimeMenuValue:
 .pushseg
 .segment "RODATA"
 .ifdef PLAYABLE_MAP_ID
+  .if PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID
+; All menu tables use long reads. Leave room in ROM0 for checked sprite refills.
+.segment "BSP_QUAKEC"
+  .endif
 
 ; Keep normal tile numbers so START centerprints can share the font.
 .define RUNTIME_MENU_GLYPH_CHARS " -1234ABCDEFGHIKLMNOPRSTUVWXY"
@@ -552,7 +556,7 @@ PlayableModuleMapValues:
 
 .else
 RuntimeMenuPlaybackValues:
-        .byte   "FLY       "
+        .byte   "LIVE      "
 
 .endif
 .popseg

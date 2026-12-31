@@ -11,6 +11,7 @@ NOTICE_QUAD     = 8
 NOTICE_SUIT     = 9
 NOTICE_BACKPACK = 10
 NOTICE_SSG      = 11
+NOTICE_ROCKET_PACK = 13               ; The shotgun message occupies rows 11 and 12.
 
 PickupNotify:
         RW_assume a16i16

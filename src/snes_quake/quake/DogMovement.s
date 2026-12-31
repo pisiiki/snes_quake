@@ -1,5 +1,5 @@
-; Fixed-step flight for the stock dog leap. QuakeC owns launch, touch,
-; damage and the animation. This host advances airborne dogs at 20 Hz,
+; Fixed-step flight for dogs and Fiends. QuakeC owns launch, touch,
+; damage and the animation. This host advances airborne actors at 20 Hz,
 ; applies gravity/velocity clamping, resolves wall/ceiling/floor/player
 ; impacts, and invokes touch on contact.
 DogAdvance:

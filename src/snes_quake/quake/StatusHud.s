@@ -10,7 +10,7 @@ HUD_MAP_B_VRAM = $E800
 HUD_BG1SC_A = bgsc(HUD_MAP_A_VRAM, SC_SIZE_32X32)
 HUD_BG1SC_B = bgsc(HUD_MAP_B_VRAM, SC_SIZE_32X32)
 HUD_WORLD_SC = bgsc(VRAM_TEXTURE_TILEMAP, SC_SIZE_32X32)
-HUD_WORLD_SC_X3 = bgsc(VRAM_FLY3_TILEMAP, SC_SIZE_32X32)
+HUD_WORLD_SC_X3 = bgsc(VRAM_X3_TILEMAP, SC_SIZE_32X32)
 HUD_WINDOW_HDMA = $08
 HUD_MODE_HDMA = $10
 .if .defined(PLAYABLE_WEAPON_OBJ) || .defined(QC_INTERMISSION_COUNT)
@@ -47,12 +47,16 @@ HUD_FACE_SLOT = 12
 
 StatusHudLoad:
         RW_assume a8i16
+.ifdef HUD_ATLAS_MSU_SEEK
+        jsl     StatusHudAtlasLoadMsu
+.else
         VRAM_memcpy HUD_ATLAS_HEAD_VRAM, HUD_ATLAS, HUD_ATLAS_SPLIT
 .if HUD_ATLAS_TAIL_BYTES
         VRAM_memcpy HUD_ATLAS_TAIL_VRAM, (HUD_ATLAS+HUD_ATLAS_SPLIT), HUD_ATLAS_TAIL_BYTES
 .endif
 .if HUD_ATLAS_EXTRA_BYTES
         VRAM_memcpy HUD_ATLAS_EXTRA_VRAM, (HUD_ATLAS+HUD_ATLAS_SPLIT+HUD_ATLAS_TAIL_BYTES), HUD_ATLAS_EXTRA_BYTES
+.endif
 .endif
         VRAM_memcpy (HUD_MAP_A_VRAM+HUD_MAP_OFFSET), HUD_MAP_A_DATA, HUD_MAP_BYTES
         VRAM_memcpy (HUD_MAP_B_VRAM+HUD_MAP_OFFSET), HUD_MAP_B_DATA, HUD_MAP_BYTES
@@ -104,7 +108,96 @@ StatusHudLoad:
         sta     A1B3
         lda     #^StatusHudScrollX3
         sta     A1B5
+        ; HDMA advances A2A. These two source tables never change pages.
+        ldx     #.loword(StatusHudWindowX3)
+        stx     A1T3L
+.ifdef QC_QUEUED_INPUT
+        ldx     #.loword(StatusHudRestoreLatchX3)
+.else
+        ldx     #.loword(StatusHudScrollX3)
+.endif
+        stx     A1T5L
         rts
+
+.ifdef HUD_ATLAS_MSU_SEEK
+.pushseg
+.segment "BSP_CPU_WALK_RUN"
+StatusHudAtlasLoadMsu:
+        RW_assume a8i16
+        RW      a16
+        lda     #.loword(HUD_ATLAS_MSU_SEEK)
+        sta     f:$002000
+        lda     #.hiword(HUD_ATLAS_MSU_SEEK)
+        sta     f:$002002
+        lda     #$1809                  ; Fixed A-bus ($09) -> VMDATAL/H ($2118)
+        sta     f:$004370               ; DMAP7 + BBAD7
+        lda     #$2001                  ; MSU_READ
+        sta     f:$004372               ; A1T7L/H
+        RW      a8
+        lda     #$80
+        sta     f:$002115               ; VMAIN word-increment on high write
+        lda     #$00
+        sta     f:$004374               ; A1B7 = bank $00
+@Wait:  lda     f:$002000
+        bmi     @Wait
+        RW      a16
+        lda     #HUD_ATLAS_HEAD_VRAM/2
+        sta     f:$002116               ; VMADDL/H
+        lda     #HUD_ATLAS_SPLIT
+        sta     f:$004375               ; DAS7L/H
+        RW      a8
+        lda     #$80
+        sta     f:$00420B               ; MDMAEN ch7
+.if HUD_ATLAS_TAIL_BYTES
+        RW      a16
+        lda     #HUD_ATLAS_TAIL_VRAM/2
+        sta     f:$002116
+        lda     #HUD_ATLAS_TAIL_BYTES
+        sta     f:$004375
+        RW      a8
+        lda     #$80
+        sta     f:$00420B
+.endif
+.if HUD_ATLAS_EXTRA_BYTES
+        RW      a16
+        lda     #HUD_ATLAS_EXTRA_VRAM/2
+        sta     f:$002116
+        lda     #HUD_ATLAS_EXTRA_BYTES
+        sta     f:$004375
+        RW      a8
+        lda     #$80
+        sta     f:$00420B
+.endif
+        rtl
+.ifdef PICKUP_FONT_MSU_SEEK
+PickupFontLoadMsu:
+        RW_assume a8i16
+        RW      a16
+        lda     #.loword(PICKUP_FONT_MSU_SEEK)
+        sta     f:$002000
+        lda     #.hiword(PICKUP_FONT_MSU_SEEK)
+        sta     f:$002002
+        lda     #$1809
+        sta     f:$004370
+        lda     #$2001
+        sta     f:$004372
+        lda     #PICKUP_FONT_VRAM/2
+        sta     f:$002116
+        lda     #PICKUP_FONT_BYTES
+        sta     f:$004375
+        RW      a8
+        lda     #$80
+        sta     f:$002115
+        lda     #$00
+        sta     f:$004374
+@Wait:  lda     f:$002000
+        bmi     @Wait
+        lda     #$80
+        sta     f:$00420B
+        rtl
+.endif
+.popseg
+.endif
 
 StatusHudInit:
         RW_assume a8i16
@@ -123,12 +216,23 @@ StatusHudInit:
         stz     status_hud_face_source
         stz     status_hud_face_hit
 .endif
-        sta     status_hud_cells+14
+        ldx     #14                     ; Armor adds an eighth cell.
+.else
+        ldx     #12
 .endif
-        .repeat 7, slot
-          sta   status_hud_cells+2*slot
-        .endrepeat
+@Cell:  sta     status_hud_cells,x
+        dex
+        dex
+        bpl     @Cell
         jsr     StatusHudUpdateValues
+.ifdef QC_CAMPAIGN_ITEMS
+        ; Uploading the nail icon consumes a normal VBlank and returns early.
+        ; Boot is still blank, so finish the carried numbers before display.
+        lda     status_hud_nails
+        beq     :+
+        jsr     StatusHudUpdateValues
+:
+.endif
         stz     status_hud_changes
         RW      a8
 .ifdef PLAYABLE_WEAPON_OBJ
@@ -155,17 +259,21 @@ StatusHudVBlank:
         lda     f:intermission_phase
         cmp     #2
         bne     :+
+.ifdef PANEL_CHR_SEEK
+        jsl     PanelVBlank
+.else
         ; BG1 has just 200 valid world scanlines. Channel 2 writes TM at
         ; the split so the old HUD tiles cannot leak into the bottom rows.
         ; The X3 window table has the same 1/0 mask and line counts.
         ldx     #.loword(StatusHudWindowX3)
-        stx     A1T2L           ; The table also restores TM for the first line.
         lda     #HUD_OBJ_HDMA
+.endif
+        stx     A1T2L           ; The table also restores TM for the first line.
         sta     HDMAEN
         lda     presented_render_scale
         cmp     #3
         bne     @IntermissionX2
-        jsr     SetFly3MosaicDisplay
+        jsr     SetX3MosaicDisplay
         rts
 @IntermissionX2:
         lda     #HUD_WORLD_SC
@@ -208,21 +316,13 @@ StatusHudVBlank:
 .endif
         bra     @Enable
 @X3:
-        jsr     SetFly3MosaicDisplay
+        jsr     SetX3MosaicDisplay
         ldx     #.loword(StatusHudSplitX3A)
         lda     upload_target
         bne     :+
         ldx     #.loword(StatusHudSplitX3B)
 :
         stx     A1T4L
-        ldx     #.loword(StatusHudWindowX3)
-        stx     A1T3L
-.ifdef QC_QUEUED_INPUT
-        ldx     #.loword(StatusHudRestoreLatchX3)
-.else
-        ldx     #.loword(StatusHudScrollX3)
-.endif
-        stx     A1T5L
 .ifdef PLAYABLE_WEAPON_OBJ
         lda     weapon_obj_oam_word
         beq     @X3WithoutWeapon
@@ -274,6 +374,7 @@ StatusHudVBlank:
 @NoText:
 .endif
         sta     HDMAEN
+.ifndef QC_PICKUP_NOTICES
         RW      a16
 .if .defined(QC_NAIL_COUNT) || .defined(QC_CAMPAIGN_ITEMS)
         jsl     NailHudSelected
@@ -304,9 +405,11 @@ StatusHudVBlank:
         cmp     status_hud_ammo
         beq     @Unchanged
 @CheckTime:
-        ; A coincident final world DMA can consume most of VBlank. Leave
-        ; pending values untouched until there is room for all dirty cells.
         RW      a8
+.endif
+        ; StatusHudUpdateValues checks each field before writing it. On
+        ; maps with pickup notices, test the deadline first to avoid a
+        ; second pass over the inventory after a long world transfer.
         lda     STAT78
         lda     SLHV
         lda     OPVCT
@@ -314,8 +417,28 @@ StatusHudVBlank:
         lda     OPVCT
         and     #1
         bne     @Done
+.ifdef QC_POWERUP_COUNT
+        ; Entering or leaving a pain or quad portrait can replace three rows
+        ; alongside the health and armor cells. Retry the group together.
+        lda     f:status_hud_face_hit+1
+        bmi     @Portrait
+        lda     f:QuakeCItemsHigh
+        bit     #QC_POWERUP_0_ITEM_HIGH
+        bne     @Portrait
+        lda     status_hud_face_source
+        beq     :+
+@Portrait:
         txa
+        cmp     #238
+        bcs     @Done
+:
+.endif
+        txa
+.ifdef QC_PICKUP_NOTICES
+        cmp     #245                    ; Reserve time for simultaneous digit updates.
+.else
         cmp     #250
+.endif
         bcs     @Done
         RW      a16
         jsr     StatusHudUpdateValues
@@ -662,9 +785,9 @@ StatusHudSplitX3B:
 
 StatusHudScrollX3:
         .byte 126
-        .word FLY3_WORLD_HSCROLL, HUD_SCROLL_Y
+        .word X3_WORLD_HSCROLL, HUD_SCROLL_Y
         .byte BSP_PLAYABLE_WORLD_HEIGHT-126
-        .word FLY3_WORLD_HSCROLL, HUD_SCROLL_Y
+        .word X3_WORLD_HSCROLL, HUD_SCROLL_Y
         .byte 1
         .word HUD_SCROLL_X, HUD_SCROLL_Y
         .byte 0
@@ -680,6 +803,14 @@ StatusHudRestoreLatchX3:
         .word w_mul_a
         .byte 0
         .assert ^StatusHudRestoreLatchX3 = ^StatusHudScrollX3, lderror, "HUD HDMA tables must share a bank"
+.endif
+.ifdef PANEL_CHR_SEEK
+PanelBottomB:
+        .byte 126, bg12nba($4000,$8000), 82, bg12nba($4000,$8000), 1, bg12nba($A000,$8000), 0
+PanelLayers:
+        .byte 126, $13, 224-126, $13, 1, 0, 0
+PanelLoadingLayers:
+        .byte 126, $13, BSP_PLAYABLE_WORLD_HEIGHT-126, $13, 1, 0, 0
 .endif
 StatusHudWindowX3:
         .byte 126, 1, BSP_PLAYABLE_WORLD_HEIGHT-126, 1, 1, 0, 0

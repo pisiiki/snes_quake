@@ -1,6 +1,7 @@
 #pragma once
 
 #include "world.hpp"
+#include "frame_textures.hpp"
 #include "presentation.hpp"
 #include <tuple>
 #include "geometry.hpp"
@@ -9,10 +10,8 @@
 #include "audio.hpp"
 #include "external_models.hpp"
 #include "aliases.hpp"
-#include "source_fly_aliases.hpp"
 #include "textured_live.hpp"
 #include "particles.hpp"
-#include "fly_camera.hpp"
 #include "x2_weapon.hpp"
 #include "full_precision_replay.hpp"
 
@@ -43,8 +42,6 @@ struct LiveDemoConfiguration
     bool initial_particles{};
     bool scene_pose_control{};
     std::function<void(std::optional<SourceCamera>)> capture_camera_setter{};
-    std::function<SourceCamera(std::size_t)> capture_camera_getter{};
-    std::function<void(bool)> fly_mode_setter{};
     const X2WeaponAssets* x2_weapon{};
     std::function<std::size_t(std::size_t)> x2_weapon_source_pose{};
     std::function<ViewTransform(std::size_t)> full_precision_view{};
@@ -177,7 +174,6 @@ class LiveDemoSession
         {
             fail(std::string("cannot create SDL3 window: ") + SDL_GetError());
         }
-        fly_window_focused_ = (SDL_GetWindowFlags(window_) & SDL_WINDOW_INPUT_FOCUS) != 0;
         SDL_SetWindowMinimumSize(window_, kMinimumLiveClientWidth, kLogicalHeight + controls_height());
         renderer_ = SDL_CreateRenderer(window_, nullptr);
         if (renderer_ == nullptr)
@@ -261,8 +257,11 @@ class LiveDemoSession
         begin_controls();
         draw_controls();
         finish_controls();
-        update_fly_camera(tick.delta_seconds);
         commit_requested_pose();
+        if (!state_.paused)
+            texture_panel_.elapse(tick.delta_seconds);
+        if (texture_panel_.needs_redraw())
+            frame_dirty_ = true;
         refresh_render_if_dirty();
         upload_pixels_if_dirty();
         synchronize_audio();
@@ -280,9 +279,6 @@ class LiveDemoSession
         pixels_dirty_ = false;
         instrumentation_control_layout_ = Json::object();
         control_layout_.reset();
-        fly_mouse_x_ = 0.0;
-        fly_mouse_y_ = 0.0;
-        fly_capture_requested_ = false;
     }
 
     void reset_ordered_timing()
@@ -299,6 +295,8 @@ class LiveDemoSession
             if (!state_.paused)
                 clear_capture_overrides();
         }
+        if (commands.texture_controls)
+            frame_dirty_ |= texture_panel_.apply(*commands.texture_controls, state_.mode.mipmaps);
         if (commands.pace.has_value() && playback_schedule_ != PlaybackSchedule::NewestDue)
         {
             playback_schedule_ = *commands.pace;
@@ -349,11 +347,8 @@ class LiveDemoSession
         }
         if (commands.capture_camera.has_value())
         {
-            reset_fly_camera();
             set_capture_camera(*commands.capture_camera);
         }
-        if (commands.fly_camera.has_value())
-            set_fly_camera(*commands.fly_camera);
         if (commands.shutdown)
         {
             running_ = false;
@@ -370,31 +365,6 @@ class LiveDemoSession
             {
                 running_ = false;
             }
-            if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST)
-            {
-                fly_window_focused_ = false;
-                fly_capture_requested_ = false;
-                capture_fly_mouse(false);
-            }
-            if (event.type == SDL_EVENT_WINDOW_FOCUS_GAINED)
-                fly_window_focused_ = true;
-            if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && event.button.button == SDL_BUTTON_LEFT && fly_camera_ &&
-                fly_window_focused_ && event.button.x >= 0 && event.button.x < client_width_ && event.button.y >= 0 &&
-                event.button.y < viewport_height_)
-                fly_capture_requested_ = true;
-            if (event.type == SDL_EVENT_MOUSE_MOTION && fly_mouse_captured_)
-            {
-                fly_mouse_x_ += event.motion.xrel;
-                fly_mouse_y_ += event.motion.yrel;
-            }
-            if (event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP)
-            {
-                const auto key = static_cast<std::size_t>(event.key.scancode);
-                if (key < fly_keys_.size())
-                    fly_keys_[key] =
-                        event.type == SDL_EVENT_KEY_DOWN && fly_mouse_captured_ &&
-                        !ImGui::GetIO().WantCaptureKeyboard && !ImGui::GetIO().WantTextInput;
-            }
             if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat)
             {
                 process_key(event.key.key);
@@ -406,19 +376,11 @@ class LiveDemoSession
     {
         if (ImGui::GetIO().WantCaptureKeyboard || ImGui::GetIO().WantTextInput)
             return;
-        if (key == SDLK_ESCAPE && fly_camera_)
-        {
-            if (fly_mouse_captured_)
-                capture_fly_mouse(false);
-            else
-                set_fly_camera(false);
-            return;
-        }
         if (key == SDLK_ESCAPE)
         {
             running_ = false;
         }
-        else if (key == SDLK_SPACE && !fly_mouse_captured_)
+        else if (key == SDLK_SPACE)
         {
             state_.paused = !state_.paused;
             if (!state_.paused)
@@ -426,97 +388,11 @@ class LiveDemoSession
         }
     }
 
-    bool source_camera_control() const
-    {
-        return playback_schedule_ == PlaybackSchedule::NewestDue && configuration_.capture_camera_setter &&
-               configuration_.capture_camera_getter;
-    }
-
-    bool fly_camera_available() const
-    {
-        return source_camera_control() && configuration_.fly_mode_setter;
-    }
-
-    void capture_fly_mouse(bool capture)
-    {
-        if (capture && fly_mouse_captured_)
-            return;
-        fly_keys_.fill(false);
-        fly_mouse_x_ = fly_mouse_y_ = 0.0;
-        if (fly_mouse_captured_ == capture)
-            return;
-        if (!SDL_SetWindowRelativeMouseMode(window_, capture))
-            fail(std::string("cannot change Fly mouse capture: ") + SDL_GetError());
-        fly_mouse_captured_ = capture;
-    }
-
-    void reset_fly_camera()
-    {
-        capture_fly_mouse(false);
-        if (fly_camera_ && configuration_.fly_mode_setter)
-        {
-            configuration_.fly_mode_setter(false);
-        }
-        fly_camera_.reset();
-        fly_camera_restore_.reset();
-    }
-
     void set_capture_camera(std::optional<SourceCamera> camera)
     {
         configuration_.capture_camera_setter(camera);
         capture_camera_active_ = camera.has_value();
         frame_dirty_ = true;
-    }
-
-    void set_fly_camera(bool enabled)
-    {
-        if (enabled == fly_camera_.has_value())
-            return;
-        if (enabled)
-        {
-            state_.paused = true;
-            const auto restore_camera = configuration_.capture_camera_getter(requested_pose_);
-            auto camera = restore_camera;
-            if (full_precision_)
-            {
-                const auto view = configuration_.full_precision_view(requested_pose_);
-                camera.origin = view.origin;
-                camera.capture_basis = std::array{view.forward, view.screen_right, view.up};
-            }
-            fly_camera_restore_ = capture_camera_active_ ? std::optional(restore_camera) : std::nullopt;
-            fly_camera_ = camera;
-            set_capture_camera(camera);
-            if (configuration_.fly_mode_setter)
-                configuration_.fly_mode_setter(true);
-        }
-        else
-        {
-            set_capture_camera(fly_camera_restore_);
-            reset_fly_camera();
-        }
-    }
-
-    void update_fly_camera(double seconds)
-    {
-        if (fly_capture_requested_ && fly_camera_ && fly_window_focused_ && !ImGui::GetIO().WantCaptureMouse &&
-            !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel))
-            capture_fly_mouse(true);
-        if (!fly_camera_ || !fly_mouse_captured_ || !state_.paused || !fly_window_focused_ ||
-            ImGui::GetIO().WantCaptureKeyboard || ImGui::GetIO().WantTextInput)
-        {
-            fly_keys_.fill(false);
-            return;
-        }
-        const FlyCameraInput input{
-            .forward = double(fly_keys_[SDL_SCANCODE_W]) - double(fly_keys_[SDL_SCANCODE_S]),
-            .right = double(fly_keys_[SDL_SCANCODE_D]) - double(fly_keys_[SDL_SCANCODE_A]),
-            .vertical = double(fly_keys_[SDL_SCANCODE_E]) - double(fly_keys_[SDL_SCANCODE_Q]),
-            .mouse_x = fly_mouse_x_,
-            .mouse_y = fly_mouse_y_,
-            .fast = fly_keys_[SDL_SCANCODE_LSHIFT] || fly_keys_[SDL_SCANCODE_RSHIFT]
-        };
-        if (advance_fly_camera(*fly_camera_, input, seconds))
-            set_capture_camera(fly_camera_);
     }
 
     LiveDemoTick update_clock()
@@ -534,8 +410,7 @@ class LiveDemoSession
             return;
         }
         frame_dirty_ = true;
-        if (fly_camera_)
-            scene_pose_override_.reset();
+        texture_panel_.clear();
         requested_pose_ = *commands.pose;
         playback_seconds_ = time_at_pose_(requested_pose_);
         reset_ordered_timing();
@@ -588,6 +463,8 @@ class LiveDemoSession
         const auto advance = advance_ordered_demo_pose(cameras_.size(), requested_pose_, ordered_pose_stride());
         if (advance.wrapped)
         {
+            texture_panel_.clear();
+            frame_dirty_ = true;
             ++loop_;
         }
         playback_seconds_ = time_at_pose_(requested_pose_);
@@ -604,6 +481,8 @@ class LiveDemoSession
         while (playback_seconds_ >= duration_seconds_)
         {
             playback_seconds_ -= duration_seconds_;
+            texture_panel_.clear();
+            frame_dirty_ = true;
             ++loop_;
         }
         requested_pose_ = pose_at_time_(playback_seconds_);
@@ -654,14 +533,12 @@ class LiveDemoSession
 
     [[nodiscard]] int controls_height() const
     {
-        return kPlaybackControlsHeight + (source_camera_control() ? 23 : 0) +
-               (configuration_.full_precision_view ? 23 : 0);
+        return kPlaybackControlsHeight + (configuration_.full_precision_view ? 23 : 0);
     }
 
     void draw_controls()
     {
         draw_playback_controls();
-        draw_fly_controls();
         draw_rendering_controls();
         draw_feature_controls();
         draw_precision_control();
@@ -685,28 +562,6 @@ class LiveDemoSession
         record_control("sample");
         draw_playback_speed_control();
         draw_ordered_pace_controls();
-    }
-
-    void draw_fly_controls()
-    {
-        if (!source_camera_control())
-            return;
-        begin_control_row("fly");
-        bool enabled = fly_camera_.has_value();
-        ImGui::BeginDisabled(!fly_camera_available());
-        if (ImGui::Checkbox("Fly camera", &enabled))
-            set_fly_camera(enabled);
-        ImGui::EndDisabled();
-        if (!fly_camera_available() && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-            ImGui::SetTooltip("Fly requires complete scene snapshots from the matching generated assets.");
-        record_control("flyCamera");
-        ImGui::SameLine();
-        ImGui::TextUnformatted("Click view: look | WASD: move | Q/E: down/up | Shift: fast | Esc: release");
-        if (ImGui::IsItemHovered())
-            ImGui::SetTooltip(
-                "Free camera; no collision. Scene time stays paused. Disable Fly to restore the starting view."
-            );
-        record_control("flyHelp");
     }
 
     void draw_playback_speed_control()
@@ -823,6 +678,16 @@ class LiveDemoSession
             frame_dirty_ = true;
         }
         record_control("scale");
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!state_.mode.textures);
+        if (ImGui::Checkbox("Mipmaps", &state_.mode.mipmaps))
+            frame_dirty_ = true;
+        record_control("mipmaps");
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (ImGui::Checkbox("Frame textures", &texture_panel_.open))
+            frame_dirty_ = true;
+        record_control("frameTextures");
     }
 
     void draw_surface_control()
@@ -964,9 +829,8 @@ class LiveDemoSession
         int requested_pose = static_cast<int>(requested_pose_);
         if (ImGui::SliderInt("##playback", &requested_pose, 0, static_cast<int>(cameras_.size()) - 1, ""))
         {
+            texture_panel_.clear();
             frame_dirty_ = true;
-            if (fly_camera_)
-                scene_pose_override_.reset();
             requested_pose_ = static_cast<std::size_t>(requested_pose);
             playback_seconds_ = time_at_pose_(requested_pose_);
             reset_ordered_timing();
@@ -995,7 +859,6 @@ class LiveDemoSession
 
     void clear_capture_overrides()
     {
-        reset_fly_camera();
         if (capture_camera_active_)
         {
             configuration_.capture_camera_setter(std::nullopt);
@@ -1059,24 +922,12 @@ class LiveDemoSession
         {
             return;
         }
-        if (fly_camera_)
-        {
-            x2_weapon_frame_ =
-                x2_weapon_idle_ != 0 ? x2_weapon_idle_ : weapon->idle_for_frame(weapon->frame_for_pose(0));
-        }
-        else
-        {
-            const auto source_pose =
-                configuration_.x2_weapon_source_pose
-                    ? configuration_.x2_weapon_source_pose(rendered_scene_pose_)
-                    : rendered_scene_pose_;
-            x2_weapon_frame_ = weapon->frame_for_pose(source_pose);
-            x2_weapon_bob_ = weapon->bob_for_pose(source_pose);
-            if (x2_weapon_frame_ != 0)
-            {
-                x2_weapon_idle_ = weapon->idle_for_frame(x2_weapon_frame_);
-            }
-        }
+        const auto source_pose =
+            configuration_.x2_weapon_source_pose
+                ? configuration_.x2_weapon_source_pose(rendered_scene_pose_)
+                : rendered_scene_pose_;
+        x2_weapon_frame_ = weapon->frame_for_pose(source_pose);
+        x2_weapon_bob_ = weapon->bob_for_pose(source_pose);
         if (weapon_enabled_)
             weapon->composite(current_indices_, x2_weapon_frame_, x2_weapon_bob_);
         else
@@ -1114,6 +965,10 @@ class LiveDemoSession
     void render_current_pose()
     {
         const RenderViewportScope viewport(state_.scale);
+        std::optional<FrameTextureCapture> textures;
+        const auto* stream = texture_panel_.prepare();
+        if (texture_panel_.open && state_.mode.textures && !state_.legacy_material)
+            textures.emplace(world_.texture_palette, stream);
         accept_render(
             render_pose_(
                 current_pose_,
@@ -1129,6 +984,8 @@ class LiveDemoSession
             current_pose_,
             render_key()
         );
+        if (texture_panel_.open)
+            texture_panel_.update(textures ? textures->finish() : FrameTextureList{});
     }
 
     ViewTransform listener_view_at_pose(std::size_t pose)
@@ -1160,14 +1017,10 @@ class LiveDemoSession
             {"scenePoseControl", configuration_.scene_pose_control},
             {"captureCameraControl", static_cast<bool>(configuration_.capture_camera_setter)},
             {"captureCameraActive", capture_camera_active_},
-            {"flyCameraControl", fly_camera_available()},
-            {"flyCameraActive", fly_camera_.has_value()},
-            {"flyMouseCaptured", fly_mouse_captured_},
-            {"flyWindowFocused", fly_window_focused_},
             {"uiKeyboardCaptured", imgui_context_initialized_ && ImGui::GetIO().WantCaptureKeyboard},
             {"uiTextInput", imgui_context_initialized_ && ImGui::GetIO().WantTextInput},
             {"inputEventsApplied", input_events_applied_},
-            {"scenePoseFrozen", scene_pose_override_.has_value() || (fly_camera_.has_value() && state_.paused)},
+            {"scenePoseFrozen", scene_pose_override_.has_value()},
             {"displayGeneration", display_generation_},
             {"fullPrecisionControl", static_cast<bool>(configuration_.full_precision_view)},
             {"fullPrecision", full_precision_},
@@ -1324,16 +1177,18 @@ class LiveDemoSession
     {
         SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 255);
         SDL_RenderClear(renderer_);
-        const int scale = std::max(1, std::min(client_width_ / texture_width_, viewport_height_ / texture_height_));
+        const auto view_width = texture_panel_.view_width(client_width_);
+        const int scale = std::max(1, std::min(view_width / texture_width_, viewport_height_ / texture_height_));
         const float output_width = static_cast<float>(texture_width_ * scale);
         const float output_height = static_cast<float>(texture_height_ * scale);
         const SDL_FRect destination{
-            (static_cast<float>(client_width_) - output_width) * 0.5F,
+            (static_cast<float>(view_width) - output_width) * 0.5F,
             (static_cast<float>(viewport_height_) - output_height) * 0.5F,
             output_width,
             output_height
         };
         SDL_RenderTexture(renderer_, texture_, nullptr, &destination);
+        texture_panel_.draw(renderer_, client_width_, viewport_height_, instrumentation_->enabled());
         ImGui::Render();
         ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer_);
         if (window_capture_path.has_value())
@@ -1345,6 +1200,10 @@ class LiveDemoSession
 
     void publish_instrumentation()
     {
+        if (instrumentation_->enabled())
+            state_.presentation["textureControls"] = texture_panel_.settings(state_.mode.mipmaps);
+        if (texture_panel_.open && instrumentation_->enabled())
+            state_.presentation["frameTextures"] = texture_panel_.inspection();
         if (configuration_.x2_weapon != nullptr)
         {
             state_.presentation["x2WeaponFrame"] = x2_weapon_frame_;
@@ -1403,6 +1262,7 @@ class LiveDemoSession
             SDL_DestroyTexture(texture_);
             texture_ = nullptr;
         }
+        texture_panel_.clear();
         if (renderer_ != nullptr)
         {
             SDL_DestroyRenderer(renderer_);
@@ -1436,13 +1296,7 @@ class LiveDemoSession
     RenderKey rendered_key_;
     std::size_t rendered_pose_{};
     std::optional<std::size_t> scene_pose_override_;
-    std::optional<SourceCamera> fly_camera_, fly_camera_restore_;
-    bool fly_mouse_captured_{};
-    bool fly_capture_requested_{};
-    bool fly_window_focused_{};
-    std::array<bool, SDL_SCANCODE_COUNT> fly_keys_{};
     std::uint64_t input_events_applied_{};
-    double fly_mouse_x_{}, fly_mouse_y_{};
     bool capture_camera_active_{};
     bool full_precision_{};
     bool rendered_full_precision_{};
@@ -1450,7 +1304,6 @@ class LiveDemoSession
     std::size_t rendered_scene_pose_{};
     std::size_t x2_weapon_frame_{};
     int x2_weapon_bob_{};
-    std::size_t x2_weapon_idle_{};
     std::uint64_t display_generation_{};
     ViewTransform rendered_view_{};
     int texture_width_{}, texture_height_{};
@@ -1459,6 +1312,7 @@ class LiveDemoSession
     Json current_surface_inspection_;
     Json current_external_bsp_inspection_;
     Json current_audio_inspection_;
+    FrameTexturePanel texture_panel_;
     Json instrumentation_control_layout_;
     std::optional<ReferenceControlLayout> control_layout_;
     Clock::time_point previous_tick_;
@@ -1524,7 +1378,6 @@ LiveRenderResult render_full_precision_live_frame(
     bool flat,
     bool brushes,
     bool entities,
-    bool fly,
     const ExternalBspScene* external_scene,
     const ExternalBspReplay* external_replay,
     const ParticleReplay* particles
@@ -1552,8 +1405,6 @@ int run_source_realtime_demo(
     ReferenceInstrumentationConfig instrumentation,
     const ParticleReplay* particles = nullptr,
     bool particles_enabled = false,
-    const BrushReplay* fly_brush_replay = nullptr,
-    const SourceFlyAliases* fly_aliases = nullptr,
     const X2WeaponAssets* x2_weapon = nullptr,
     const FullPrecisionReplay* full_precision = nullptr
 );

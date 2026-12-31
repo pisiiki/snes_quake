@@ -142,26 +142,65 @@
 .if .defined(PLAYABLE_FX3_MOVER_TAIL) .and !.defined(POINT_SHOT)
 .pushseg
 .segment "BSP_CPU_FX3_MOVER_TAIL"
+:       ; Segment origin for the fixed-size reservation in CollisionFx3MoverTail.
 @TryFx3MoverTail:
         cpx     #PLAYABLE_WALK_HULL_MOVER_TAIL_ROOT
+.if .defined(PLAYABLE_E1M1_WALK_RESUME_BYTES) .and .defined(PLAYABLE_WALK_MOVING_RANK_BYTES)
+        bne     @TailCached
+.else
         bne     @MoverTailCpu
+.endif
         jsl     WalkTryFx3MoverTail
-        bcc     @MoverTailCpu
+        bcc     @ReloadMoverTag
         bpl     @Fx3ResumePop
         jml     @Leaf                  ; A/X hold the native EMPTY or SOLID head.
 @Fx3ResumePop:
         lda     z:w_sp                 ; Pop owns the pending row and next visit debit.
         jml     @Pop
+@ReloadMoverTag:
+        lda     f:WalkHullData,x        ; The FX3 probe may have clobbered A.
 @MoverTailCpu:
-        lda     f:WalkHullData+6,x
         sty     z:w_limit
         stx     z:w_node
-        sta     z:w_plane
         jml     @Moving
-.assert * - @TryFx3MoverTail = 37, error, "WalkFx3MoverCpuSegmentStart offset changed"
+.if .defined(PLAYABLE_E1M1_WALK_RESUME_BYTES) .and .defined(PLAYABLE_WALK_MOVING_RANK_BYTES)
+        ; Non-root tags use the same live thresholds as WalkTraceMovingCache.
+        ; Keep the visit budget in Y on hits. Misses and straddling segments
+        ; take the original path for threshold generation or plane recovery.
+@TailCached:
+        stx     z:w_node
+        tax
+        lda     a:point_moving_cache-$c000,x
+        beq     @TailSlow
+        cpx     #$c028
+        bcc     @TailZ
+        cpx     #$c034
+        bcc     @TailX
+.macro WALK_TAIL_CACHED_SIDE axis
+        cmp     z:w_biased_to_dp+axis
+        bcs     @TailFront
+        cmp     z:w_biased_from_dp+axis
+        bcc     @TailBack
+        bra     @TailSlow
+.endmacro
+        WALK_TAIL_CACHED_SIDE 2
+@TailX: WALK_TAIL_CACHED_SIDE 0
+@TailZ: WALK_TAIL_CACHED_SIDE 4
+.delmacro WALK_TAIL_CACHED_SIDE
+@TailFront:
+        ldx     z:w_node
+        jml     @FastFront
+@TailBack:
+        ldx     z:w_node
+        jml     @FastBack
+@TailSlow:
+        txa
+        ldx     z:w_node
+        bra     @MoverTailCpu
+.endif
 .if .defined(PLAYABLE_E1M1_WIDE_Q3)
 ::WalkWideSplitReturn = @WalkWideSplit
 .endif
-WalkFx3MoverCpuSegmentStart = * - 37
+WalkFx3MoverCpuSegmentStart = :-
 .popseg
 .endif

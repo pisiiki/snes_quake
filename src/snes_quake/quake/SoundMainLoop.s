@@ -5,7 +5,7 @@ deferred_gameplay_tick: .res 2
 deferred_live_input_tick: .res 2
 .popseg
   .ifdef PLAYABLE_MAP_ID
-    .assert PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID, error, "Prefetched gameplay is scoped to E1M1"
+    .assert (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID), error, "Prefetched gameplay requires a terminal selector"
 PLAYABLE_E1M1_PREFETCH_GAMEPLAY = 1
   .endif
 .endif

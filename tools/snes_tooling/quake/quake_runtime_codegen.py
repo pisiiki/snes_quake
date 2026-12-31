@@ -7,7 +7,7 @@ import struct
 import time
 
 from snes_tooling import Workspace
-from snes_tooling.quake import quake_fly3x_codegen, quake_uniform_brush_materials
+from snes_tooling.quake import quake_x3_codegen, quake_uniform_brush_materials
 from snes_tooling.shared.generated_outputs import sync_generated_outputs
 
 
@@ -26,7 +26,7 @@ def generate_display_inputs(example, *, check=False):
     palette = flash_palette((data / 'QuakeBSPTexturePalette.bin').read_bytes())
     outputs = {Path('QuakeBSPFlashPalette.bin'): palette}
     metadata = json.loads((data / 'QuakeBSPMetadata.json').read_bytes())
-    if metadata.get('target', {}).get('mode') != 'fly':
+    if metadata.get('target', {}).get('mode') != 'map':
         # The GSU include linter follows the shared gameplay header even
         # when the assembler disables that feature for the demo.
         outputs.update(hub_outputs())
@@ -103,7 +103,7 @@ def generate_world_lightmap_proof(example, *, check=False):
         f'F3_BSP_WORLD_LIGHTMAP_CLOSED_GRID_PROVEN = {int(proven)}',
     ]
     output = ('\n'.join(lines)+'\n').encode('ascii')
-    sync_generated_outputs({WORLD_LIGHTMAP_PROOF_HEADER: output}, data/'Fly3x', check=check)
+    sync_generated_outputs({WORLD_LIGHTMAP_PROOF_HEADER: output}, data/'X3', check=check)
     return {'proven': proven, 'faces': len(faces)//face_struct.size, 'coordinates': coordinate_count,
             'lightmappedDrawableFaces': lit, 'missingFaces': missing, 'nondrawableFaces': nondrawable,
             'unsafeFaceCount': len(unsafe), 'firstUnsafeFaces': unsafe[:8],
@@ -122,11 +122,11 @@ def generate(example, *, check=False, config=None):
     from snes_tooling.quake.quake_alias_visibility_projection import require_bindings
     visibility = json.loads((example/'Data/QuakeBSPAliasVisibility.json').read_text())
     world_metadata = json.loads((example/'Data/QuakeBSPMetadata.json').read_bytes())
-    if world_metadata.get('target', {}).get('mode') != 'fly':
+    if world_metadata.get('target', {}).get('mode') != 'map':
         archive = visibility['archive']
         require_bindings(archive, example/'Data')
     lightmap_proof = generate_world_lightmap_proof(example, check=check)
-    copies = quake_fly3x_codegen.generate(example, check=check)
+    copies = quake_x3_codegen.generate(example, check=check)
     return {'passed': True, 'worldLightmapProof': lightmap_proof,
             'uniformBrushMaterials': uniform_materials,
             'rendererCopiesChanged': len(copies['changed']),

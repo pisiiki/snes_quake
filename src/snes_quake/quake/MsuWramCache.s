@@ -45,7 +45,9 @@ MsuL2Find:
         inx
         cpx     #MSU_L2_SLOT_COUNT * 2
         bcc     @Find
+.if RENDERER_TELEMETRY
         inc     msu_l2_misses
+.endif
         sec
         rts
 @Hit:
@@ -67,7 +69,9 @@ MsuL2Find:
         cpy     #MSU_L2_ENTRY_BYTES
         bcc     @Copy
         inc     msu_l2_hit
+.if RENDERER_TELEMETRY
         inc     msu_l2_hits
+.endif
         clc
         rts
 

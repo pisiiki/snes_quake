@@ -1,7 +1,7 @@
 ; Exact signed two-axis plane distance. Inputs use registers only.
 ; R1/R2 are coordinates, R6/R7 coefficients, R8/R9 the distance.
 ; Return the low word in R4 and the high word in R0.
-.segment "BSP_WEAPON_FX3_CODE"
+.segment "GSU_COLLISION_FX3_CODE"
 .export CollisionFx3PlaneDistanceGSU
 CollisionFx3PlaneDistanceGSU:
         move    R0, R1

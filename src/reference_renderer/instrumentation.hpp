@@ -17,13 +17,21 @@ struct ReferenceInstrumentationConfig
 
 bool valid_reference_instrumentation_identifier(std::string_view value);
 
+struct ReferenceTextureControls
+{
+    std::uint64_t id{};
+    std::optional<bool> mipmaps, frame_textures, streaming, shared_traffic, show_resident;
+    std::optional<int> capacity_kib, kib_per_second, latency_ms, rom_draws_per_second, bsp_reserve_percent;
+    bool reset{}, step{};
+};
+
 struct ReferenceInstrumentationCommands
 {
     std::optional<bool> paused;
+    std::optional<ReferenceTextureControls> texture_controls;
     std::optional<RenderScale> render_scale;
     std::optional<std::int64_t> scene_pose;
     std::optional<std::optional<SourceCamera>> capture_camera;
-    std::optional<bool> fly_camera;
     std::optional<PlaybackSchedule> pace;
     std::optional<int> presentation_rate_hz;
     std::optional<std::size_t> pose;

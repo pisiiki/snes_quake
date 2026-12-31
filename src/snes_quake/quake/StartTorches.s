@@ -76,7 +76,28 @@ StartStageTorches:
         tax
         lda     f:StartSlipgateTextureByTick,x
         and     #$00ff
+  .ifdef PLAYABLE_RESIDENT_WORLD
+        pha
+        lda     f:GSU_DATA_BASE+GSU_START_SLIPGATE_TEXTURE_OFFSET
+        tax
+        and     #$00ff
+        cmp     1,s
+        beq     @SlipgateUnchanged
+        txa
+        bit     #$0100
+        beq     @SlipgateStore
+        lda     #0
+        sta     f:GSU_DATA_BASE+GSU_RESIDENT_WORLD_STATUS
+@SlipgateStore:
+        pla
         sta     f:GSU_DATA_BASE+GSU_START_SLIPGATE_TEXTURE_OFFSET
+        bra     @SlipgateDone
+@SlipgateUnchanged:
+        pla
+@SlipgateDone:
+  .else
+        sta     f:GSU_DATA_BASE+GSU_START_SLIPGATE_TEXTURE_OFFSET
+  .endif
 .endif
         ply
         rts

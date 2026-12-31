@@ -190,9 +190,11 @@ Json gameplay_snapshot_json(const GameplayRenderSnapshot& snapshot)
 Json run_gameplay_script(GameplaySession& session, const Json& script, const GameplayCapture& capture)
 {
     require_fields(script, {"schema", "initialMap", "initialSkill", "steps", "queuedInput", "initialRenderTechnique", "initialRenderScale", "pickupStorePhases",
-                            "intermissionClockPhases", "intermissionPresentationPhases", "compactServicePhases"}, "gameplay script");
+                            "powerupStorePhases", "intermissionClockPhases", "intermissionPresentationPhases",
+                            "compactServicePhases", "referenceVisuals"}, "gameplay script");
     const bool compact_phases = script.value("compactServicePhases", false);
     const bool observe_pickup_stores = script.value("pickupStorePhases", false);
+    const bool observe_powerup_stores = script.value("powerupStorePhases", false);
     const bool observe_intermission_clock = script.value("intermissionClockPhases", false);
     const bool observe_intermission_display = script.value("intermissionPresentationPhases", false);
     if (script.value("schema", "") != "quake-gameplay-script-v1")
@@ -228,6 +230,7 @@ Json run_gameplay_script(GameplaySession& session, const Json& script, const Gam
     std::optional<std::uint16_t> pickup_peak;
     Json previous_video_clocks, video_clocks;
     std::string clock_map;
+    bool awaiting_controls = false;
     for (const auto& step : script.at("steps"))
     {
         require_fields(
@@ -237,6 +240,7 @@ Json run_gameplay_script(GameplaySession& session, const Json& script, const Gam
              "ticks",
              "input",
              "tapeSamples",
+             "deferredControls",
              "map",
              "skill",
              "capture",
@@ -247,6 +251,12 @@ Json run_gameplay_script(GameplaySession& session, const Json& script, const Gam
              "initialArmor",
              "initialQuad",
              "initialShells",
+             "initialRockets",
+             "initialWeapons",
+             "initialGrenades",
+             "initialSecretMask",
+             "initialSpikeLamps",
+             "initialActorsQ3",
              "phase",
              "renderCamera",
              "renderEntrancePoses",
@@ -288,6 +298,11 @@ Json run_gameplay_script(GameplaySession& session, const Json& script, const Gam
             tick_count(step, op == "reset" || op == "snapshot" || op == "fixture" || op == "servicePhase" ? 0U : 1U);
         const auto input_json = step.value("input", Json::object());
         const auto input = gameplay_input_from_json(input_json);
+        if (awaiting_controls && (op != "video" || ticks != 1 || step.contains("tapeSamples")))
+            fail("deferred controller IRQ must finish on the next physical video event");
+        if (step.contains("deferredControls") &&
+            (op != "servicePhase" || step.value("phase", "") != "service.end" || step.at("deferredControls") != true))
+            fail("deferred controls require an observed service return");
         std::vector<GameplayInput> samples;
         if (step.contains("tapeSamples"))
         {
@@ -331,7 +346,9 @@ Json run_gameplay_script(GameplaySession& session, const Json& script, const Gam
         std::string observed_phase;
         if (op != "fixture" && (step.contains("eyeQ4") || step.contains("yaw") || step.contains("pitch") ||
                                 step.contains("healthQ6") || step.contains("initialArmor") || step.contains("initialQuad") ||
-                                step.contains("initialShells")))
+                                step.contains("initialShells") || step.contains("initialRockets") || step.contains("initialWeapons") ||
+                                step.contains("initialActorsQ3") || step.contains("initialGrenades") ||
+                                step.contains("initialSecretMask") || step.contains("initialSpikeLamps")))
             fail("gameplay initial fields require the fixture operation");
         if (op != "servicePhase" && step.contains("phase"))
             fail("gameplay phase requires the servicePhase operation");
@@ -345,6 +362,7 @@ Json run_gameplay_script(GameplaySession& session, const Json& script, const Gam
             observed_phase = expected_phase == "service.begin" ? session.begin_service() : session.resume_service();
             // Legacy captures omit the within-service reads and stores.
             while ((!observe_pickup_stores && observed_phase.starts_with("pickup.")) ||
+                   (!observe_powerup_stores && observed_phase.starts_with("powerup.")) ||
                    (!observe_intermission_clock && (observed_phase == "intermission.arm" ||
                                                     observed_phase == "intermission.clock")) ||
                    (!observe_intermission_display && observed_phase == "intermission.show"))
@@ -357,6 +375,11 @@ Json run_gameplay_script(GameplaySession& session, const Json& script, const Gam
             else if (observed_phase == "pickup.bonusAfter")
                 pickup_peak = session.render_snapshot(false).pickup_bonus_ticks;
             services = observed_phase == "service.end" ? 1U : 0U;
+            if (step.contains("deferredControls"))
+            {
+                session.begin_deferred_video();
+                awaiting_controls = true;
+            }
         }
         else if (op == "fixture")
         {
@@ -393,11 +416,70 @@ Json run_gameplay_script(GameplaySession& session, const Json& script, const Gam
             std::optional<unsigned> shells;
             if (step.contains("initialShells"))
                 shells = static_cast<unsigned>(integer(step.at("initialShells"), 0, 100));
+            std::optional<unsigned> rockets;
+            if (step.contains("initialRockets"))
+                rockets = static_cast<unsigned>(integer(step.at("initialRockets"), 0, 100));
+            std::optional<std::array<unsigned, 3>> weapons;
+            if (step.contains("initialWeapons"))
+            {
+                const auto& data = step.at("initialWeapons");
+                if (!data.is_array() || data.size() != 3)
+                    fail("initialWeapons requires ownership bits, selected weapon and nail count");
+                weapons = {static_cast<unsigned>(integer(data.at(0), 1, 7)),
+                           static_cast<unsigned>(integer(data.at(1), 1, 4)),
+                           static_cast<unsigned>(integer(data.at(2), 0, 200))};
+            }
+            GameplaySession::ActorOrigins actors;
+            if (step.contains("initialActorsQ3"))
+            {
+                const auto& placements = step.at("initialActorsQ3");
+                if (!placements.is_array())
+                    fail("initialActorsQ3 requires an array of [slot, x, y, z] records");
+                for (const auto& row : placements)
+                {
+                    if (!row.is_array() || row.size() != 4)
+                        fail("initialActorsQ3 requires [slot, x, y, z]");
+                    const auto slot = static_cast<unsigned>(integer(row.at(0), 0, 127));
+                    auto [it, added] = actors.try_emplace(slot);
+                    if (!added)
+                        fail("initialActorsQ3 repeated a monster slot");
+                    for (unsigned axis = 0; axis < 3; ++axis)
+                        it->second[axis] = static_cast<std::int16_t>(integer(row.at(axis + 1), -32768, 32767));
+                }
+            }
+            std::vector<InitialGrenade> grenades;
+            if (step.contains("initialGrenades"))
+            {
+                const auto& projectiles = step.at("initialGrenades");
+                if (!projectiles.is_array() || projectiles.empty() || projectiles.size() > 60)
+                    fail("initialGrenades requires 1..60 projectiles");
+                for (const auto& row : projectiles)
+                {
+                    InitialGrenade grenade;
+                    grenade.owner_slot = static_cast<unsigned>(integer(row.at("ownerSlot"), 1, 127));
+                    grenade.life = static_cast<unsigned>(integer(row.at("life"), 1, 50));
+                    for (auto [key, dest] : {std::pair{"originQ3", &grenade.origin_q3}, {"deltaQ5", &grenade.delta_q5}})
+                    {
+                        const auto& values = row.at(key);
+                        if (!values.is_array() || values.size() != 3)
+                            fail("initial grenade requires three coordinates per vector");
+                        for (unsigned axis = 0; axis < 3; ++axis)
+                            dest->at(axis) = static_cast<std::int16_t>(integer(values.at(axis), -32768, 32767));
+                    }
+                    grenades.push_back(grenade);
+                }
+            }
+            if (step.contains("initialSpikeLamps") && step.at("initialSpikeLamps") != true)
+                fail("initialSpikeLamps requires true");
+            std::optional<std::uint16_t> discovered_secrets;
+            if (step.contains("initialSecretMask"))
+                discovered_secrets = static_cast<std::uint16_t>(integer(step.at("initialSecretMask"), 0, 65535));
             session.set_initial_pose(
                 pose,
                 static_cast<std::uint8_t>(integer(step.at("yaw"), 0, 255)),
                 static_cast<std::int16_t>(integer(step.at("pitch"), -64, 64)),
-                health, armor, step.value("initialQuad", false), shells
+                health, armor, step.value("initialQuad", false), shells, weapons, actors, grenades, rockets,
+                discovered_secrets, step.contains("initialSpikeLamps")
             );
         }
         else if (op == "reset")
@@ -425,7 +507,12 @@ Json run_gameplay_script(GameplaySession& session, const Json& script, const Gam
                 fail("gameplay service uses the already latched input");
             for (unsigned tick = 0; tick < ticks; ++tick)
             {
-                if (step.contains("tapeSamples"))
+                if (awaiting_controls)
+                {
+                    session.finish_deferred_video(input);
+                    awaiting_controls = false;
+                }
+                else if (step.contains("tapeSamples"))
                     session.tape_video_tick(samples);
                 else if (op != "service")
                     session.video_tick(input);
@@ -436,6 +523,8 @@ Json run_gameplay_script(GameplaySession& session, const Json& script, const Gam
         else
             fail("unknown gameplay operation " + op);
         Json result{{"label", label}, {"op", op}, {"ticks", ticks}, {"input", input_json}, {"services", services}};
+        if (awaiting_controls)
+            result["deferredControls"] = true;
         if (step.contains("tapeSamples"))
             result["tapeSamples"] = step.at("tapeSamples");
         if (op == "snapshot" || capture_requested || record_palette)
@@ -514,7 +603,8 @@ Json run_gameplay_script(GameplaySession& session, const Json& script, const Gam
                 auto composed = std::move(frozen_world->second);
                 frozen_world.reset();
                 composed.weapon_frame = snapshot.weapon_frame;
-                // IntermissionStage draws on the completed world after gameplay may have advanced.
+                // The native panel can appear after the world snapshot.
+                composed.intermission_after_freeze = !composed.intermission_stats && snapshot.intermission_stats;
                 composed.intermission_stats = snapshot.intermission_stats;
                 composed.pickup_bonus_ticks = snapshot.pickup_bonus_ticks;
                 composed.eye_contents = snapshot.eye_contents;
@@ -601,6 +691,8 @@ Json run_gameplay_script(GameplaySession& session, const Json& script, const Gam
         if (observed_phase == "service.end" && session.resume_service() != "done")
             fail("gameplay service.end did not return directly to done");
     }
+    if (awaiting_controls)
+        fail("missing deferred controller IRQ");
     return {
         {"schema", "quake-gameplay-script-report-v1"},
         {"passed", true},

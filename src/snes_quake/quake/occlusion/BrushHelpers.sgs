@@ -1,0 +1,172 @@
+.pushseg
+.segment "GSU_ALIAS_VISIBILITY_CODE"
+.if BRUSH_ENTRANCE_VARIANTS
+; Cold descriptor/entrance selection leaves R14 at the next descriptor
+; field, R1 at the resolved global variant and the caller link intact.
+BrushLoadEntranceTransform:
+        BSP_ROM_LOAD_WORD R0
+        sm      (BRUSH_CURRENT_ENTITY), R0
+        BSP_ROM_LOAD_BYTE R0
+        sm      (BRUSH_CURRENT_INLINE_MODEL), R0
+.if BSP_QUAKEC_GAMEPLAY
+  .if QC_ENTRANCE_COUNT > 0 .or .defined(QC_EXIT_MOVER_COUNT)
+    .ifdef QC_EXIT_MOVER_COUNT
+        ; Unlisted models retain their canonical replay variant.
+        ibt     R1, #QC_EXIT_VARIANT_SLOTS
+        cmp     R1
+        bcs     BrushEntranceVariantUnchanged
+        nop
+        iwt     R1, #GSU_ENTRANCE_VARIANTS_OFFSET
+        to      R1
+        add     R1
+        moveb   R0, (R1)
+        dec     R0
+        bmi     BrushEntranceVariantUnchanged
+        nop
+        sm      (BRUSH_CURRENT_LOCAL_VARIANT), R0
+BrushEntranceVariantUnchanged:
+    .else
+        ; Each entrance leaf may be on a different opening/closing phase.
+        lm      R0, (BRUSH_CURRENT_ENTITY)
+        iwt     R1, #QC_ENTRANCE_RENDER_ENTITY_0
+        with    R0
+        cmp     R1
+        bne     BrushEntranceCheckSecond
+        nop
+        lm      R0, (GSU_ENTRANCE_VARIANTS_OFFSET)
+        bra     BrushEntranceVariantReady
+        nop
+BrushEntranceCheckSecond:
+        iwt     R1, #QC_ENTRANCE_RENDER_ENTITY_1
+        with    R0
+        cmp     R1
+        bne     BrushEntranceVariantUnchanged
+        nop
+        lm      R0, (GSU_ENTRANCE_VARIANTS_OFFSET+2)
+BrushEntranceVariantReady:
+        sm      (BRUSH_CURRENT_LOCAL_VARIANT), R0
+BrushEntranceVariantUnchanged:
+    .endif
+  .endif
+.endif
+        ; Skip the alignment byte and offline-validated variant count.
+        ; Folding the header offset and skipping these unused reads also
+        ; preserves the downstream address-sensitive technique-4 windows.
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        BSP_ROM_LOAD_WORD R1
+        lm      R0, (BRUSH_CURRENT_LOCAL_VARIANT)
+        with    R1
+        add     R0
+        sm      (BRUSH_CURRENT_GLOBAL_VARIANT), R1
+        ret
+        nop
+.endif
+
+.if BRUSH_ENTRANCE_VARIANTS
+.assert BSP_QUAKEC_GAMEPLAY, error, "Entrance helper requires gameplay live-overlay installation"
+.ifdef CASTLE_LIGHT_STRIDE
+; Both grid banks have identical offsets. Width bit 6 marks paired grids
+; in the resident world and brush directories. R4 still holds the pointer.
+CastleGridCount:
+        ibt     R6, #$40
+        cmp     R6
+        bcc     @Count
+        nop
+        sub     R6
+        sm      (LIGHTMAP_WIDTH), R0
+        move    R6, R0
+        lm      R0, (GSU_SWITCHED_GRID_MASK_OFFSET)
+        to      R4
+        add     R4
+        GSU_SET_ROM_BUFFER_ADDRESS R4
+        move    R0, R6
+@Count: lm      R6, (LIGHTMAP_HEIGHT)
+        with    R0
+        umult   R6
+        ret
+        nop
+
+CastleBrushColor:
+        iwt     R4, #GSU_LIGHTMAP_CACHE_OFFSET
+        with    R4
+        add     R0
+        moveb   R0, (R4)
+        sm      (TEXTURE_BAKED_COLOR), R0
+        iwt     R1, #BakedFaceSampler
+        sm      (TEXTURE_SAMPLE_ROUTINE), R1
+        ret
+        nop
+.endif
+.assert * - AliasTestVisibility <= GSU_ALIAS_VISIBILITY_CODE_CAPACITY, error, "Entrance helper exceeds the deferred alias tail"
+.endif
+.popseg
+
+.if .defined(PLAYABLE_E1M1_X3_WORLD_CLIP) && (BSP_RENDER_SCALE = 3)
+; The live pipeline installs this tail before the static world pass.
+.pushseg
+.segment "GSU_ALIAS_VISIBILITY_CODE"
+BakedClipX3StaticWorld:
+        moves   R7, R7
+        bne     @Touched
+        nop
+        GSU_ABSOLUTE_GOTO TextureClipFaceProject
+@Touched:
+        iwt     R0, #TEXTURE_VIEW_B
+        sm      (CONVEX_OUTPUT_PTR), R0
+        ibt     R0, #$FF
+@FindPlane:
+        with    R7
+        lsr
+        bcc     @FindPlane
+        inc     R0
+        sm      (CONVEX_PLANE), R0
+  .if OCCLUSION_MASK_BATCH_WORLD_CLAIMS && !.defined(START_X3_BAKED_GENERAL)
+        GSU_ABSOLUTE_GOTO BakedClipX3PackedContour
+  .elseif !.defined(START_X3_BAKED_GENERAL)
+        GSU_ABSOLUTE_GOTO BakedClipX3OutcodeLoop
+  .else
+        GSU_ABSOLUTE_GOTO TexturePlaneLoop
+  .endif
+.assert * - AliasTestVisibility <= GSU_ALIAS_VISIBILITY_CODE_CAPACITY, error, "Flat world clip dispatch exceeds the deferred overlay"
+.popseg
+  .if (!OCCLUSION_MASK_BATCH_WORLD_CLAIMS) && (!.defined(START_X3_BAKED_GENERAL))
+.pushseg
+.segment "GSU_FACE_COLOR_CODE"
+; Match clip_textured_frustum: skip any plane absent from the original
+; outcode union R7 so a rounded intersection cannot trigger an untouched plane.
+BakedClipX3OutcodeLoop:
+        sm      (TEXTURE_CLIP_OUTCODE), R7
+@PlaneClip:
+        jal     TextureClipPlane
+        lm      R0, (CONVEX_OUTPUT_COUNT)
+        move    R1, R0
+        sub     #3
+        bcs     @HasPoly
+        nop
+        GSU_ABSOLUTE_GOTO TextureFaceDone
+@HasPoly:
+        sm      (CONVEX_COUNT), R1
+        lm      R1, (CONVEX_INPUT_PTR)
+        lm      R2, (CONVEX_OUTPUT_PTR)
+        sm      (CONVEX_INPUT_PTR), R2
+        sm      (CONVEX_OUTPUT_PTR), R1
+        lm      R7, (TEXTURE_CLIP_OUTCODE)
+        moves   R7, R7
+        bne     @NextPlane
+        nop
+        GSU_ABSOLUTE_GOTO TextureClipFaceProject
+@NextPlane:
+        lm      R0, (CONVEX_PLANE)
+@FindNext:
+        with    R7
+        lsr
+        bcc     @FindNext
+        inc     R0
+        sm      (CONVEX_PLANE), R0
+        bra     BakedClipX3OutcodeLoop
+        nop
+.popseg
+  .endif
+.endif

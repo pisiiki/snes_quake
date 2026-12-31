@@ -1,16 +1,17 @@
-"""Build the console rows and mixed-case font used by E1M1 pickups."""
+"""Build the console rows and mixed-case font used by campaign pickups."""
 
 from struct import pack, unpack_from
 from textwrap import wrap
 
 from snes_tooling.quake.quake_bsp_assets import PakArchive, locate_quake_pak
 
-# IDs follow PickupNotice.s. The last pickup wraps into the following row.
+# IDs follow PickupNotice.s. The Super Shotgun wraps into two rows.
 MESSAGES = (
     "You got the shells", "You got the nails", "You got the nailgun", "You got armor",
     "You receive 15 health", "You receive 25 health", "You receive 100 health",
     "You got the Quad Damage", "You got the Biosuit", "You get 5 shells",
     "You got the Double-barrelled Shotgun",
+    "You get 2 rockets",
 )
 MAP_VRAM = 0xBA00
 FONT_VRAM = 0xBB00
@@ -69,7 +70,7 @@ def encode_pickup_glyph_4bpp(font, origin):
 def build_pickup_display(pak_path=None):
     font = console_font(PakArchive(locate_quake_pak(pak_path)).read("gfx.wad"))
     rows = [""] + [row for message in MESSAGES for row in wrap(message, width=30, break_on_hyphens=False)]
-    if len(rows) != 13 or rows[-1] != "Shotgun":
+    if len(rows) != 14 or rows[12] != "Shotgun":
         raise ValueError("pickup message IDs disagree with the client console width")
     chars = sorted(set("".join(rows)) - {" "})
     graphics = bytearray()

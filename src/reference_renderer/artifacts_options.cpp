@@ -883,9 +883,9 @@ void declare_artifact_options(CLI::App& app, Options& options)
         "Write the ordered final presentation with authentic Quake sky"
     );
     app.add_option(
-        "--fly-alias-render-indices",
-        options.fly_alias_render_indices,
-        "Write packed world plus the generated current-camera fly alias row"
+        "--camera-alias-render-indices",
+        options.camera_alias_render_indices,
+        "Write packed world plus the generated current-camera directional alias row"
     );
     app.add_option("--x2-weapon-assets", options.x2_weapon_assets, "Native-resolution QWV2 weapon asset")
         ->check(CLI::ExistingFile);
@@ -936,8 +936,6 @@ void declare_replay_options(CLI::App& app, Options& options, RawOptionValues& ra
         ->check(CLI::ExistingFile);
     app.add_option("--alias-assets", options.alias_assets, "Directory containing QBA1 MDL/IDSP billboard assets")
         ->check(CLI::ExistingDirectory);
-    app.add_option("--fly-alias-replay", options.fly_alias_replay, "QFA1 complete source Fly actor replay")
-        ->check(CLI::ExistingFile);
     app.add_option("--ordered-replay", options.ordered_replay, "QOR1 packed cameras and packets for ordered playback")
         ->check(CLI::ExistingFile);
     app.add_option(
@@ -978,9 +976,9 @@ void declare_replay_options(CLI::App& app, Options& options, RawOptionValues& ra
     )
         ->check(CLI::NonNegativeNumber);
     app.add_option(
-           "--fly-source-pose",
-           options.fly_source_pose,
-           "Bind static fly brush/external state to one canonical source row"
+           "--camera-source-pose",
+           options.camera_source_pose,
+           "Bind fixed-camera brush/external state to one canonical source row"
     )
         ->check(CLI::NonNegativeNumber);
     app.add_option("--alias-yaw-q8", options.alias_yaw_q8, "Immutable EF_ROTATE yaw in 1/256 turns")
@@ -1050,6 +1048,9 @@ void declare_render_options(CLI::App& app, Options& options, RawOptionValues& ra
         ->check(CLI::ExistingDirectory);
     app.add_option("--gameplay-record-dir", options.gameplay_record_dir, "Save and browse interactive gameplay tapes");
     app.add_option("--gameplay-report", options.gameplay_report, "Gameplay state/script JSON output");
+    app.add_flag("--gameplay-mip-demand", options.gameplay_mip_demand,
+                 "Report world texture footprints for Full gameplay captures without changing samples")
+        ->needs("--gameplay-script");
     app.add_flag("--self-test", options.self_test, "Run the internal BVH/ray/parity test");
     app.add_flag("--report-only", options.report_only, "Write JSON counters without framebuffer artifacts");
     app.add_flag(
@@ -1187,10 +1188,10 @@ OptionFacts derive_option_facts(const Options& options)
     facts.precise_demo = !options.realtime_demo_track.empty();
     facts.brush_demo = !options.brush_replay.empty();
     facts.packed_demo = !options.packed_realtime_demo_track.empty();
-    facts.static_fly = !options.fly_alias_render_indices.empty();
+    facts.fixed_camera = !options.camera_alias_render_indices.empty();
     facts.ordered_sky =
         options.demo_pose >= 0 && (!options.quake_sky_indices.empty() || !options.x2_weapon_output.empty());
-    facts.fly_sky = !options.quake_sky_indices.empty() && facts.static_fly;
+    facts.camera_sky = !options.quake_sky_indices.empty() && facts.fixed_camera;
     facts.packed_brush_indices =
         !options.packed_brush_albedo_indices.empty() || !options.packed_brush_lightmap_indices.empty() ||
         !options.packed_brush_render_indices.empty() || !options.packed_alias_render_indices.empty() ||
@@ -1201,7 +1202,7 @@ OptionFacts derive_option_facts(const Options& options)
     facts.raw_indices =
         facts.brush_indices || !options.packed_albedo_indices.empty() || !options.packed_lightmap_indices.empty() ||
         !options.packed_lightmap_levels.empty() || !options.packed_render_indices.empty() ||
-        !options.fly_alias_render_indices.empty() || !options.quake_sky_indices.empty() ||
+        !options.camera_alias_render_indices.empty() || !options.quake_sky_indices.empty() ||
         !options.particle_output.empty() || !options.x2_weapon_output.empty();
     return facts;
 }
@@ -1258,9 +1259,9 @@ class OptionContractValidator
         validate_instrumentation_contract();
         validate_live_feature_contract();
         validate_demo_pose_contract();
-        validate_static_fly_contract();
+        validate_fixed_camera_contract();
         validate_x2_weapon_contract();
-        validate_fly_sky_paths();
+        validate_camera_sky_paths();
         validate_demo_pose_artifacts();
         validate_timing_contract();
         validate_output_contract();
@@ -1299,7 +1300,7 @@ class OptionContractValidator
             fail("--pak is required");
         }
         if (options_.output_prefix.empty() && !facts_.precise_demo && !facts_.packed_demo &&
-            options_.fly_alias_render_indices.empty())
+            options_.camera_alias_render_indices.empty())
         {
             fail("--output-prefix is required");
         }
@@ -1341,7 +1342,7 @@ class OptionContractValidator
         {
             fail("--inspect-packed-external-visibility requires live ordered playback and --external-bsp-replay");
         }
-        if (options_.fly_alias_render_indices.empty() && facts_.precise_demo != !options_.alias_assets.empty())
+        if (options_.camera_alias_render_indices.empty() && facts_.precise_demo != !options_.alias_assets.empty())
         {
             fail("--realtime-demo and --alias-assets must be supplied together");
         }
@@ -1377,21 +1378,21 @@ class OptionContractValidator
     void validate_sky_contract() const
     {
         if (!options_.quake_sky_indices.empty() &&
-            ((!facts_.ordered_sky && !facts_.fly_sky) ||
+            ((!facts_.ordered_sky && !facts_.camera_sky) ||
              (facts_.ordered_sky && (options_.ordered_replay.empty() || options_.data_dir.empty()))))
         {
             fail(
                 "--quake-sky-indices requires either ordered --demo-pose and "
-                "--data-dir or a static --fly-alias-render-indices artifact"
+                "--data-dir or a static --camera-alias-render-indices artifact"
             );
         }
         if (!options_.quake_sky_indices.empty() && (options_.no_textures || options_.material_view))
         {
             fail("--quake-sky-indices requires a textured render mode");
         }
-        if (facts_.fly_sky && !options_.surface_time_override)
+        if (facts_.camera_sky && !options_.surface_time_override)
         {
-            fail("static fly sky requires explicit --surface-time");
+            fail("fixed-camera sky requires explicit --surface-time");
         }
         if (options_.surface_time_override && (!std::isfinite(options_.surface_time) || options_.surface_time < 0.0))
         {
@@ -1476,13 +1477,13 @@ class OptionContractValidator
         {
             fail("--playback-speed requires a live demo");
         }
-        if (options_.no_brushes && !facts_.brush_demo && !facts_.static_fly)
+        if (options_.no_brushes && !facts_.brush_demo && !facts_.fixed_camera)
         {
-            fail("--no-brushes requires --brush-replay or a static fly capture");
+            fail("--no-brushes requires --brush-replay or a fixed-camera capture");
         }
-        if (options_.no_entities && !facts_.precise_demo && !facts_.static_fly)
+        if (options_.no_entities && !facts_.precise_demo && !facts_.fixed_camera)
         {
-            fail("--no-entities requires --realtime-demo or a static fly capture");
+            fail("--no-entities requires --realtime-demo or a fixed-camera capture");
         }
     }
 
@@ -1513,26 +1514,26 @@ class OptionContractValidator
         }
     }
 
-    void validate_static_fly_contract() const
+    void validate_fixed_camera_contract() const
     {
-        if (!options_.fly_alias_render_indices.empty() &&
+        if (!options_.camera_alias_render_indices.empty() &&
             (options_.data_dir.empty() || options_.packet_source_faces.empty() || options_.alias_assets.empty() ||
              !raw_.has_camera()))
         {
             fail(
-                "--fly-alias-render-indices requires --data-dir, "
+                "--camera-alias-render-indices requires --data-dir, "
                 "--packet-source-faces, --alias-assets, and a camera"
             );
         }
-        if (!options_.fly_alias_render_indices.empty() &&
+        if (!options_.camera_alias_render_indices.empty() &&
             (options_.demo_pose >= 0 || facts_.precise_demo || facts_.packed_demo || options_.ordered_3hz ||
              !options_.ordered_replay.empty()))
         {
-            fail("--fly-alias-render-indices is a static current-camera output");
+            fail("--camera-alias-render-indices is a static current-camera output");
         }
-        if (options_.fly_alias_render_indices.empty() && options_.fly_source_pose != 0)
+        if (options_.camera_alias_render_indices.empty() && options_.camera_source_pose != 0)
         {
-            fail("--fly-source-pose requires --fly-alias-render-indices");
+            fail("--camera-source-pose requires --camera-alias-render-indices");
         }
     }
 
@@ -1560,14 +1561,14 @@ class OptionContractValidator
                 fail("ordered X2 weapon output requires --ordered-replay, --data-dir, and a textured render mode");
             }
         }
-        else if (!facts_.static_fly || (!by_frame && !by_pose))
+        else if (!facts_.fixed_camera || (!by_frame && !by_pose))
         {
-            fail("static X2 weapon output requires --fly-alias-render-indices and a weapon frame or source pose");
+            fail("static X2 weapon output requires --camera-alias-render-indices and a weapon frame or source pose");
         }
         const auto output = fs::weakly_canonical(options_.x2_weapon_output);
         for (const auto& other :
              {options_.x2_weapon_assets,
-              options_.fly_alias_render_indices,
+              options_.camera_alias_render_indices,
               options_.quake_sky_indices,
               options_.packed_alias_render_indices})
         {
@@ -1578,13 +1579,13 @@ class OptionContractValidator
         }
     }
 
-    void validate_fly_sky_paths() const
+    void validate_camera_sky_paths() const
     {
-        if (facts_.fly_sky &&
+        if (facts_.camera_sky &&
             fs::absolute(options_.quake_sky_indices).lexically_normal() ==
-                fs::absolute(options_.fly_alias_render_indices).lexically_normal())
+                fs::absolute(options_.camera_alias_render_indices).lexically_normal())
         {
-            fail("static fly sky and raw fly outputs must use different paths");
+            fail("fixed-camera sky and raw camera outputs must use different paths");
         }
     }
 

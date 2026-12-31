@@ -3,10 +3,12 @@
 .if .defined(PLAYABLE_WALK_HULL_EXIT_GUARD) || .defined(PLAYABLE_FAST_WALK_PPU_MUL)
 WALK_PPU_SIGNED_DIGITS = 1
 .endif
-.if .defined(PLAYABLE_E1M1_TRACE_LAYOUT) .and .defined(PLAYABLE_MAP_ID)
+.if .defined(PLAYABLE_MAP_ID)
+  .if .defined(PLAYABLE_E1M1_TRACE_LAYOUT) || (::PLAYABLE_MAP_ID = ::PLAYABLE_E1M2_MAP_ID) || (::PLAYABLE_MAP_ID = ::PLAYABLE_START_MAP_ID)
 ; The signed-digit paths also produce exact zero products. Limit the
 ; specialized entry to the relocated link so the sizing layout is stable.
 WALK_PPU_ZERO_DIGITS = 1
+  .endif
 .endif
 WalkMultiply:
 .ifdef QC_QUEUED_INPUT
@@ -278,7 +280,7 @@ WalkMultiply:
 ; more from the exact remainder. NMI may use the same result registers.
 .ifdef PLAYABLE_MAP_ID
   .ifdef PLAYABLE_E1M1_MAP_ID
-    .if ::PLAYABLE_MAP_ID = ::PLAYABLE_E1M1_MAP_ID
+    .if (::PLAYABLE_MAP_ID = ::PLAYABLE_E1M1_MAP_ID) || (::PLAYABLE_MAP_ID = ::PLAYABLE_E1M2_MAP_ID)
 WALK_FRACTION_BYTE_DIRECT = 1
     .endif
   .endif
@@ -377,10 +379,18 @@ WalkProductQ14:
 
 ; Multiply a signed word in X by a fixed collision coefficient.
 ; Return the low word in A and high word in w_eval_high. X/Y are scratch.
-.ifdef PLAYABLE_LARGE_DISTANCE_CACHE
+.if .defined(PLAYABLE_LARGE_DISTANCE_CACHE) || .defined(PLAYABLE_E1M2_OBLIQUE_OPT)
 .macro WALK_PRODUCT_TABLES coefficient, low_table, high_table
 .pushseg
+.ifdef PLAYABLE_MAP_ID
+.segment "BSP_CPU_POINT_ALIGNED_DIVIDE"
+.elseif .defined(PLAYABLE_E1M2_OBLIQUE_OPT)
+; The castle bytecode fills its source halfbank. Its initializer has room
+; for the two tables until the playable link shares them with E1M1.
+.segment "BSP_QUAKEC_INIT"
+.else
 .segment "BSP_QUAKEC_BYTECODE"
+.endif
 low_table:
   .repeat 256, I
         .dword coefficient * I

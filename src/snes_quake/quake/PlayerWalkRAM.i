@@ -42,6 +42,11 @@ QC_WORD qc_exit_collision_dirty
 .endif
 QC_WORD w_safe_t
 QC_WORD w_fallback_count
+.ifdef QC_E1M2_Q4_BYTES
+; The retry counter is initialized only after collision traversal ends.
+; It is dead throughout the node walk, including all pending intervals.
+w_tail_charge = w_fallback_count
+.endif
 QC_WORD w_dot
 QC_WORD w_dot_high
 QC_WORD w_progress
@@ -81,7 +86,8 @@ w_biased_from = .loword(*)
         .res 6
 w_biased_to = .loword(*)
         .res 6
-.ifdef PLAYABLE_E1M1_TRACE_LAYOUT
+.if .defined(PLAYABLE_E1M1_TRACE_LAYOUT) || .defined(QC_E1M2_Q4_BYTES)
+WALK_BIAS_DP = 1
 w_biased_from_fast = w_biased_from_dp
 w_biased_to_fast = w_biased_to_dp
 .else
@@ -89,7 +95,7 @@ w_biased_from_fast = w_biased_from
 w_biased_to_fast = w_biased_to
 .endif
 ; Oblique plane key, two Q4 coordinates, and the exact signed distance.
-.ifndef PLAYABLE_LARGE_DISTANCE_CACHE
+.if !(.defined(PLAYABLE_LARGE_DISTANCE_CACHE) || .defined(PLAYABLE_E1M2_OBLIQUE_OPT))
 w_distance_cache = .loword(*)
         .res WALK_DISTANCE_CACHE_BYTES
 .endif
@@ -123,7 +129,7 @@ QC_WORD w_landing_cue
 w_landing_sum = .loword(*)
         .res 4
 .endif
-.if .defined(PLAYABLE_E1M1_TRACE_LAYOUT) .and !.defined(PLAYABLE_MAP_ID)
+.if (.defined(PLAYABLE_E1M1_TRACE_LAYOUT) .and !.defined(PLAYABLE_MAP_ID)) .or .defined(QC_E1M2_Q4_BYTES)
 ; Packed axial splits share a span and original biased start per sweep axis.
 w_axial_span = .loword(*)
         .res 6

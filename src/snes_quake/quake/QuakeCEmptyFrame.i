@@ -38,13 +38,27 @@
 .ifdef PLAYABLE_E1M1_VM_PBR_DISPATCH
         QC_YIELD_COORDINATE_STREAM
         tya                             ; Validated script entry PC.
-        jsr     QuakeCDispatchTarget
+        ; A checked linked entry can call its handler directly. Keep the
+        ; budget fault on the same return path as an ordinary statement.
+        dec     z:qc_budget
+        beq     @EmptyNoOpcode
+        tax
+        clc
+        adc     #8
+        sta     z:qc_pc
+        jsr     (.loword(QuakeCCode),x)
 .else
         sty     z:qc_pc
         QC_YIELD_COORDINATE_STREAM
         jsr     QuakeCDispatchChecked
 .endif
+@EmptyReturn:
         dec     z:qc_depth
         rts
+.ifdef PLAYABLE_E1M1_VM_PBR_DISPATCH
+@EmptyNoOpcode:
+        jsr     QCNoOpcodeTarget
+        bra     @EmptyReturn
+.endif
 @EmptyDepthFault:
         jmp     QuakeCTrap

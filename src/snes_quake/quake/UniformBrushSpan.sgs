@@ -1,7 +1,7 @@
 ; A generated whole-texture proof allows opaque missing-lightmap brushes to
 ; retain exact ownership while skipping texture-coordinate and sample work.
 .if BSP_RENDER_SCALE = 2
-.include "Data/Fly3x/UniformBrushMaterials.i"
+.include "Data/X3/UniformBrushMaterials.i"
 
 .macro BRUSH_UNIFORM_GOTO_RAM target
         move    R9, #$70
@@ -18,7 +18,7 @@ BrushUniformDrawStart:
         from    R8
         ljmp    R9
         nop
-.assert .loword(*) <= GSU_ALIAS_FLY_CODE_OFFSET, lderror, "Uniform draw thunk overlaps deferred aliases"
+.assert .loword(*) <= GSU_ALIAS_VISIBILITY_CODE_OFFSET, lderror, "Uniform draw thunk overlaps deferred aliases"
 
 .segment "GSU_MATERIAL_SAMPLER_ROM_CODE"
 BrushUniformMaterialGate:
@@ -299,7 +299,7 @@ BrushUniformWinner:
         movew   (R2), R9
         from    R6
         color
-        moveb   R1, (R11)
+        movew   R1, (R11)
         lm      R2, (TEXTURE_PLOT_Y)
         plot
 BrushUniformAdvance:

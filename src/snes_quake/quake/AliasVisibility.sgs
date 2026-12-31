@@ -1,0 +1,452 @@
+; Exact current-projection alias visibility from world and brush polygons.
+; Live and unsupported projection/state rows use this mask. One bit per
+; screen pixel is reused only while its recorded occluders stay in front.
+
+ALIAS_VIS_VISIBILITY_RETURN = CLIP_V0_RIGHT
+ALIAS_VIS_RASTER_RETURN     = CLIP_V0_UP
+ALIAS_VIS_SAVED_R2          = CLIP_V1_UP
+ALIAS_VIS_SAVED_R3          = CLIP_V1_DEPTH
+ALIAS_VIS_SAVED_R4          = CLIP_V2_RIGHT
+ALIAS_VIS_SAVED_R5          = CLIP_V2_UP
+ALIAS_VIS_SAVED_R6          = CLIP_V2_DEPTH
+ALIAS_VIS_SAVED_R7          = CLIP_A_RIGHT
+ALIAS_VIS_SAVED_R9          = CLIP_A_UP
+ALIAS_VIS_SAVED_R12         = CLIP_A_DEPTH
+ALIAS_VIS_SAVED_R13         = CLIP_B_RIGHT
+ALIAS_VIS_RESULT            = CLIP_RATIO
+
+; FX3 signed branches are $06=BGE and $07=BLT. libSFX reverses their
+; mnemonic encodings, so emit the documented instruction bytes explicitly.
+.macro MASK_SIGNED_BRANCH opcode, target
+        .byte opcode
+        .assert target - (* + 1) >= -128 && target - (* + 1) <= 127, error, "Live signed branch exceeds its displacement"
+        .byte <(target - (* + 1))
+.endmacro
+
+.segment "GSU_ALIAS_VISIBILITY_CODE"
+
+; Compute OCCLUSION_MASK_BITS + (ALIAS_DEST_Y << 4) into ALIAS_MASK_ROW_PTR once per
+; visible row when AliasTestVisibility is active and its mask is resident.
+; Clobbers only R1 and R10; returns R0 = ALIAS_DEST_Y; preserves R2..R9, R12, R13.
+AliasRefreshMaskRowPtr:
+        lm      R1, (BRUSH_CURRENT_TOKEN)
+        lm      R0, (OCCLUSION_MASK_TOKEN)
+        cmp     R1
+        bne     @Clear
+        nop
+        lm      R0, (ALIAS_VISIBILITY_ROUTINE)
+        iwt     R1, #AliasTestVisibility
+        cmp     R1
+        bne     @Clear
+        nop
+        lm      R0, (ALIAS_DEST_Y)
+        moves   R0, R0
+        bpl     @RowNonNeg
+        nop
+        sub     R0
+@RowNonNeg:
+        add     R0
+        add     R0
+        add     R0
+        add     R0
+        iwt     R1, #OCCLUSION_MASK_BITS
+        bra     @Store
+        add     R1
+@Clear:
+        sub     R0
+@Store:
+        sm      (ALIAS_MASK_ROW_PTR), R0
+        ret
+        nop
+
+; Cold visibility dispatch from AliasPixelLoop when ALIAS_MASK_ROW_PTR == 0.
+AliasCallVisibilityCold:
+        lm      R8, (ALIAS_VISIBILITY_ROUTINE)
+        link    #2
+        jmp     R8
+        nop
+        moves   R8, R0
+        jal     AliasRefreshMaskRowPtr
+        nop
+        lm      R11, (ALIAS_MASK_ROW_PTR)
+        moves   R8, R8
+        beq     @Transparent
+        nop
+.ifdef ALIAS_PIXEL_LOOP_CACHE
+        GSU_ABSOLUTE_GOTO AliasReprimeRowCache
+@Transparent:
+        GSU_ABSOLUTE_GOTO AliasReprimeRowTransparent
+.else
+        GSU_ABSOLUTE_GOTO AliasPixelMaskPassed
+@Transparent:
+        GSU_ABSOLUTE_GOTO AliasPixelTransparent
+.endif
+
+; Called from the alias pixel loop after a non-transparent texel is decoded.
+; Preserve every register retained by that loop, restore the sprite ROM bank,
+; and return nonzero only when the current pixel has no opaque occluder.
+AliasTestVisibility:
+.if !OCCLUSION_MASK_BATCH_WORLD_CLAIMS
+        sm      (ALIAS_VIS_SAVED_R2), R2
+        sm      (ALIAS_VIS_SAVED_R3), R3
+.endif
+        lm      R0, (BRUSH_CURRENT_TOKEN)
+        lm      R1, (OCCLUSION_MASK_TOKEN)
+        cmp     R1
+        bne     AliasBuildVisibility
+        nop
+        ; Later texels of this alias only read its immutable mask. Keep this
+        ; path in RAM without a ROM-bank switch or saving untouched registers.
+.if OCCLUSION_MASK_BATCH_WORLD_CLAIMS
+        .assert GSU_PACKET_BIT_MASK_BYTES = 8, error, "Alias lookup requires the packet bit table"
+        lm      R0, (ALIAS_DEST_Y)
+  .repeat 4
+        add     R0
+  .endrepeat
+        iwt     R10, #OCCLUSION_MASK_BITS
+        with    R10
+        add     R0
+        from    R12
+  .repeat 3
+        lsr
+  .endrepeat
+        with    R10
+        add     R0
+        moveb   R0, (R10)
+        moves   R8, R0
+        beq     AliasMaskReturn
+        inc     R0
+        from    R12
+        and     #7
+        iwt     R10, #GSU_PACKET_BIT_MASK_OFFSET
+        with    R10
+        add     R0
+        moveb   R1, (R10)
+        from    R8
+        and     R1
+        beq     AliasMaskReturn
+        inc     R0
+        sub     R0
+AliasMaskReturn:
+        ret
+        nop
+.else
+        lm      R0, (ALIAS_DEST_Y)
+        move    R2, R12
+        OCCLUSION_MASK_BIT
+        move    R0, #0
+        moveb   R0, (R10)
+        and     R1
+        beq     AliasMaskVisible
+        nop
+        move    R0, #0
+        bra     AliasMaskReturn
+        nop
+AliasMaskVisible:
+        move    R0, #1
+AliasMaskReturn:
+        lm      R2, (ALIAS_VIS_SAVED_R2)
+        lm      R3, (ALIAS_VIS_SAVED_R3)
+        ret
+        nop
+.endif
+AliasBuildVisibility:
+.if OCCLUSION_MASK_BATCH_WORLD_CLAIMS
+        sm      (ALIAS_VIS_SAVED_R2), R2
+        sm      (ALIAS_VIS_SAVED_R3), R3
+.endif
+        sm      (ALIAS_VIS_VISIBILITY_RETURN), R11
+        sm      (ALIAS_VIS_SAVED_R4), R4
+        sm      (ALIAS_VIS_SAVED_R5), R5
+        sm      (ALIAS_VIS_SAVED_R6), R6
+        sm      (ALIAS_VIS_SAVED_R7), R7
+        sm      (ALIAS_VIS_SAVED_R9), R9
+        sm      (ALIAS_VIS_SAVED_R12), R12
+        sm      (ALIAS_VIS_SAVED_R13), R13
+
+        move    R9, #BSP_GSU_ROM2_BANK
+        iwt     R8, #.loword(BrushTestMaskROM)
+        from    R8
+        ljmp    R9
+        nop
+AliasBrushMaskDone:
+        sm      (ALIAS_VIS_RESULT), R0
+
+.ifdef PLAYABLE_SPRITE_STREAM
+        lm      R0, (AliasSpriteStreamPixelRam)
+        moves   R0, R0
+        bne     AliasPixelBankReady
+        nop
+.endif
+        lm      R0, (ALIAS_PIXEL_BANK)
+        romb
+.ifdef PLAYABLE_SPRITE_STREAM
+AliasPixelBankReady:
+.endif
+        lm      R2, (ALIAS_VIS_SAVED_R2)
+        lm      R3, (ALIAS_VIS_SAVED_R3)
+        lm      R4, (ALIAS_VIS_SAVED_R4)
+        lm      R5, (ALIAS_VIS_SAVED_R5)
+        lm      R6, (ALIAS_VIS_SAVED_R6)
+        lm      R7, (ALIAS_VIS_SAVED_R7)
+        lm      R9, (ALIAS_VIS_SAVED_R9)
+        lm      R12, (ALIAS_VIS_SAVED_R12)
+        lm      R13, (ALIAS_VIS_SAVED_R13)
+        lm      R0, (ALIAS_VIS_RESULT)
+        lm      R11, (ALIAS_VIS_VISIBILITY_RETURN)
+        ret
+        nop
+
+; Build one selected world's exact cached Q6 polygon, with unused S/T zero.
+; OCCLUSION_MASK_LINK's high bit distinguishes this phase from dynamic brush links.
+; Place WorldMaskCheckBounds + WorldMaskScan BEFORE WorldBuildDepthView
+; in BOTH X2 and X3 so WorldBuildDepthView runs 100% inside the
+; WorldMaskCheckBoundsR0 512B cache window with ZERO second CACHE instruction
+; and ZERO cache thrash between bounds checks and depth-view construction.
+.assert BSP_FACE_RECORD_BYTES = 5, error, "World mask packet addressing changed"
+.include "occlusion/WorldMaskBounds.sgs"
+; Shared leaf face-index decoder for alias world-mask passes (runs inside the
+; WorldMaskCheckBoundsR0 512B cache window with zero RAM spills).
+; Returns R10 = &INDICES[first_index], R12 = vertex count. Clobbers R0, R1, R6.
+.macro MASK_LOAD_DRAW_FACE
+  .if PACKET_DRAW_FACE_BYTES = 4
+        add     R0
+        iwt     R10, #FACES
+        with    R10
+        add     R0
+        PACKET_LOAD_DRAW_FACE R12
+        move    R10, R0
+  .else
+        lsr
+        move    R1, R0
+  .repeat 2
+        add     R0
+  .endrepeat
+        add     R1
+        iwt     R10, #FACES
+        with    R10
+        add     R0
+        moveb   R6, (R10)
+        inc     R10
+        moveb   R0, (R10)
+        swap
+        or      R6
+        inc     R10
+        moveb   R12, (R10)
+        add     R0
+        iwt     R10, #INDICES
+        with    R10
+        add     R0
+  .endif
+.endmacro
+
+WorldLoadFaceIndices:
+        lm      R0, (OCCLUSION_MASK_LINK)
+        add     R0
+        ; A second doubling removes the tag and gives the byte offset.
+        MASK_LOAD_DRAW_FACE
+        ret
+        nop
+
+.if .defined(PLAYABLE_WORLD_SCREEN_CACHE) && (BSP_RENDER_SCALE = 3)
+; Shared X3 Q7 Y-interval clamp (leaf).
+; Entry: R5 = min_y_Q7, R6 = max_y_Q7, R11 = return.
+; Exit:  R0 = 1 (valid) with R5 = first_y, R6 = last_y; or R0 = 0 (empty).
+; Preserves R3, R4, R7, R8, R9, R10, R12, R13.
+WorldClampYX3:
+        ibt     R0, #63
+        add     R5
+        bpl     :+
+        add     R0
+        sub     R0
+:       hib
+        move    R5, R0
+        ibt     R1, #BSP_VIEW_HEIGHT
+        sub     R1
+        bcs     @Empty
+        dec     R1
+        from    R6
+  .if BSP_VIEW_HEIGHT = 67
+        sub     R1
+        inc     R0
+  .else
+        ibt     R2, #65
+        sub     R2
+  .endif
+        bmi     @Empty
+        add     R0
+        hib
+        cmp     R1
+        bcc     :+
+        nop
+        move    R0, R1
+:       cmp     R5
+        bmi     @Empty
+        nop
+        move    R6, R0
+        move    R0, #1
+        ret
+        nop
+@Empty:
+        sub     R0
+        ret
+        nop
+
+; Direct X3 world-mask projection from immutable bank-$70 GSU_WORLD_SCREEN_CACHE.
+; Bypasses WorldBuildDepthView, BrushClipPreparedPolygon, and TextureProjectPolygonShaded
+; for unclipped faces; falls back cleanly on any clipped ($8000) vertex.
+WorldScreenProjectX3:
+        link    #3
+        bra     WorldLoadFaceIndices
+        nop
+        sm      (CONVEX_SCREEN_COUNT), R12
+        iwt     R5, #TEXTURE_SCREEN
+        iwt     R2, #24576
+        iwt     R3, #-8192
+        iwt     R7, #GSU_WORLD_SCREEN_CACHE_OFFSET
+        iwt     R8, #PACKET_VIEW_CACHE+4
+        iwt     R13, #WorldScreenProjectX3Loop
+WorldScreenProjectX3Loop:
+        movew   R0, (R10)
+        inc     R10
+        add     R0
+        add     R0                      ; 4*v
+        to      R4
+        add     R7                      ; GSU_WORLD_SCREEN_CACHE + 4*v
+        to      R11
+        add     R0                      ; 8*v
+        sub     R0
+        ramb                            ; bank $70
+        movew   R6, (R4)                ; screen_x_Q7
+        inc     R4
+        inc     R4
+        movew   R1, (R4)                ; screen_y_Q7
+        inc     R0
+        ramb                            ; bank $71
+        from    R6
+        add     R6
+        bvs     @Clipped
+        inc     R10
+        with    R11
+        add     R8                      ; PACKET_VIEW_CACHE + 4 + 8*v
+        movew   R4, (R11)               ; depth_Q6
+        movew   (R5), R6
+        from    R1
+        sub     R2
+        bpl     @MinReady
+        nop
+        move    R2, R1
+        move    R9, R5
+@MinReady:
+        inc     R5
+        inc     R5
+        movew   (R5), R1
+        from    R3
+        sub     R1
+        bpl     @MaxReady
+        inc     R5
+        move    R3, R1
+@MaxReady:
+        with    R5
+        add     #5                      ; +3 -> +8 (depth)
+        movew   (R5), R4
+        inc     R5
+        loop
+        inc     R5
+        sm      (CONVEX_SCREEN_END_PTR), R5
+        sm      (CONVEX_FORWARD_PTR), R9
+        sm      (CONVEX_REVERSE_PTR), R9
+        move    R5, R2
+        move    R6, R3
+        jal     WorldClampYX3
+        moves   R0, R0
+        beq     @Done
+        nop
+        sm      (CONVEX_RASTER_Y), R5
+        sm      (CONVEX_TOP_PTR), R6
+@Done:
+        GSU_ABSOLUTE_GOTO WorldMaskCurrentProjected
+@Clipped:
+        GSU_ABSOLUTE_GOTO WorldBoundsBuildDepthFallback
+.else
+WorldBuildDepthView:
+        sm      (BRUSH_POLYGON_RETURN), R11
+        link    #3
+        bra     WorldLoadFaceIndices
+        nop
+        iwt     R8, #TEXTURE_VIEW_A
+        ibt     R11, #15
+        sm      (CONVEX_OUTPUT_COUNT), R12
+        ibt     R6, #6
+        move    R7, #0
+        iwt     R5, #PACKET_VIEW_CACHE
+        iwt     R13, #WorldDepthVertex
+WorldDepthVertex:
+        ldw     (R10)
+        inc     R10
+        add     R0
+        add     R0
+        add     R0
+        to      R4
+        add     R5
+        ; Batch all four PACKET_VIEW_CACHE reads before stores to avoid stw->ldw stalls.
+        ldw     (R4)
+        inc     R4
+        inc     R4
+        movew   R1, (R4)
+        inc     R4
+        inc     R4
+        movew   R3, (R4)
+        inc     R4
+        inc     R4
+        movew   R2, (R4)
+        stw     (R8)
+        inc     R8
+        inc     R8
+        with    R7
+        or      R2
+        movew   (R8), R1
+        inc     R8
+        inc     R8
+        with    R11
+        and     R2
+        movew   (R8), R3
+        with    R8
+        add     R6
+        loop
+        inc     R10
+        sm      (TEXTURE_CLIP_OUTCODE), R7
+        sm      (TEXTURE_CLIP_AND_OUTCODE), R11
+        lm      R11, (BRUSH_POLYGON_RETURN)
+        ret
+        nop
+.endif
+WorldBuildDepthViewEnd:
+.assert .loword(WorldBuildDepthViewEnd) <= (.loword(WorldMaskCheckBoundsR0 + 1) & $FFF0) + GSU_CACHE_BYTES, lderror, "WorldBuildDepthView left bounds cache"
+.include "occlusion/WorldMaskCoarseBounds.sgs"
+.if .defined(PLAYABLE_E1M1_X3_WORLD_CLIP) && (BSP_RENDER_SCALE = 3)
+  .ifdef __QUAKE_PLAYABLE_LAYOUT_I__
+        BRUSH_ALIAS_DEPTH_ACCUMULATE_HELPER
+  .else
+        .res 54, $01 ; Match relocated BRUSH_ALIAS_DEPTH_ACCUMULATE_HELPER footprint for P_F3_GSU_ALIAS_VISIBILITY_CODE sizing.
+  .endif
+.endif
+
+; ROM mask setup invokes the existing projected-span kernels in bank $70.
+BrushMaskCallRAM:
+        link    #2
+        jmp     R8
+        nop
+BrushMaskCallROMReturn:
+        lm      R8, (OCCLUSION_MASK_ROM_RETURN)
+        move    R9, #BSP_GSU_ROM2_BANK
+        from    R8
+        ljmp    R9
+        nop
+
+.include "occlusion/BrushMaskDepth.sgs"
+.include "BrushVisibility.sgs"
+.pushseg
+.segment "GSU_ALIAS_VISIBILITY_CODE"
+.assert * - AliasTestVisibility <= GSU_ALIAS_VISIBILITY_CODE_CAPACITY, error, "Live alias visibility code exceeds the deferred overlay"
+.popseg

@@ -6,15 +6,17 @@ TextureProjectPolygonShaded:
         cache
 .endif
 .ifdef PLAYABLE_E1M1_SHADED_PROJECTOR
+        .assert TEXTURE_SCREEN + CONVEX_VERTEX_CAPACITY * TEXTURE_SHADE_SCREEN_RECORD_BYTES < $8000, error, "World screen buffer must stay below $8000 for direct brush discrimination"
+        .assert GSU_BRUSH_ARBITER_SCREEN_OFFSET >= $8000, error, "Brush screen buffer must stay at or above $8000 for direct brush discrimination"
         ; Batch both RAM reads before the three sm stores to avoid sm->lm stalls
         ; and separate sm stores with iwt loads.
+        iwt     R5, #TEXTURE_SCREEN
+TextureProjectPolygonShadedToR5:
         lm      R10, (CONVEX_INPUT_PTR)
         lm      R7, (CONVEX_COUNT)
         sm      (TEXTURE_PROJECT_RETURN), R11
-        iwt     R0, #-8192
-        sm      (CONVEX_MAX_Y), R0
+        iwt     R8, #-8192              ; Projector preserves the running maximum.
         iwt     R2, #24576
-        iwt     R5, #TEXTURE_SCREEN
         sm      (CONVEX_SCREEN_COUNT), R7
         bra     TextureShadeProjectLoopCache
         nop
@@ -58,14 +60,24 @@ TextureShadeProjectLoop:
 .ifdef PLAYABLE_E1M1_SHADED_PROJECTOR
         ; Inline the bank-$70 Q12 hot-mirror lookup inside the $D880 CACHE
         ; window, keeping R12:R13 live in registers and preserving R5/R7/R9/R10.
+.ifdef PLAYABLE_WORLD_SCREEN_CACHE_FLAT_ONLY
+        .export FlatBrushShadeDepthMirrorLimit
+FlatBrushShadeDepthMirrorLimit = * + 1
+        iwt     R4, #GSU_DIVIDE_Q12_HOT_MIRROR_FULL_ENTRIES+1
+.else
         iwt     R4, #GSU_DIVIDE_Q12_HOT_MIRROR_LOOKUP_ENTRIES+1
+.endif
         from    R9
-        cmp     R4
+        sub     R4
+.if .defined(PLAYABLE_COMPACT_Q12_RECIPROCALS) && (BSP_RENDER_SCALE = 3)
+        bcs     TextureShadeDepthMissCold
+        from    R9
+.else
         bcc     TextureShadeDepthHit
-        nop
-        GSU_ABSOLUTE_GOTO TextureShadeDepthMissCold
-TextureShadeDepthHit:
         from    R9
+        GSU_ABSOLUTE_GOTO TextureShadeDepthMissCold
+.endif
+TextureShadeDepthHit:
         add     R9
         add     R0
         iwt     R4, #GSU_DIVIDE_Q12_HOT_MIRROR_OFFSET-GSU_DIVIDE_Q12_RECIPROCAL_ENTRY_BYTES
@@ -120,6 +132,10 @@ TextureShadeProjectUpCall:
         jal     ConvexProjectComponent
 .endif
 .assert * - TextureShadeProjectUpCall = 5, error, "Projection up JAL operand contract changed"
+.ifdef PANEL_CHR_SEEK
+.export PanelShadeY
+PanelShadeY = * + 1
+.endif
         iwt     R1, #BSP_VIEW_CENTER_Y_Q7
         with    R1
         sub     R0
@@ -128,7 +144,7 @@ TextureShadeProjectUpCall:
         movew   (R5), R1
         inc     R5
         inc     R5
-  .if .defined(PLAYABLE_FLAT_BRUSH_PROJECTIVE_EDGE) && ((PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID))
+  .if .defined(PLAYABLE_FLAT_BRUSH_PROJECTIVE_EDGE) && ((PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID))
         .export FlatProjectCopySTSite
 FlatProjectCopySTSite:
   .endif
@@ -147,24 +163,23 @@ FlatProjectCopySTSite:
         inc     R5
         inc     R5
 FlatProjectCopySTEnd:
-  .if .defined(PLAYABLE_FLAT_BRUSH_PROJECTIVE_EDGE) && ((PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID))
+  .if .defined(PLAYABLE_FLAT_BRUSH_PROJECTIVE_EDGE) && ((PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID))
 .assert FlatProjectCopySTEnd - FlatProjectCopySTSite = 15, error, "Flat projection S/T skip stride changed"
   .endif
-        lm      R0, (CONVEX_MAX_Y)
         movew   (R5), R9
-        cmp     R1
+        from    R8
+        sub     R1
         bpl     TextureShadeProjectMaxReady
-        nop
-        sm      (CONVEX_MAX_Y), R1
-TextureShadeProjectMaxReady:
-        with    R1
-        cmp     R2
-        bpl     TextureShadeProjectMinReady
         inc     R5
-        move    R2, R1
+        move    R8, R1
+TextureShadeProjectMaxReady:
+        from    R1
+        sub     R2
+        bpl     TextureShadeProjectMinReady
         from    R5
         sub     #9
         sm      (CONVEX_FORWARD_PTR), R0
+        move    R2, R1
 TextureShadeProjectMinReady:
         dec     R7
         bne     TextureShadeProjectLoop
@@ -227,14 +242,18 @@ TextureShadeProjectVerticesDone:
         sm      (CONVEX_SCREEN_END_PTR), R0
 .endif
 .ifdef PLAYABLE_E1M1_SHADED_PROJECTOR
-TextureShadeProjectLoopDone:
-        sm      (CONVEX_SCREEN_END_PTR), R5
-  .if BSP_RENDER_SCALE = 2
-        move    R0, R5
+  .ifndef PLAYABLE_COMPACT_Q12_RECIPROCALS
+        sm      (CONVEX_MAX_Y), R8
   .endif
+TextureShadeProjectLoopDone:
+  .if BSP_RENDER_SCALE = 2
+        sm      (CONVEX_SCREEN_END_PTR), R5
+        ; Direct-to-brush-arbiter projections write at >= $8000 and never
+        ; consume CONVEX_PLANE monotonicity classification; skip YClassifyQuad.
+        moves   R0, R5
+        bmi     TextureYClassifyDone
+        nop
 TextureShadeProjectEndPtrReady:
-.endif
-  .if (BSP_RENDER_SCALE = 2) && .defined(PLAYABLE_E1M1_SHADED_PROJECTOR)
         ; Fast path for triangles stays straight-line without pulling the
         ; quad/polygon Y-classifier loop into cache.
         to      R9
@@ -248,7 +267,99 @@ TextureShadeProjectEndPtrReady:
 TextureYClassifyMonotone:
         sm      (CONVEX_PLANE), R0
 TextureYClassifyDone:
-  .elseif BSP_RENDER_SCALE = 2
+    .ifdef PLAYABLE_COMPACT_Q12_RECIPROCALS
+        ; Run the once-per-polygon firstY/lastY clamp uncached so every polygon
+        ; skips 4 single-use cache line fills, and use the freed slot for
+        ; cached TextureShadeDepthMissCold (~32% of vertices).
+        GSU_ABSOLUTE_GOTO TextureShadeProjectFinalizeCold
+        .align  GSU_CACHE_LINE_BYTES, $01
+TextureShadeDepthMissCold:
+        from    R9
+        to      R1
+        sub     #1
+        iwt     R4, #GSU_DIVIDE_Q12_RECIPROCAL_ENTRIES_PER_BANK
+        from    R1
+        sub     R4
+        bcc     @FastShade
+        nop
+        GSU_ABSOLUTE_GOTO TextureShadeDepthMissPackedTail
+@FastShade:
+        iwt     R11, #TextureShadeDepthReady
+TextureShadeDepthMissBankReady:
+        move    R0, #GSU_DIVIDE_Q12_RECIPROCAL_FIRST_ROM_BANK
+        romb
+        from    R1
+        add     R1
+        add     R0
+        iwt     R4, #GSU_DIVIDE_Q12_RECIPROCAL_ROM_ADDRESS + 2
+        to      R14                     ; gsu-lint: allow-r14-rom-buffer
+        add     R4
+        ibt     R12, #0
+      .if GSU_DIVIDE_Q12_HOT_MIRROR_LOOKUP_ENTRIES < 4096
+        add     R0
+        bmi     :+
+        getb
+        inc     R12
+:
+      .else
+        getb
+      .endif
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        to      R13
+        getbh
+        jmp     R11
+        nop
+    .endif
+  .else
+    .ifdef PLAYABLE_COMPACT_Q12_RECIPROCALS
+        ; Fits inside the final cache line of TextureShadeProjectLoop ($D8FA..$D8FD)
+        ; without touching $D900; TextureShadeDepthMissCold follows 16-byte aligned.
+        GSU_ABSOLUTE_GOTO TextureShadeProjectFinalizeColdWithEndPtr
+        .align  GSU_CACHE_LINE_BYTES, $01
+TextureShadeDepthMissCold:
+        from    R9
+        to      R1
+        sub     #1
+        iwt     R4, #GSU_DIVIDE_Q12_RECIPROCAL_ENTRIES_PER_BANK
+        from    R1
+        sub     R4
+        bcc     @FastShade
+        nop
+        GSU_ABSOLUTE_GOTO TextureShadeDepthMissPackedTail
+@FastShade:
+        iwt     R11, #TextureShadeDepthReady
+TextureShadeDepthMissBankReady:
+        move    R0, #GSU_DIVIDE_Q12_RECIPROCAL_FIRST_ROM_BANK
+        romb
+        from    R1
+        add     R1
+        add     R0
+        iwt     R4, #GSU_DIVIDE_Q12_RECIPROCAL_ROM_ADDRESS + 2
+        to      R14                     ; gsu-lint: allow-r14-rom-buffer
+        add     R4
+        ibt     R12, #0
+      .if GSU_DIVIDE_Q12_HOT_MIRROR_LOOKUP_ENTRIES < 4096
+        add     R0
+        bmi     :+
+        getb
+        inc     R12
+:
+      .else
+        getb
+      .endif
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        to      R13
+        getbh
+        jmp     R11
+        nop
+    .else
+        sm      (CONVEX_SCREEN_END_PTR), R5
+TextureShadeProjectEndPtrReady:
+    .endif
+  .endif
+.endif
+.if !(.defined(PLAYABLE_E1M1_SHADED_PROJECTOR) && .defined(PLAYABLE_COMPACT_Q12_RECIPROCALS))
+  .if (BSP_RENDER_SCALE = 2) && !.defined(PLAYABLE_E1M1_SHADED_PROJECTOR)
         jal     TextureFinalizeProjectedY
         nop
   .endif
@@ -342,16 +453,22 @@ TextureShadeClampLastY:
         move    R0, R1
         bra     TextureShadeRasterRowsReady
         nop
+.endif
 .ifdef PLAYABLE_E1M1_SHADED_PROJECTOR
   .if BSP_RENDER_SCALE = 2
+    .ifndef PLAYABLE_COMPACT_Q12_RECIPROCALS
 TextureShadeProjectVerticesDone:
         lm      R0, (CONVEX_SCREEN_PTR)
         sm      (CONVEX_SCREEN_END_PTR), R0
         lm      R2, (CONVEX_MIN_Y)
         GSU_ABSOLUTE_GOTO TextureShadeProjectEndPtrReady
-  .elseif .defined(PLAYABLE_WORLD_SCREEN_CACHE)
-; Per-frame X3 Q7 world vertex screen-coordinate cache builder in the existing
-; $D940..$D9C8 NOP gap, sharing one 512B cache window with T4ConvexProjectComponentCached.
+    .endif
+  .else
+    .ifdef PLAYABLE_WORLD_SCREEN_CACHE
+; Per-frame X3 Q7 world vertex screen-coordinate cache builder in the freed
+; $D910..$D9C8 slot, sharing one 512B cache window with both
+; T4ConvexProjectComponentCached and TextureShadeDepthMissCold.
+        .align  GSU_CACHE_LINE_BYTES, $01
 BuildWorldScreenCacheReprimeRAM:
         cache
         bra     BuildWorldScreenCacheDepthReady
@@ -361,7 +478,7 @@ BuildWorldScreenCacheRAM:
 BuildWorldScreenCacheLoop:
         movew   R0, (R10)               ; outcode (R10 at +6, bank $71)
         moves   R0, R0
-        bne     BuildWorldScreenCacheClippedJump
+        bne     BuildWorldScreenCacheClipped
         dec     R10                     ; R10 -> +5
         dec     R10                     ; R10 -> +4 (depth)
         movew   R9, (R10)               ; R9 = depth
@@ -369,7 +486,7 @@ BuildWorldScreenCacheLoop:
         sub     #1                      ; 0 -> $FFFF (>= LOOKUP_ENTRIES)
         iwt     R4, #GSU_DIVIDE_Q12_HOT_MIRROR_LOOKUP_ENTRIES
         cmp     R4
-        bcs     BuildWorldScreenCacheMissCold
+        bcs     BuildWorldScreenCacheMissJump
         add     R0                      ; delay slot: 2*(depth-1)
         add     R0                      ; 4*(depth-1)
         iwt     R4, #GSU_DIVIDE_Q12_HOT_MIRROR_OFFSET
@@ -388,6 +505,10 @@ BuildWorldScreenCacheDepthReady:
         dec     R10
         movew   R1, (R10)               ; up (R10 at +2)
         jal     T4ConvexProjectComponentCached
+.ifdef PANEL_CHR_SEEK
+.export PanelScreenY
+PanelScreenY = * + 1
+.endif
         iwt     R1, #BSP_VIEW_CENTER_Y_Q7
         to      R2
         from    R1
@@ -414,18 +535,30 @@ BuildWorldScreenCacheStoreXY:
         dec     R7
         bne     BuildWorldScreenCacheLoop
         inc     R5                      ; R5 += 4 total
+BuildWorldScreenCacheDone:
         GSU_ABSOLUTE_GOTO BuildPacketViewCacheDone
-BuildWorldScreenCacheClippedJump:
-        GSU_ABSOLUTE_GOTO BuildWorldScreenCacheClippedCold
-BuildWorldScreenCacheMissCold:
-        moves   R9, R9
-        bne     :+
+BuildWorldScreenCacheClipped:
+        ; Keep clipped vertex marking inside the 512B BuildWorldScreenCacheRAM window
+        ; so clipped vertices never exit to uncached RAM or re-flush CACHE.
+        ; Delay slot of bne decremented R10 from +6 to +5.
+        sub     R0
+        ramb                            ; bank $70
+        iwt     R0, #$8000
+        movew   (R5), R0
+        move    R0, #1
+        ramb                            ; bank $71
+        with    R10
+        add     #9                      ; +5 + 9 = next +6
+        with    R5
+        add     #3
+        dec     R7
+        bne     BuildWorldScreenCacheLoop
+        inc     R5                      ; R5 += 4 total
+        bra     BuildWorldScreenCacheDone
         nop
-        GSU_ABSOLUTE_GOTO BuildWorldScreenCacheZeroDepthCold
-:       sm      (CONVEX_CURRENT_PTR), R10
-        move    R2, R9
-        iwt     R10, #BuildWorldScreenCacheMissReturnRAM
-        GSU_ABSOLUTE_GOTO TextureDivideQ12HotMirrorMissCold
+BuildWorldScreenCacheMissJump:
+        GSU_ABSOLUTE_GOTO BuildWorldScreenCacheMissCold
+    .endif
   .endif
 .endif
   .if (BSP_RENDER_SCALE = 2) && .defined(PLAYABLE_E1M1_SHADED_PROJECTOR)
@@ -435,14 +568,16 @@ TextureYClassifyQuad:
         ibt     R4, #0
         ibt     R5, #3
 TextureYClassifyLoop:
+        ; The count in R7 expired at the end of projection. Leave the
+        ; maximum in R8 live through the classifier and the cold clamp.
         movew   R0, (R10)
-        to      R8
+        to      R7
         sub     R3
         move    R3, R0
         beq     TextureYClassifyFlatEdge
         inc     R10
         from    R4
-        xor     R8
+        xor     R7
         bpl     TextureYRememberDirection
         nop
         moves   R4, R4
@@ -452,7 +587,7 @@ TextureYClassifyLoop:
         beq     TextureYClassifyNonmonotoneStub
         nop
 TextureYRememberDirection:
-        move    R4, R8
+        move    R4, R7
 TextureYClassifyNext:
         with    R10
         add     #9
@@ -473,4 +608,16 @@ TextureYClassifyNonmonotoneRet:
         lm      R2, (CONVEX_MIN_Y)
         GSU_ABSOLUTE_GOTO TextureYClassifyDone
   .endif
+.if (BSP_RENDER_SCALE = 2) && .defined(PLAYABLE_EMPTY_COMPOSED) && .defined(PLAYABLE_PAIRED_WORLD_CODE) && .defined(PLAYABLE_PAIRED_CACHED_SHORT_SPANS) && .defined(PLAYABLE_PAIRED_TEXEL_REUSE) && (BSP_COMPOSED_CACHE_SELECTED_FACE_COUNT = 0) && .defined(PLAYABLE_SHORT_LIGHTMAP_CARRY) && .defined(PLAYABLE_PAIRED_FAST_INTERPOLATION) && .defined(BSP_WORLD_LIGHTMAP_CLOSED_GRID_PROVEN) && (BSP_WORLD_LIGHTMAP_CLOSED_GRID_PROVEN <> 0)
+T4ReplayPrepareAlreadyRejected:
+        iwt     R0, #T4WorldPreparedSpanReturn
+        from    R11
+        cmp     R0
+        bne     @RejectDraw
+        nop
+        iwt     R0, #T4ReplayOrdinaryNext
+        sm      (TEXTURE_SPAN_RETURN), R0
+@RejectDraw:
+        GSU_ABSOLUTE_GOTO TextureOrdinaryBufferedFast
+.endif
         .res $19C9 - (* - GSU_SelectVisibility), $01 ; Unreachable; preserve TextureRasterPolygon and T2/T4 entries.

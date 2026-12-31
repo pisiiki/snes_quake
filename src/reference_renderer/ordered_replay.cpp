@@ -128,7 +128,7 @@ std::vector<std::uint8_t> render_ordered_packed_indices(
     const PackedExternalVisibilityInspection* external_visibility
 )
 {
-    constexpr auto raster_mode = TextureRasterMode::projective_block8;
+    const auto raster_mode = projective_raster_mode(mode);
     PackedTextureRaster raster;
     if (brushes_enabled)
     {
@@ -223,7 +223,8 @@ std::vector<std::uint8_t> render_ordered_packed_indices(
             world,
             packed_view_transform(world, ordered_frame.camera),
             surface_time,
-            "demo-server-time"
+            "demo-server-time",
+            raster.displayed_mips
         );
         opaque = std::move(sky.indices);
         if (surface_inspection != nullptr)
@@ -522,8 +523,6 @@ int run_realtime_demo(
     const ParticleReplay* particles,
     bool particles_enabled,
     bool inspect_external_visibility,
-    const BrushReplay* fly_brush_replay,
-    const SourceFlyAliases* fly_aliases,
     const X2WeaponAssets* x2_weapon,
     const FullPrecisionReplay* full_precision
 )
@@ -556,8 +555,6 @@ int run_realtime_demo(
             std::move(instrumentation),
             particles,
             particles_enabled,
-            fly_brush_replay,
-            fly_aliases,
             x2_weapon,
             full_precision
         );
@@ -586,6 +583,10 @@ int run_realtime_demo(
         fail("X2 weapon and ordered replay source pose counts disagree");
     }
     auto brush_assets = load_packed_brush_assets(data_dir);
+    brush_assets.bind_previews(world.textures);
+    if (external_scene)
+        for (const auto& model : external_scene->models)
+            brush_assets.bind_previews(model.world->textures);
     std::optional<PackedExternalVisibilityInspection> visibility_probe;
     if (inspect_external_visibility)
     {
@@ -635,7 +636,6 @@ int run_realtime_demo(
                     flat,
                     brushes,
                     entities,
-                    false,
                     brushes && entities ? external_scene : nullptr,
                     external_replay,
                     show_particles ? particles : nullptr

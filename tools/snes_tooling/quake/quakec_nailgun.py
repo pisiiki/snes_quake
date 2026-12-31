@@ -5,14 +5,17 @@ from snes_tooling.quake.quakec_grunt import GruntReference
 from snes_tooling.quake.quakec_shell_pickups import floor_drop, pickup_eye_bounds
 
 
-def stock_nailgun(archive, bsp, entities, models, program):
-    drop = floor_drop(bsp, models[0][10], supporting_roots=(models[3][10], models[4][10]))
+def stock_nailgun(archive, bsp, entities, models, program, *, drop=None):
+    castle = drop is not None
+    drop = drop or floor_drop(bsp, models[0][10], supporting_roots=(models[3][10], models[4][10]))
     vm = GruntReference(program, models, archive, drop)
     vm.add(0, {"classname": "worldspawn"})
     units = []
     for number, entity in enumerate(entities, 1):
         name = entity["classname"]
-        if name not in ("weapon_nailgun", "item_spikes") or int(entity.get("spawnflags", 0)) & 0x700:
+        flags = int(entity.get("spawnflags", 0))
+        excluded = flags & 0x700 == 0x700 if castle else flags & 0x700
+        if name not in ("weapon_nailgun", "item_spikes") or excluded:
             continue
         vm.t = 0
         vm.add(2, {**entity, "origin": tuple(map(float, entity["origin"].split()))})
@@ -29,6 +32,12 @@ def stock_nailgun(archive, bsp, entities, models, program):
         vm.event(2, "touch", 1)
         units.append(dict(**record, amount=int(vm.get(1, "ammo_nails")),
                           equipped=int(vm.get(1, "weapon")), triggerEyeMinQ4=lower, triggerEyeMaxQ4=upper))
+        if castle:
+            units[-1]["spawnflags"] = flags
+    if castle:
+        if len(units) != 6 or any("frame" in item for item in units):
+            raise ValueError("unexpected E1M2 nail inventory")
+        return dict(boxes=units)
     if [(p["entityNumber"], p["amount"]) for p in units] != [(97, 30), (102, 25), (227, 50)]:
         raise ValueError(f"stock E1M1 nail pickups changed: {units}")
     return dict(gun=units[0], boxes=units[1:])

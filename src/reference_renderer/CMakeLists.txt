@@ -52,6 +52,10 @@ add_executable(quake_bsp_reference_renderer
     brushes.cpp
     external_models.cpp
     external_models_packed.cpp
+    frame_texture_cache.cpp
+    frame_texture_stream.cpp
+    frame_textures.cpp
+    msu_traffic.cpp
     gameplay.cpp
     gameplay_continuation.cpp
     gameplay_collision.cpp
@@ -60,6 +64,7 @@ add_executable(quake_bsp_reference_renderer
     gameplay_exit.cpp
     gameplay_doors.cpp
     gameplay_e1m2.cpp
+    gameplay_ambush.cpp
     gameplay_hub.cpp
     gameplay_start_hazards.cpp
     gameplay_grunt.cpp
@@ -74,6 +79,7 @@ add_executable(quake_bsp_reference_renderer
     geometry.cpp
     instrumentation.cpp
     live_demo.cpp
+    mip_demand.cpp
     ordered_replay.cpp
     packed_brushes.cpp
     particles.cpp
@@ -83,8 +89,6 @@ add_executable(quake_bsp_reference_renderer
     presentation.cpp
     sky.cpp
     sky_tests.cpp
-    source_fly_scene.cpp
-    source_fly_aliases.cpp
     tests_reports.cpp
     textured_live.cpp
     turbulence.cpp

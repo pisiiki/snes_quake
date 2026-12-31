@@ -1,70 +1,62 @@
 #pragma once
 
 #include "gameplay.hpp"
+#include "viewport.hpp"
 
 namespace quake_bsp_reference {
 
-// Render WinQuake's original 320x200 layout on the active console viewport.
-// Source qpics are immutable original palette indices. Only the title is opaque.
-inline void draw_intermission(std::vector<std::uint8_t>& screen, std::span<const std::uint8_t> file,
-    const std::array<std::uint16_t, 5>& stats, int width, int height)
+// The PPU composes these pixels after BG1 mosaic. Read the original-size pictures
+// directly, independent of the ROM tile allocation, OAM and transfer order.
+template<class Color>
+void draw_intermission(std::span<std::uint8_t> screen, std::span<const std::uint8_t> file,
+    const std::array<std::uint16_t, 5>& stats, Color color)
 {
-    struct Picture
-    {
-        unsigned width, height;
-        std::span<const std::uint8_t> pixels;
-    };
-    if (file.size() < 4 || std::string_view(reinterpret_cast<const char*>(file.data()), 4) != "QIM1")
-        fail("missing E1M1 intermission qpics");
-    std::vector<Picture> pictures;
-    for (std::size_t offset = 4; offset < file.size();)
-    {
-        if (file.size() - offset < 4)
-            fail("truncated intermission qpic header");
-        const unsigned w = file[offset] | (unsigned(file[offset+1]) << 8);
-        const unsigned h = file[offset+2] | (unsigned(file[offset+3]) << 8);
-        offset += 4;
-        const auto count = std::size_t(w) * h;
-        if (!w || !h || count > file.size() - offset)
-            fail("truncated intermission qpic");
-        pictures.push_back({w, h, file.subspan(offset, count)});
-        offset += count;
-    }
-    if (pictures.size() != 14)
-        fail("incomplete intermission qpic directory");
-    const auto draw = [&](unsigned id, int ox, int oy) {
-        const auto& p = pictures.at(id);
-        for (int y = (oy * height + 199) / 200; y < ((oy + int(p.height)) * height + 199) / 200; ++y)
-            for (int x = (ox * width + 319) / 320; x < ((ox + int(p.width)) * width + 319) / 320; ++x)
+    if (screen.size() != 256 * kIntermissionHeight * 2 || file.size() != 4 + 24 * (192 + 144 * 3 + 16 * 2 + 24 * 10)
+        || std::string_view(reinterpret_cast<const char*>(file.data()), 4) != "QIM3")
+        fail("invalid native intermission artwork or surface");
+    // Keep the 320x200 WinQuake picture coordinates on the vertical axis.
+    constexpr int top = (kIntermissionHeight - 200) / 2;
+    const auto draw = [&](int id, int x, int y) {
+        const int width = id == 0 ? 192 : id < 4 ? 144 : id < 6 ? 16 : 24;
+        const int offset = id == 0 ? 0 : id < 4 ? 192 + 144 * (id - 1) :
+            id < 6 ? 624 + 16 * (id - 4) : 656 + 24 * (id - 6);
+        auto pixels = file.subspan(4 + 24 * offset, 24 * width);
+        for (int j = 0; j < 24; ++j)
+            for (int i = 0; i < width; ++i)
             {
-                const auto value = p.pixels[std::size_t(y * 200 / height - oy) * p.width + (x * 320 / width - ox)];
-                if (id == 0 || value != 255)
-                    screen.at(std::size_t(y) * kLogicalWidth + (width == 85 ? width - 1 - x : x)) = value;
+                const auto index = pixels[j * width + i];
+                if (index == 255)
+                    continue;
+                const auto word = color(index, true);
+                const auto at = 2 * ((top + y + j) * 256 + x + i);
+                screen[at] = std::uint8_t(word);
+                screen[at + 1] = std::uint8_t(word >> 8);
             }
     };
-    const auto number = [&](int x, int y, unsigned v) {
-        const auto s = std::to_string(v);
-        const auto digits = std::min<std::size_t>(3, s.size());
-        x += int(3 - digits) * 24;
-        for (const auto digit : s.substr(s.size() - digits))
+    const auto number = [&](unsigned value, int y, bool total) {
+        const auto text = std::to_string(value % 1000);
+        int x = (total ? 248 : 184) - 24 * int(text.size());
+        for (const char digit : text)
         {
-            draw(4 + unsigned(digit - '0'), x, y);
+            draw(6 + digit - '0', x, y);
             x += 24;
         }
     };
-    draw(0, 64, 24);
-    draw(1, 0, 56);
-    number(160, 64, stats[0] / 60);
-    draw(2, 234, 64);
-    draw(4 + stats[0] % 60 / 10, 246, 64);
-    draw(4 + stats[0] % 10, 266, 64);
-    for (int pair = 0; pair < 2; ++pair)
+    draw(0, 32, 24);
+    for (int row = 0; row < 3; ++row)
     {
-        const int y = 104 + 40 * pair;
-        number(160, y, stats[1 + 2 * pair]);
-        draw(3, 232, y);
-        number(240, y, stats[2 + 2 * pair]);
+        const int y = 64 + row * 40;
+        draw(1 + row, 0, y);
+        draw(row == 0 ? 4 : 5, 184, y);
+        if (row)
+        {
+            number(stats[2 * row - 1], y, false);
+            number(stats[2 * row], y, true);
+        }
     }
+    number(stats[0] / 60, 64, false);
+    draw(6 + stats[0] / 10 % 6, 200, 64);
+    draw(6 + stats[0] % 10, 224, 64);
 }
 
 } // namespace quake_bsp_reference

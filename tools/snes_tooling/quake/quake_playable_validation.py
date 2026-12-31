@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 import time
 
 from snes_tooling.shared import snes_example_build as native
+from snes_tooling.quake.check_segment_headroom import parse_dmap_segments
 from snes_tooling.quake.quake_linked_thunk import validate_world_frustum_thunk, validate_world_vertex_pointer
 from snes_tooling.shared.ld65_debug import load_debug_records, parse_debug_int
 from snes_tooling.shared.validate_gsu_cache_kernels import write_cache_manifest
@@ -20,7 +21,7 @@ POINTER = struct.Struct('<HB')
 
 def capture_module_manifest(example: Path, libsfx: Path, *, name='quake-playable',
                             manifest_name='GSUCacheKernels-playable.json', cpu_assembly_only=False,
-                            required_symbols=()) -> dict:
+                            required_symbols=(), size_segments=(), inspect_link=None) -> dict:
     """Check CPU assembly or link the module and verify its cache profile.
 
     This is the existing disposable native preflight sequence. It does not run
@@ -59,6 +60,11 @@ def capture_module_manifest(example: Path, libsfx: Path, *, name='quake-playable
         native.link_example_objects(example, libsfx, name, support+objects, scratch)
         debug = scratch/f'{name}.dnfo'
         linked_symbols = {}
+        if size_segments:
+            sizes = parse_dmap_segments((scratch / f"{name}.dmap").read_text(encoding="utf-8"))
+            for segment in size_segments:
+                if segment not in sizes:
+                    raise ValueError(f"{name}: missing linked segment {segment}")
         if required_symbols:
             symbols = load_debug_records(debug)["sym"]
             for label in required_symbols:
@@ -74,11 +80,14 @@ def capture_module_manifest(example: Path, libsfx: Path, *, name='quake-playable
         # emitted. Cache alignment/size/bank constraints were checked above.
         write_cache_manifest(kernels, manifest, segment_name=None)
         debug_hash = sha256(debug.read_bytes()).hexdigest()
+        if inspect_link is not None:
+            inspect_link(scratch)
     return dict(passed=True, cpuAssembly=True, gsuAssembly=True, linked=True,
         cacheKernelCount=len(kernels), cacheManifestVerified=True,
         linkedThunkVerified=True, worldFrustumThunk=thunk_contract,
         linkedWorldVertexVerified=True, worldVertexPointer=vertex_contract,
         **({"requiredSymbols": linked_symbols} if required_symbols else {}),
+        **({"segmentBytes": {s: sizes[s] for s in size_segments}} if size_segments else {}),
         manifest=str(manifest), manifestSha256=sha256(manifest.read_bytes()).hexdigest(),
         preflightDebugSha256=debug_hash, elapsedSeconds=round(time.monotonic()-started, 3))
 

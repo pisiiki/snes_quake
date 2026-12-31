@@ -1,0 +1,1862 @@
+; Cached GSU ROM kernel (bank $6F) for all-in-front alias mask polygons.
+.if ALIAS_MASK_HAS_INFRONT_BANK
+.pushseg
+.segment "GSU_BRUSH_STAGE_ROM_CODE"
+.align 16, $01
+AliasMaskInFrontWindowStart:
+AliasMaskInFrontRowLoopROM:
+        cache
+        lm      R0, (OCCLUSION_MASK_Y)
+AliasMaskInFrontRowLoopR0ROM:
+        BSP_SCALE_LOGICAL_TO_Q7 R0
+        ibt     R1, #64
+        add     R1
+        sm      (CONVEX_SAMPLE_Y), R0
+        ; Forward edge walk (wrap at CONVEX_SCREEN_END_PTR).
+        lm      R10, (CONVEX_FORWARD_PTR)
+        to      R9
+        from    R10
+        add     #TEXTURE_SHADE_SCREEN_RECORD_BYTES
+        lm      R1, (CONVEX_SCREEN_END_PTR)
+        from    R9
+        cmp     R1
+        bne     @FwdPtrReady
+        nop
+        iwt     R9, #TEXTURE_SCREEN
+@FwdPtrReady:
+        from    R9
+        to      R8
+        add     #2
+        movew   R1, (R8)
+        to      R2
+        sub     R1
+        bmi     AliasMaskInFrontFwdReadyROM
+        nop
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskInFrontFwdStepCold)
+AliasMaskInFrontFwdReadyROM:
+        iwt     R13, #GSU_TEXTURE_EDGE_DIVIDE_CACHE_OFFSET
+        link    #4
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskInFrontEdgeXROM)
+        sm      (CONVEX_MIN_X), R0
+        ; Reverse edge walk (wrap from TEXTURE_SCREEN to CONVEX_SCREEN_END_PTR - 10).
+        lm      R0, (CONVEX_REVERSE_PTR)
+        move    R10, R0
+        iwt     R1, #TEXTURE_SCREEN
+        cmp     R1
+        bne     @RevPtrSub
+        nop
+        lm      R0, (CONVEX_SCREEN_END_PTR)
+@RevPtrSub:
+        to      R9
+        sub     #TEXTURE_SHADE_SCREEN_RECORD_BYTES
+        from    R9
+        to      R8
+        add     #2
+        movew   R1, (R8)
+        lm      R0, (CONVEX_SAMPLE_Y)
+        to      R2
+        sub     R1
+        bmi     AliasMaskInFrontRevReadyROM
+        nop
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskInFrontRevStepCold)
+AliasMaskInFrontRevReadyROM:
+        iwt     R13, #GSU_TEXTURE_EDGE_DIVIDE_CACHE_OFFSET + GSU_TEXTURE_EDGE_DIVIDE_CACHE_ENTRY_BYTES
+        link    #4
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskInFrontEdgeXROM)
+
+        ; Order X endpoints into R6=min, R7=max and match BrushArbiterXOrderReady.
+        move    R7, R0
+        lm      R6, (CONVEX_MIN_X)
+        sub     R6
+        bpl     @XOrdered
+        nop
+        move    R0, R6
+        move    R6, R7
+        move    R7, R0
+@XOrdered:
+        ibt     R0, #59
+        add     R6
+        bpl     @FirstPos
+        add     R0
+        sub     R0
+@FirstPos:
+        to      R1
+        hib
+        ibt     R0, #60
+        from    R7
+        sub     R0
+        bpl     @R7Ok
+        add     R0
+@EmptyRow:
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskInFrontNextRowROM)
+@R7Ok:
+        to      R3
+        hib
+        ; Clip [R1, R3] against [OCCLUSION_MASK_RECT_FIRST_X, OCCLUSION_MASK_RECT_LAST_X].
+        lm      R2, (OCCLUSION_MASK_RECT_FIRST_X)
+        lm      R0, (OCCLUSION_MASK_RECT_LAST_X)
+        from    R2
+        cmp     R1
+        bcs     @ClipL
+        nop
+        move    R2, R1
+@ClipL:
+        cmp     R3
+        bcc     @ClipR
+        nop
+        move    R0, R3
+@ClipR:
+        cmp     R2
+        bmi     @EmptyRow
+        nop
+        move    R7, R0                  ; R2 = first_x, R7 = last_x.
+        lm      R0, (OCCLUSION_MASK_Y)
+        OCCLUSION_MASK_BIT , 1, R6
+        ; In-front 8-pixel/byte mask loop (ROMB = BSP_GSU_ROM2_BANK).
+        ; Mode (R6): bit0 = world plane, bit1 = ceiling update needed, bit2 = steep AM-HM.
+        sub     R0
+        sub     R1
+        to      R11
+        lob
+        from    R7
+        and     #7
+        iwt     R10, #GSU_PACKET_BIT_MASK_OFFSET
+        with    R10
+        add     R0
+        moveb   R0, (R10)
+        add     R0
+        to      R12
+        sub     #1
+        from    R7
+        lsr
+        lsr
+        lsr
+        to      R13
+        sub     R2
+        move    R2, R11                 ; R2 = first-byte mask.
+        iwt     R10, #OCCLUSION_MASK_BITS
+        with    R10
+        add     R6
+        iwt     R11, #OCCLUSION_MASK_WORLD_BITS
+        with    R11
+        add     R6
+        iwt     R1, #.loword(.ident("OcclusionMaskPopcountTable"))
+        iwt     R4, #$00FF
+        lm      R5, (OCCLUSION_MASK_REMAINING)
+        lm      R7, (OCCLUSION_MASK_WORLD_REMAINING)
+        lm      R6, (OCCLUSION_MASK_WORLD_ROW_MODE)
+        move    R8, R5                  ; R8 = pre-row OCCLUSION_MASK_REMAINING
+        moves   R13, R13
+@ByteClipLast:
+        bne     @ByteReady
+        nop
+        with    R2
+        and     R12
+@ByteReady:
+        from    R6
+        lsr
+        bcc     @MaskHalf               ; brush: skip world plane.
+        nop
+        moveb   R0, (R11)
+        move    R3, R0
+        not
+        and     R2
+        beq     @ByteAdvance
+        nop
+        to      R14                     ; gsu-lint: allow-r14-rom-buffer
+        add     R1
+        move    R2, R0                  ; Newly claimed world bits pass to @MaskHalf.
+        or      R3
+        moveb   (R11), R0
+        getb
+        with    R7
+        sub     R0
+@MaskHalf:
+        moveb   R0, (R10)
+        move    R3, R0
+        not
+        and     R2
+        beq     @ByteAdvance
+        nop
+        to      R14                     ; gsu-lint: allow-r14-rom-buffer
+        add     R1
+        or      R3
+        moveb   (R10), R0
+        getb
+        with    R5
+        sub     R0
+@ByteAdvance:
+        inc     R10
+        inc     R11
+        move    R2, R4
+        dec     R13
+        bpl     @ByteClipLast
+        nop
+        ; Inline row tail: non-raising rows stay 100% inside the 512B cache window.
+        sm      (OCCLUSION_MASK_WORLD_REMAINING), R7
+        from    R8
+        sub     R5
+        beq     AliasMaskInFrontNextRowROM
+        nop
+        sm      (OCCLUSION_MASK_REMAINING), R5
+        moves   R5, R5
+        beq     @GoTailCold
+        nop
+        from    R6
+        lsr
+        lsr
+        bcc     AliasMaskInFrontNextRowROM
+        nop
+@GoTailCold:
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskInFrontTailCold)
+
+AliasMaskInFrontNextRowROM:
+        lm      R0, (OCCLUSION_MASK_Y)
+        lm      R1, (OCCLUSION_MASK_LAST_Y)
+        cmp     R1
+        bne     @RowContinue
+        inc     R0
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskInFrontDoneCold)
+@RowContinue:
+        sm      (OCCLUSION_MASK_Y), R0
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskInFrontRowLoopR0ROM)
+
+AliasMaskInFrontEdgeXROM:
+        movew   R4, (R10)               ; X0
+        inc     R10
+        inc     R10
+        movew   R5, (R10)               ; Y0
+        movew   R6, (R9)                ; X1
+        from    R6
+        sub     R4                      ; dx = X1 - X0
+        beq     AliasMaskInFrontEdgeZeroDxROM
+        nop
+        move    R12, R0                 ; R12 = dx
+        lm      R0, (CONVEX_SAMPLE_Y)
+        sub     R5                      ; num = sampleY - Y0
+        bmi     AliasMaskInFrontEdgeBailROM
+        nop
+        move    R8, R0
+        sub     R2                      ; den = Y1 - Y0 (> 0 since num >= 0 and R2 < 0)
+        bmi     AliasMaskInFrontEdgeBailROM
+        nop
+        move    R9, R0
+        move    R5, R4                  ; R5 = X0
+        move    R7, R13
+        ldw     (R7)
+        cmp     R9
+        bne     AliasMaskInFrontEdgeDivMissROM
+        nop
+        inc     R7
+        inc     R7
+        movew   R6, (R7)
+        inc     R7
+        inc     R7
+        movew   R13, (R7)
+AliasMaskInFrontEdgeDivLoadedROM:
+        from    R8
+        lmult
+        move    R3, R4
+        move    R6, R13
+        from    R8
+        lmult
+        with    R4
+        add     R4
+        rol
+        with    R3
+        add     R0
+        with    R4
+        lsr
+        with    R4
+        sub     R8
+        bcs     AliasMaskInFrontEdgeQReadyROM
+        nop
+        from    R3
+        and     #3
+        bne     AliasMaskInFrontEdgeQReadyROM
+        nop
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskInFrontDivCorrectCold)
+AliasMaskInFrontEdgeQReadyROM:
+        ibt     R1, #$FC
+        from    R3
+        and     R1
+        add     R0
+        add     R0
+        to      R6
+        add     R0
+        BSP_SIGNED_MUL_SCALED8_SHIFT12 R12
+        add     R5
+        jmp     R11
+        nop
+AliasMaskInFrontEdgeZeroDxROM:
+        move    R0, R4
+        jmp     R11
+        nop
+AliasMaskInFrontEdgeBailROM:
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskInFrontBailCold)
+AliasMaskInFrontEdgeDivMissROM:
+        iwt     R4, #GSU_DIVIDE_Q12_HOT_MIRROR_LOOKUP_ENTRIES + 1
+        from    R9
+        sub     R4
+        bcs     AliasMaskInFrontRomRecipCold
+        nop
+        from    R9
+        add     R9
+        add     R0
+        iwt     R4, #GSU_DIVIDE_Q12_HOT_MIRROR_OFFSET - GSU_DIVIDE_Q12_RECIPROCAL_ENTRY_BYTES
+        with    R4
+        add     R0
+        sub     R0
+        ramb
+        movew   R6, (R4)
+        inc     R4
+        inc     R4
+        movew   R13, (R4)
+        inc     R0
+        ramb
+AliasMaskInFrontStoreSlotROM:
+        movew   (R7), R9
+        inc     R7
+        inc     R7
+        movew   (R7), R6
+        inc     R7
+        inc     R7
+        movew   (R7), R13
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskInFrontEdgeDivLoadedROM)
+
+AliasMaskInFrontWindowEnd:
+.assert AliasMaskInFrontWindowEnd - AliasMaskInFrontWindowStart <= 512, error, "AliasMaskInFrontWindow exceeds 512-byte cache window"
+.assert (^AliasMaskInFrontWindowStart & $7F) = ALIAS_MASK_INFRONT_BANK, lderror, "AliasMaskInFrontWindow escaped brush stage GSU ROM bank"
+
+; Same-bank cold helpers for AliasMaskInFrontWindow (never flush CBR).
+; RomRecipCold sits right after WindowEnd for short branch from EdgeDivMissROM.
+AliasMaskInFrontRomRecipCold:
+        from    R9
+        to      R2
+        sub     #1
+        iwt     R4, #GSU_DIVIDE_Q12_RECIPROCAL_ENTRIES_PER_BANK
+        from    R2
+        sub     R4
+        bcc     @RomRecipOk
+        nop
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskInFrontBailCold)
+@RomRecipOk:
+        move    R0, #GSU_DIVIDE_Q12_RECIPROCAL_FIRST_ROM_BANK
+        romb
+        from    R2
+        add     R2
+        add     R0
+        iwt     R4, #GSU_DIVIDE_Q12_RECIPROCAL_ROM_ADDRESS + 2
+        to      R14                     ; gsu-lint: allow-r14-rom-buffer
+        add     R4
+        move    R6, #0
+.if GSU_DIVIDE_Q12_HOT_MIRROR_LOOKUP_ENTRIES < 4096
+        add     R0
+        bmi     :+
+        getb
+        inc     R6
+:
+.else
+        getb
+.endif
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        to      R13
+        getbh
+        move    R0, #BSP_GSU_ROM2_BANK
+        romb
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskInFrontStoreSlotROM)
+
+; Live inputs from BrushMaskRow: R2 = min_v_depth, R4 = max_v_depth, ROMB = ROM2.
+AliasMaskInFrontSetupCold:
+        sm      (TEXTURE_BASE_DEPTH), R4 ; Polygon max_v_depth (<= OCCLUSION_MASK_DEPTH).
+        ibt     R3, #0                  ; mode bit0: 0=brush, 1=world.
+        lm      R0, (OCCLUSION_MASK_LINK)
+        moves   R0, R0
+        bpl     @LinkReady
+        nop
+        inc     R3
+@LinkReady:
+        lm      R0, (OCCLUSION_MASK_CEILING)
+        cmp     R4
+        bcs     @ModeReady              ; ceiling >= max_v_depth: zero ceiling updates needed!
+        nop
+        with    R3
+        add     #2                      ; bit1 = needs ceiling update.
+        from    R4
+        sub     R2
+        iwt     R1, #17
+        cmp     R1
+        bcc     @ModeReady              ; span <= 16: flat ceiling raise once.
+        nop
+        with    R3
+        add     #4                      ; bit2 = steep AM-HM per-row ceiling bound.
+@ModeReady:
+        sm      (OCCLUSION_MASK_WORLD_ROW_MODE), R3
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskInFrontRowLoopROM)
+
+AliasMaskInFrontFwdStepCold:
+        ibt     R13, #0
+        bra     AliasMaskInFrontStepCold
+        nop
+AliasMaskInFrontRevStepCold:
+        ibt     R13, #1
+AliasMaskInFrontStepCold:
+        lm      R12, (CONVEX_SCREEN_COUNT)
+        lm      R0, (CONVEX_SAMPLE_Y)
+        lm      R1, (CONVEX_SCREEN_END_PTR)
+@Loop:
+        move    R10, R9
+        dec     R12
+        beq     @NoSpan
+        nop
+        moves   R13, R13
+        bne     @StepRev
+        nop
+        to      R9
+        from    R10
+        add     #TEXTURE_SHADE_SCREEN_RECORD_BYTES
+        from    R9
+        cmp     R1
+        bne     @SampleY
+        nop
+        iwt     R9, #TEXTURE_SCREEN
+        bra     @SampleY
+        nop
+@StepRev:
+        move    R9, R10
+        iwt     R1, #TEXTURE_SCREEN
+        from    R10
+        cmp     R1
+        bne     @Sub
+        nop
+        lm      R9, (CONVEX_SCREEN_END_PTR)
+@Sub:
+        with    R9
+        sub     #TEXTURE_SHADE_SCREEN_RECORD_BYTES
+@SampleY:
+        from    R9
+        to      R8
+        add     #2
+        movew   R3, (R8)
+        to      R2
+        sub     R3
+        bpl     @Loop
+        nop
+        moves   R13, R13
+        bne     @StoreRev
+        nop
+        sm      (CONVEX_FORWARD_PTR), R10
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskInFrontFwdReadyROM)
+@StoreRev:
+        sm      (CONVEX_REVERSE_PTR), R10
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskInFrontRevReadyROM)
+@NoSpan:
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskInFrontNextRowROM)
+
+AliasMaskInFrontDivCorrectCold:
+        move    R6, R9
+        from    R3
+        lmult
+        from    R8
+        lob
+        swap
+        add     R0
+        add     R0
+        add     R0
+        add     R0
+        sub     R4
+        bpl     @Ready
+        nop
+        dec     R3
+@Ready:
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskInFrontEdgeQReadyROM)
+
+; Conservative AM-HM linear depth upper bound for one active edge at CONVEX_SAMPLE_Y.
+; Input: R10=upper vert, R9=lower vert, R7=divide cache slot, R11=ret.
+; Output: R0 in [min(Z0, Z1), max(Z0, Z1)], guaranteed >= ceil(Z_persp(t)).
+AliasMaskInFrontSteepEdgeZCold:
+        from    R10
+        to      R8
+        add     #8
+        movew   R4, (R8)                ; R4 = Z0
+        from    R9
+        to      R8
+        add     #8
+        movew   R6, (R8)                ; R6 = Z1
+        from    R6
+        sub     R4                      ; dz = Z1 - Z0
+        bne     @DzNonZero
+        nop
+        move    R0, R4
+        jmp     R11
+        nop
+@DzNonZero:
+        move    R12, R0                 ; R12 = dz (!= 0)
+        inc     R10
+        inc     R10
+        movew   R5, (R10)               ; R5 = Y0
+        inc     R9
+        inc     R9
+        movew   R1, (R9)                ; R1 = Y1
+        lm      R0, (CONVEX_SAMPLE_Y)
+        sub     R5                      ; num = sampleY - Y0
+        bmi     @FallbackMax
+        nop
+        move    R8, R0
+        from    R1
+        sub     R5                      ; den = Y1 - Y0
+        bmi     @FallbackMax
+        nop
+        moves   R9, R0
+        beq     @FallbackMax
+        nop
+        ldw     (R7)
+        cmp     R9
+        bne     @FallbackMax            ; dx==0 vertical edge -> safe max(Z0, Z1)
+        nop
+        move    R5, R4                  ; R5 = Z0
+        move    R10, R6                 ; R10 = Z1
+        inc     R7
+        inc     R7
+        movew   R6, (R7)
+        inc     R7
+        inc     R7
+        movew   R13, (R7)
+        from    R8
+        lmult
+        move    R3, R4
+        move    R6, R13
+        from    R8
+        lmult
+        with    R4
+        add     R4
+        rol
+        with    R3
+        add     R0
+        moves   R12, R12
+        bmi     @NegDz
+        nop
+        from    R3
+        add     #4
+        iwt     R1, #4096
+        cmp     R1
+        bcs     @ReturnZ1
+        nop
+        bra     @MulStep
+        nop
+@NegDz:
+        from    R3
+        sub     #4
+        bmi     @ReturnZ0FromR5
+        nop
+        beq     @ReturnZ0FromR5
+        nop
+@MulStep:
+        ibt     R1, #$FC
+        and     R1
+        add     R0
+        add     R0
+        to      R6
+        add     R0
+        BSP_SIGNED_MUL_SCALED8_SHIFT12 R12
+        add     R5
+        add     #2
+        moves   R12, R12
+        bmi     @ClampZ0
+        nop
+        cmp     R10
+        bcc     @Ret
+        nop
+@ReturnZ1:
+        move    R0, R10
+        jmp     R11
+        nop
+@ClampZ0:
+        cmp     R5
+        bcc     @Ret
+        nop
+@ReturnZ0FromR5:
+        move    R0, R5
+        jmp     R11
+        nop
+@FallbackMax:
+        from    R4
+        cmp     R6
+        bcs     @ReturnZ0
+        nop
+        move    R0, R6
+        jmp     R11
+        nop
+@ReturnZ0:
+        move    R0, R4
+@Ret:
+        jmp     R11
+        nop
+
+AliasMaskInFrontTailCold:
+        from    R6
+        and     #2
+        bne     @DoCeiling
+        nop
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskInFrontCoveredExitCold)
+@DoCeiling:
+        from    R6
+        and     #4
+        bne     @Steep
+        nop
+        lm      R0, (OCCLUSION_MASK_CEILING)
+        lm      R1, (TEXTURE_BASE_DEPTH)
+        cmp     R1
+        bcs     @FlatClearMode
+        nop
+        sm      (OCCLUSION_MASK_CEILING), R1
+@FlatClearMode:
+        from    R6
+        and     #1
+        sm      (OCCLUSION_MASK_WORLD_ROW_MODE), R0
+        bra     @CeilingDone
+        nop
+@Steep:
+        lm      R10, (CONVEX_FORWARD_PTR)
+        to      R9
+        from    R10
+        add     #TEXTURE_SHADE_SCREEN_RECORD_BYTES
+        lm      R1, (CONVEX_SCREEN_END_PTR)
+        from    R9
+        cmp     R1
+        bne     @SteepFwdReady
+        nop
+        iwt     R9, #TEXTURE_SCREEN
+@SteepFwdReady:
+        iwt     R7, #GSU_TEXTURE_EDGE_DIVIDE_CACHE_OFFSET
+        link    #4
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskInFrontSteepEdgeZCold)
+        sm      (CONVEX_MIN_X), R0
+        lm      R0, (CONVEX_REVERSE_PTR)
+        move    R10, R0
+        iwt     R1, #TEXTURE_SCREEN
+        cmp     R1
+        bne     @SteepRevSub
+        nop
+        lm      R0, (CONVEX_SCREEN_END_PTR)
+@SteepRevSub:
+        to      R9
+        sub     #TEXTURE_SHADE_SCREEN_RECORD_BYTES
+        iwt     R7, #GSU_TEXTURE_EDGE_DIVIDE_CACHE_OFFSET + GSU_TEXTURE_EDGE_DIVIDE_CACHE_ENTRY_BYTES
+        link    #4
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskInFrontSteepEdgeZCold)
+        lm      R1, (CONVEX_MIN_X)
+        cmp     R1
+        bcs     @HaveRowZ
+        nop
+        move    R0, R1
+@HaveRowZ:
+        lm      R1, (TEXTURE_BASE_DEPTH)
+        cmp     R1
+        bcc     @RowZClamped
+        nop
+        move    R0, R1
+@RowZClamped:
+        lm      R2, (OCCLUSION_MASK_CEILING)
+        from    R2
+        cmp     R0
+        bcs     @CeilingDone
+        nop
+        sm      (OCCLUSION_MASK_CEILING), R0
+        cmp     R1
+        bcc     @CeilingDone
+        nop
+        lm      R0, (OCCLUSION_MASK_WORLD_ROW_MODE)
+        and     #1
+        sm      (OCCLUSION_MASK_WORLD_ROW_MODE), R0
+@CeilingDone:
+        lm      R5, (OCCLUSION_MASK_REMAINING)
+        moves   R5, R5
+        beq     AliasMaskInFrontCoveredExitCold
+        nop
+        lm      R6, (OCCLUSION_MASK_WORLD_ROW_MODE)
+        from    R6
+        lsr
+        bcc     @BackToNextRow
+        nop
+        lm      R7, (OCCLUSION_MASK_WORLD_REMAINING)
+        moves   R7, R7
+        beq     AliasMaskInFrontDoneCold
+        nop
+@BackToNextRow:
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskInFrontNextRowROM)
+
+AliasMaskInFrontCoveredExitCold:
+.assert .loword(BrushMaskRasterCovered) = .loword(F3_BrushMaskRasterCovered), lderror, "X3 BrushMaskRasterCovered drifted from X2"
+.assert .loword(BrushMaskNextPolygon) = .loword(F3_BrushMaskNextPolygon), lderror, "X3 BrushMaskNextPolygon drifted from X2"
+.ifdef PLAYABLE_BRUSH_MASK_POLY_CACHE
+        lm      R0, (OCCLUSION_MASK_LINK)
+        moves   R0, R0
+        bpl     @BrushCovered
+        nop
+.endif
+        iwt     R8, #.loword(BrushMaskRasterCovered)
+        bra     AliasMaskInFrontLjmp70Cold
+        nop
+.ifdef PLAYABLE_BRUSH_MASK_POLY_CACHE
+@BrushCovered:
+        GSU_ABSOLUTE_GOTO .loword(BrushMaskScanDoneROM)
+.endif
+AliasMaskInFrontBailCold:
+        sub     R0
+        sm      (BRUSH_ARB_CANDIDATE_CURSOR), R0
+        lm      R0, (OCCLUSION_MASK_SCALE_X3)
+        moves   R0, R0
+        bne     @BailX3
+        nop
+        iwt     R8, #.loword(BrushMaskRowFallbackRAM)
+        bra     AliasMaskInFrontLjmp70Cold
+        nop
+@BailX3:
+        iwt     R8, #.loword(F3_BrushMaskRowFallbackRAM)
+        bra     AliasMaskInFrontLjmp70Cold
+        nop
+AliasMaskInFrontDoneCold:
+.ifdef PLAYABLE_BRUSH_MASK_POLY_CACHE
+        lm      R0, (OCCLUSION_MASK_LINK)
+        moves   R0, R0
+        bpl     AliasMaskInFrontBrushNext
+        nop
+.endif
+        iwt     R8, #.loword(BrushMaskNextPolygon)
+AliasMaskInFrontLjmp70Cold:
+        ibt     R9, #$70
+        from    R8
+        ljmp    R9
+        nop
+.ifdef PLAYABLE_BRUSH_MASK_POLY_CACHE
+AliasMaskInFrontBrushNext:
+        GSU_ABSOLUTE_GOTO .loword(BrushMaskScanNextROM)
+.endif
+
+; Entered via LJMP from BrushMaskRow when at least one vertex has depth <=
+; OCCLUSION_MASK_DEPTH (R1 = OCCLUSION_MASK_DEPTH >= 0, RAMB = 1, ROMB = ROM2).
+; Computes min/max vertex depth in bank $6F so all-in-front and straddling
+; polygons dispatch directly into their respective cached windows with zero
+; extra Bank-$70 footprint.
+AliasMaskBank6FDispatchROM:
+        iwt     R9, #TEXTURE_SCREEN + 8
+        lm      R12, (CONVEX_SCREEN_COUNT)
+        iwt     R2, #$7FFF
+        ibt     R4, #0
+        iwt     R13, #@DepthLoop
+@DepthLoop:
+        movew   R0, (R9)
+        moves   R0, R0
+        bmi     AliasMaskInFrontBailCold
+        nop
+        cmp     R2
+        bcs     @MinOk
+        nop
+        move    R2, R0
+@MinOk:
+        cmp     R4
+        bcc     @MaxOk
+        nop
+        move    R4, R0
+@MaxOk:
+        with    R9
+        add     #TEXTURE_SHADE_SCREEN_RECORD_BYTES
+        loop
+        nop
+        from    R1
+        sub     R4
+        bcs     @AllInFront
+        nop
+        iwt     R0, #OCCLUSION_MASK_SCREEN
+        sm      (BRUSH_ARB_CANDIDATE_CURSOR), R0
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskStraddleEntryROM)
+@AllInFront:
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskInFrontSetupCold)
+
+AliasMaskStraddleNextBatchROM:
+        lm      R0, (TEXTURE_LEFT_S)
+        sm      (OCCLUSION_MASK_Y), R0
+        iwt     R0, #OCCLUSION_MASK_SCREEN
+        sm      (BRUSH_ARB_CANDIDATE_CURSOR), R0
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskStraddleEntryROM)
+
+; ---------------------------------------------------------------------------
+; Two-pass cached straddling alias-mask kernels in bank $6F (E1M2 X2).
+; Handles polygons with 0 <= min_v_depth <= OCCLUSION_MASK_DEPTH < max_v_depth.
+; Pass 1 (AliasMaskStraddleWindow, <= 512B):
+;   Walks active edges and computes exact perspective (X, Z) without dead S/T
+;   math, clips/classifies rows, and appends compact span records into idle
+;   OCCLUSION_MASK_SCREEN (280B = up to 44 fast rows per batch):
+;     Fast  (6B): (mode<<8)|y, (last_x<<8)|first_x, row_max_z   (mode=1,2,3)
+;     Mixed(12B): $8000|(world<<8)|y, (last_x<<8)|first_x, min_x, den_x, lz, dz
+;     End   (2B): $0000
+; Pass 2 (AliasMaskStraddleEmitWindow, <= 512B, ~200B):
+;   Streams all fast rows at 8 pixels/byte with cursor/remaining counters live
+;   in registers across the entire polygon, and delegates runs of consecutive
+;   mixed rows to BrushMaskStraddleMixedLoopRAM so BrushMaskPixel stays cached.
+; ---------------------------------------------------------------------------
+ALIAS_STRADDLE_BATCH_LIMIT = OCCLUSION_MASK_SCREEN + 264
+.assert ALIAS_STRADDLE_BATCH_LIMIT + 14 <= OCCLUSION_MASK_BOUNDS, error, "Straddle span batch overlaps OCCLUSION_MASK_BOUNDS"
+
+.align 16, $01
+AliasMaskStraddleWindowStart:
+AliasMaskStraddleEntryROM:
+        cache
+AliasMaskStraddleRowLoopROM:
+        lm      R0, (OCCLUSION_MASK_Y)
+AliasMaskStraddleRowLoopR0ROM:
+        swap
+        lsr                             ; E1M2 X2: y in [0..95] -> y << 7 (Q7)
+        ibt     R1, #64
+        add     R1
+        sm      (CONVEX_SAMPLE_Y), R0
+        ; Forward edge walk (wrap at CONVEX_SCREEN_END_PTR).
+        lm      R10, (CONVEX_FORWARD_PTR)
+        to      R9
+        from    R10
+        add     #TEXTURE_SHADE_SCREEN_RECORD_BYTES
+        lm      R1, (CONVEX_SCREEN_END_PTR)
+        from    R9
+        cmp     R1
+        bne     @SFwdReady
+        nop
+        iwt     R9, #TEXTURE_SCREEN
+@SFwdReady:
+        from    R9
+        to      R8
+        add     #2
+        movew   R1, (R8)
+        to      R2
+        sub     R1
+        bmi     AliasMaskStraddleFwdReadyROM
+        nop
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskStraddleFwdStepCold)
+AliasMaskStraddleFwdReadyROM:
+        iwt     R13, #GSU_TEXTURE_EDGE_DIVIDE_CACHE_OFFSET
+        link    #4
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskStraddleEdgeXZROM)
+        sm      (CONVEX_MIN_X), R0
+        sm      (TEXTURE_LEFT_SHADE), R12
+        ; Reverse edge walk.
+        lm      R0, (CONVEX_REVERSE_PTR)
+        move    R10, R0
+        iwt     R1, #TEXTURE_SCREEN
+        cmp     R1
+        bne     @SRevSub
+        nop
+        lm      R0, (CONVEX_SCREEN_END_PTR)
+@SRevSub:
+        to      R9
+        sub     #TEXTURE_SHADE_SCREEN_RECORD_BYTES
+        from    R9
+        to      R8
+        add     #2
+        movew   R1, (R8)
+        lm      R0, (CONVEX_SAMPLE_Y)
+        to      R2
+        sub     R1
+        bmi     AliasMaskStraddleRevReadyROM
+        nop
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskStraddleRevStepCold)
+AliasMaskStraddleRevReadyROM:
+        iwt     R13, #GSU_TEXTURE_EDGE_DIVIDE_CACHE_OFFSET + GSU_TEXTURE_EDGE_DIVIDE_CACHE_ENTRY_BYTES
+        link    #4
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskStraddleEdgeXZROM)
+
+        ; Order X (R6=min_x, R7=max_x) and Z (R5=left_z, R12=right_z).
+        move    R7, R0
+        lm      R6, (CONVEX_MIN_X)
+        lm      R5, (TEXTURE_LEFT_SHADE)
+        sub     R6
+        bpl     @SXOrdered
+        nop
+        move    R0, R6
+        move    R6, R7
+        move    R7, R0
+        move    R0, R5
+        move    R5, R12
+        move    R12, R0
+@SXOrdered:
+        ibt     R0, #59
+        add     R6
+        bpl     @SFirstPos
+        add     R0
+        sub     R0
+@SFirstPos:
+        to      R1
+        hib
+        ibt     R0, #60
+        from    R7
+        sub     R0
+        bpl     @SR7Ok
+        add     R0
+@SGoNextRow:
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskStraddleNextRowROM)
+@SR7Ok:
+        to      R3
+        hib
+        lm      R2, (OCCLUSION_MASK_RECT_FIRST_X)
+        lm      R0, (OCCLUSION_MASK_RECT_LAST_X)
+        from    R2
+        cmp     R1
+        bcs     @SClipL
+        nop
+        move    R2, R1
+@SClipL:
+        cmp     R3
+        bcc     @SClipR
+        nop
+        move    R0, R3
+@SClipR:
+        cmp     R2
+        bmi     @SGoNextRow
+        nop
+        move    R9, R0                  ; R2 = first_x, R9 = last_x, R6 = min_x, R7 = max_x.
+        from    R7
+        sub     R6
+        beq     @SGoMixed               ; den_x == 0 matches BrushMaskRowFallbackRAM pixel path.
+        nop
+        lm      R4, (OCCLUSION_MASK_DEPTH)
+        lm      R1, (OCCLUSION_MASK_LINK)
+        from    R4
+        sub     R5
+        bcs     @SCheckFront
+        nop
+        from    R4
+        sub     R12
+        bcs     @SGoMixed
+        nop
+        moves   R1, R1
+        bpl     @SGoNextRow             ; brush strictly behind -> skip row.
+        nop
+        ibt     R6, #1                  ; mode 1 = world behind only.
+        bra     @SEmitFast
+        nop
+@SGoMixed:
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskStraddleEmitMixedCold)
+@SCheckFront:
+        from    R4
+        sub     R12
+        bcc     @SGoMixed
+        nop
+        move    R3, R5
+        from    R5
+        sub     R12
+        bcs     :+
+        nop
+        move    R3, R12
+:       ibt     R6, #2                  ; mode 2 = brush in-front, 3 = world in-front.
+        moves   R1, R1
+        bpl     @SEmitFast
+        nop
+        inc     R6
+@SEmitFast:
+        ; Append 6-byte fast record: (mode<<8)|y, (last_x<<8)|first_x, row_max_z.
+        lm      R10, (BRUSH_ARB_CANDIDATE_CURSOR)
+        lm      R1, (OCCLUSION_MASK_Y)
+        from    R6
+        swap
+        or      R1
+        movew   (R10), R0
+        inc     R10
+        inc     R10
+        from    R9
+        swap
+        or      R2
+        movew   (R10), R0
+        inc     R10
+        inc     R10
+        movew   (R10), R3
+        inc     R10
+        inc     R10
+        sm      (BRUSH_ARB_CANDIDATE_CURSOR), R10
+        iwt     R4, #ALIAS_STRADDLE_BATCH_LIMIT
+        from    R10
+        sub     R4
+        bcc     AliasMaskStraddleNextRowROM
+        nop
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskStraddleBatchFullCold)
+
+AliasMaskStraddleNextRowROM:
+        lm      R0, (OCCLUSION_MASK_Y)
+        lm      R1, (OCCLUSION_MASK_LAST_Y)
+        cmp     R1
+        bne     @SRowCont
+        inc     R0
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskStraddleFinishCold)
+@SRowCont:
+        sm      (OCCLUSION_MASK_Y), R0
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskStraddleRowLoopR0ROM)
+
+AliasMaskStraddleBailROM:
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskInFrontBailCold)
+AliasMaskStraddleEdgeDivMissROM:
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskStraddleEdgeDivMissCold)
+
+; Exact perspective (X, Z) edge evaluator for straddling mask polygons.
+; Inputs: R0=CONVEX_SAMPLE_Y, R10=upper, R9=lower, R2=sampleY-lowerY (<0), R13=slot, R11=ret.
+; Outputs: R0=X (Q7), R12=Z (exact perspective depth).
+AliasMaskStraddleEdgeXZROM:
+        sm      (TEXTURE_EDGE_RETURN), R11
+        inc     R10
+        inc     R10
+        movew   R5, (R10)               ; Y0
+        sub     R5                      ; num = sampleY - Y0 (R0 already holds sampleY)
+        bmi     AliasMaskStraddleBailROM
+        nop
+        move    R8, R0
+        sub     R2                      ; den = Y1 - Y0 (> 0 since num >= 0 and R2 < 0)
+        move    R1, R0
+        move    R7, R13
+        ldw     (R7)
+        sub     R1
+        bne     AliasMaskStraddleEdgeDivMissROM
+        nop
+        inc     R7
+        inc     R7
+        movew   R6, (R7)
+        inc     R7
+        inc     R7
+        movew   R13, (R7)
+AliasMaskStraddleEdgeDivLoaded:
+        move    R2, R9                  ; R2 = lower vert ptr
+        move    R9, R1                  ; R9 = den
+        link    #4
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskStraddleDivMul)
+        bcs     @SQReady
+        nop
+        from    R3
+        and     #3
+        bne     @SQReady
+        nop
+        link    #4
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskStraddleDivCorrCold)
+@SQReady:
+        ibt     R0, #$FC
+        and     R3
+        add     R0
+        add     R0
+        to      R6
+        add     R0                      ; R6 = screen_t << 3
+        dec     R10
+        dec     R10
+        movew   R5, (R10)               ; X0
+        movew   R0, (R2)                ; X1
+        sub     R5                      ; dx = X1 - X0
+        fmult
+        rol
+        add     R5
+        sm      (CONVEX_BASE_RIGHT), R0 ; save exact X
+        with    R10
+        add     #8
+        movew   R5, (R10)               ; R5 = Z0
+        with    R2
+        add     #8
+        movew   R7, (R2)                ; R7 = Z1
+        with    R7
+        sub     R5                      ; R7 = dz = Z1 - Z0
+        beq     AliasMaskStraddleConstZCold
+        nop
+        from    R5
+        fmult
+        rol
+        move    R8, R0                  ; R8 = num_p = (Z0 * R6) >> 15
+        link    #3
+        bra     AliasMaskStraddleTrunc12
+        nop
+        from    R5
+        sub     R0
+        to      R2
+        add     R7                      ; R2 = den_p = Z0 + dz - trunc12(dz * R6)
+        from    R8
+        sub     R2
+        beq     AliasMaskStraddleUnityZCold
+        nop
+        iwt     R4, #GSU_DIVIDE_Q12_HOT_MIRROR_LOOKUP_ENTRIES + 1
+        from    R2
+        sub     R4
+        bcs     AliasMaskStraddlePerspMissCold
+        nop
+        from    R2
+        add     R2
+        add     R0
+        iwt     R4, #GSU_DIVIDE_Q12_HOT_MIRROR_OFFSET - GSU_DIVIDE_Q12_RECIPROCAL_ENTRY_BYTES
+        with    R4
+        add     R0
+        sub     R0
+        ramb
+        movew   R6, (R4)
+        inc     R4
+        inc     R4
+        movew   R13, (R4)
+        inc     R0
+        ramb
+AliasMaskStraddlePerspDivLoaded:
+        move    R9, R2
+        link    #3
+        bra     AliasMaskStraddleDivMul
+        nop
+        bcs     @SPerspQOk
+        nop
+        link    #3
+        bra     AliasMaskStraddleDivCorrCold
+        nop
+@SPerspQOk:
+        from    R3
+        add     R3
+        add     R0
+        to      R6
+        add     R0
+        bmi     AliasMaskStraddleUnityZCold
+        nop
+        link    #3
+        bra     AliasMaskStraddleTrunc12
+        nop
+        to      R12
+        add     R5
+AliasMaskStraddleEdgeRetROM:
+        lm      R0, (CONVEX_BASE_RIGHT)
+        lm      R11, (TEXTURE_EDGE_RETURN)
+        jmp     R11
+        nop
+
+; Shared 32-bit reciprocal multiply-accumulate (placed at bottom so both calls <= 127B).
+AliasMaskStraddleDivMul:
+        from    R8
+        lmult
+        move    R3, R4
+        move    R6, R13
+        from    R8
+        lmult
+        with    R4
+        add     R4
+        rol
+        with    R3
+        add     R0
+        with    R4
+        lsr
+        with    R4
+        sub     R8
+        jmp     R11
+        nop
+
+AliasMaskStraddleTrunc12:
+        from    R7
+        lmult
+        rol
+        bpl     :+
+        nop
+        with    R4
+        add     R4
+        beq     :+
+        nop
+        inc     R0
+:       jmp     R11
+        nop
+
+AliasMaskStraddleWindowEnd:
+.assert AliasMaskStraddleWindowEnd - AliasMaskStraddleWindowStart <= 512, error, "AliasMaskStraddleWindow exceeds 512-byte cache window"
+.assert (^AliasMaskStraddleWindowStart & $7F) = ALIAS_MASK_INFRONT_BANK, lderror, "AliasMaskStraddleWindow escaped brush stage GSU ROM bank"
+
+; Cold helpers for Pass 1 (same bank $6F, preserve CBR).
+; ConstZ, UnityZ, DivCorr, PerspMiss sit right after WindowEnd for short branches.
+AliasMaskStraddleConstZCold:
+        move    R12, R5
+        bra     AliasMaskStraddleEdgeRetROM
+        nop
+AliasMaskStraddleUnityZCold:
+        to      R12
+        from    R5
+        add     R7
+        bra     AliasMaskStraddleEdgeRetROM
+        nop
+AliasMaskStraddleDivCorrCold:
+        move    R6, R9
+        from    R3
+        lmult
+        from    R8
+        lob
+        swap
+        add     R0
+        add     R0
+        add     R0
+        add     R0
+        sub     R4
+        bpl     :+
+        nop
+        dec     R3
+:       jmp     R11
+        nop
+
+; Perspective divide miss for den_p > hot mirror (R2=den_p, preserves R2,R5,R7,R8).
+AliasMaskStraddlePerspMissCold:
+        from    R2
+        to      R3
+        sub     #1
+        link    #4
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskBank6FRecipCold)
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskStraddlePerspDivLoaded)
+
+; Shared bank-$6F ROM reciprocal lookup (1..32767) preserving R1,R2,R5,R7,R8,R9,R10.
+; Input: R3 = den - 1, R11 = return address. Output: R6 = recip_hi, R13 = recip_lo, ROMB = ROM2.
+AliasMaskBank6FRecipCold:
+        iwt     R4, #GSU_DIVIDE_Q12_RECIPROCAL_ENTRIES_PER_BANK
+        from    R3
+        sub     R4
+        bcs     @PackedTail
+        nop
+        move    R0, #GSU_DIVIDE_Q12_RECIPROCAL_FIRST_ROM_BANK
+        romb
+        from    R3
+        add     R3
+        add     R0
+        iwt     R4, #GSU_DIVIDE_Q12_RECIPROCAL_ROM_ADDRESS + 2
+        to      R14                     ; gsu-lint: allow-r14-rom-buffer
+        add     R4
+        move    R6, #0
+  .if GSU_DIVIDE_Q12_HOT_MIRROR_LOOKUP_ENTRIES < 4096
+        add     R0
+        bmi     :+
+        getb
+        inc     R6
+:
+  .else
+        getb
+  .endif
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        to      R13
+        getbh
+        bra     @RestoreRomb
+        nop
+@PackedTail:
+        move    R3, R0
+        move    R0, #GSU_DIVIDE_Q12_RECIPROCAL_FIRST_ROM_BANK + 1
+        with    R3
+        add     R3
+        bmi     @PackedUpper
+        nop
+        romb
+        iwt     R4, #GSU_DIVIDE_Q12_RECIPROCAL_ROM_ADDRESS
+        from    R3
+        to      R14                     ; gsu-lint: allow-r14-rom-buffer
+        or      R4
+        move    R6, #0
+        getb
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        to      R13
+        getbh
+        bra     @RestoreRomb
+        nop
+@PackedUpper:
+        inc     R0
+        romb
+        ibt     R4, #14
+        to      R6
+        from    R3
+        and     R4
+        with    R3
+        lsr
+        with    R3
+        lsr
+        iwt     R4, #$0FFC
+        with    R3
+        and     R4
+        iwt     R4, #GSU_DIVIDE_Q12_RECIPROCAL_ROM_ADDRESS
+        with    R3
+        or      R4
+        GSU_SET_ROM_BUFFER_ADDRESS R3
+        BSP_ROM_LOAD_WORD R13
+        BSP_ROM_LOAD_WORD R3
+        moves   R6, R6
+        beq     @DeltaReady
+        nop
+@Shift:
+        with    R3
+        lsr
+        dec     R6
+        bne     @Shift
+        nop
+@DeltaReady:
+        with    R3
+        and     #3
+        with    R13
+        sub     R3
+        move    R6, #0
+@RestoreRomb:
+        move    R0, #BSP_GSU_ROM2_BANK
+        romb
+        jmp     R11
+        nop
+
+; Append 12-byte mixed record (R2=first_x, R9=last_x, R6=min_x, R7=max_x,
+; R5=left_z, R12=right_z) into OCCLUSION_MASK_SCREEN.
+AliasMaskStraddleEmitMixedCold:
+        lm      R10, (BRUSH_ARB_CANDIDATE_CURSOR)
+        iwt     R4, #$8000
+        lm      R0, (OCCLUSION_MASK_LINK)
+        moves   R0, R0
+        bpl     :+
+        nop
+        iwt     R4, #$8100
+:       lm      R0, (OCCLUSION_MASK_Y)
+        or      R4                      ; $8000 | (is_world << 8) | y
+        movew   (R10), R0
+        inc     R10
+        inc     R10
+        from    R9
+        swap
+        or      R2                      ; (last_x << 8) | first_x
+        movew   (R10), R0
+        inc     R10
+        inc     R10
+        movew   (R10), R6               ; min_x
+        inc     R10
+        inc     R10
+        from    R7
+        sub     R6                      ; den_x
+        movew   (R10), R0
+        inc     R10
+        inc     R10
+        movew   (R10), R5               ; left_z
+        inc     R10
+        inc     R10
+        from    R12
+        sub     R5                      ; dz
+        movew   (R10), R0
+        inc     R10
+        inc     R10
+        sm      (BRUSH_ARB_CANDIDATE_CURSOR), R10
+        iwt     R4, #ALIAS_STRADDLE_BATCH_LIMIT
+        from    R10
+        sub     R4
+        bcs     AliasMaskStraddleBatchFullCold
+        nop
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskStraddleNextRowROM)
+
+AliasMaskStraddleBatchFullCold:
+        lm      R0, (OCCLUSION_MASK_Y)
+        lm      R1, (OCCLUSION_MASK_LAST_Y)
+        cmp     R1
+        beq     AliasMaskStraddleFinishCold
+        inc     R0
+        sm      (TEXTURE_LEFT_S), R0    ; Save resume Y across mixed-row OCCLUSION_MASK_Y reuse.
+        bra     AliasMaskStraddleTerminateBatchCold
+        nop
+AliasMaskStraddleFinishCold:
+        ibt     R0, #$FF
+        sm      (TEXTURE_LEFT_S), R0    ; $FFFF = polygon complete after this batch.
+AliasMaskStraddleTerminateBatchCold:
+        lm      R10, (BRUSH_ARB_CANDIDATE_CURSOR)
+        iwt     R1, #OCCLUSION_MASK_SCREEN
+        from    R10
+        cmp     R1
+        bne     @HasRows
+        nop
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskInFrontDoneCold)
+@HasRows:
+        sub     R0
+        movew   (R10), R0               ; $0000 sentinel terminates batch.
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskStraddleEmitEntryROM)
+
+AliasMaskStraddleFwdStepCold:
+        ibt     R13, #0
+        bra     AliasMaskStraddleStepCold
+        nop
+AliasMaskStraddleRevStepCold:
+        ibt     R13, #1
+AliasMaskStraddleStepCold:
+        lm      R12, (CONVEX_SCREEN_COUNT)
+        lm      R0, (CONVEX_SAMPLE_Y)
+        lm      R1, (CONVEX_SCREEN_END_PTR)
+@Loop:
+        move    R10, R9
+        dec     R12
+        beq     @NoSpan
+        nop
+        moves   R13, R13
+        bne     @StepRev
+        nop
+        to      R9
+        from    R10
+        add     #TEXTURE_SHADE_SCREEN_RECORD_BYTES
+        from    R9
+        cmp     R1
+        bne     @SampleY
+        nop
+        iwt     R9, #TEXTURE_SCREEN
+        bra     @SampleY
+        nop
+@StepRev:
+        move    R9, R10
+        iwt     R1, #TEXTURE_SCREEN
+        from    R10
+        cmp     R1
+        bne     @Sub
+        nop
+        lm      R9, (CONVEX_SCREEN_END_PTR)
+@Sub:
+        with    R9
+        sub     #TEXTURE_SHADE_SCREEN_RECORD_BYTES
+@SampleY:
+        from    R9
+        to      R8
+        add     #2
+        movew   R3, (R8)
+        to      R2
+        sub     R3
+        bpl     @Loop
+        nop
+        moves   R13, R13
+        bne     @StoreRev
+        nop
+        sm      (CONVEX_FORWARD_PTR), R10
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskStraddleFwdReadyROM)
+@StoreRev:
+        sm      (CONVEX_REVERSE_PTR), R10
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskStraddleRevReadyROM)
+@NoSpan:
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskStraddleNextRowROM)
+
+; Edge screen-Y divide miss (R1=den, R7=cache slot, preserves R1,R7,R8,R9,R10).
+AliasMaskStraddleEdgeDivMissCold:
+        iwt     R4, #GSU_DIVIDE_Q12_HOT_MIRROR_LOOKUP_ENTRIES + 1
+        from    R1
+        sub     R4
+        bcs     @RomRecip
+        nop
+        from    R1
+        add     R1
+        add     R0
+        iwt     R4, #GSU_DIVIDE_Q12_HOT_MIRROR_OFFSET - GSU_DIVIDE_Q12_RECIPROCAL_ENTRY_BYTES
+        with    R4
+        add     R0
+        sub     R0
+        ramb
+        movew   R6, (R4)
+        inc     R4
+        inc     R4
+        movew   R13, (R4)
+        inc     R0
+        ramb
+        bra     @StoreSlot
+        nop
+@RomRecip:
+        from    R1
+        to      R3
+        sub     #1
+        link    #4
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskBank6FRecipCold)
+@StoreSlot:
+        movew   (R7), R1
+        inc     R7
+        inc     R7
+        movew   (R7), R6
+        inc     R7
+        inc     R7
+        movew   (R7), R13
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskStraddleEdgeDivLoaded)
+
+; ---------------------------------------------------------------------------
+; Pass 2: Cached 8-pixel/byte mask emitter for batched straddling spans.
+; ---------------------------------------------------------------------------
+.align 16, $01
+AliasMaskStraddleEmitWindowStart:
+AliasMaskStraddleEmitEntryROM:
+        cache
+        iwt     R9, #OCCLUSION_MASK_SCREEN
+        bra     AliasMaskStraddleEmitInitRegsROM
+        nop
+AliasMaskStraddleEmitResumeROM:
+        cache
+        lm      R9, (BRUSH_ARB_CANDIDATE_CURSOR)
+.assert AliasMaskStraddleEmitResumeROM - AliasMaskStraddleEmitWindowStart < 16, error, "AliasMaskStraddleEmitResumeROM crossed first cache line"
+AliasMaskStraddleEmitInitRegsROM:
+        lm      R5, (OCCLUSION_MASK_REMAINING)
+        lm      R7, (OCCLUSION_MASK_WORLD_REMAINING)
+AliasMaskStraddleEmitLoopROM:
+        movew   R0, (R9)
+        moves   R0, R0
+        beq     @EDoneTramp
+        nop
+        bpl     @EFastRow
+        nop
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskStraddleEmitToMixedCold)
+@EDoneTramp:
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskStraddleEmitDoneCold)
+@EFastRow:
+        inc     R9
+        inc     R9
+        to      R6
+        hib                             ; R6 = mode (1=world behind, 2=brush front, 3=world front)
+        lob                             ; R0 = y (0..95)
+        add     R0
+        add     R0
+        add     R0
+        to      R3
+        add     R0                      ; R3 = y * 16 (E1M2 X2 mask stride)
+        movew   R0, (R9)                ; (last_x << 8) | first_x
+        inc     R9
+        inc     R9
+        inc     R9
+        inc     R9                      ; R9 points to next record; (R9-2) holds row_max_z
+        to      R2
+        lob                             ; R2 = first_x
+        to      R13
+        hib                             ; R13 = last_x
+        iwt     R4, #GSU_PACKET_BIT_MASK_OFFSET
+        from    R2
+        and     #7
+        to      R10
+        add     R4
+        moveb   R1, (R10)
+        from    R13
+        and     #7
+        to      R10
+        add     R4
+        moveb   R0, (R10)
+        add     R0
+        to      R12
+        sub     #1                      ; R12 = last-byte bitmask
+        from    R2
+        lsr
+        lsr
+        lsr
+        move    R2, R0                  ; R2 = first_x >> 3
+        to      R8
+        add     R3                      ; R8 = byte offset
+        from    R13
+        lsr
+        lsr
+        lsr
+        to      R13
+        sub     R2                      ; R13 = byte count - 1
+        sub     R0
+        sub     R1
+        to      R2
+        lob                             ; R2 = first-byte bitmask
+        iwt     R10, #OCCLUSION_MASK_BITS
+        with    R10
+        add     R8
+        iwt     R11, #OCCLUSION_MASK_WORLD_BITS
+        with    R11
+        add     R8
+        iwt     R1, #.loword(.ident("OcclusionMaskPopcountTable"))
+        iwt     R4, #$00FF
+        move    R8, R5                  ; R8 = pre-row OCCLUSION_MASK_REMAINING
+        moves   R13, R13
+@EByteClipLast:
+        bne     @EByteReady
+        nop
+        with    R2
+        and     R12
+@EByteReady:
+        from    R6
+        lsr
+        bcc     @EMaskHalf              ; mode 2 (brush in-front): skip world plane
+        nop
+        moveb   R0, (R11)
+        move    R3, R0
+        not
+        and     R2
+        beq     @EByteAdvance
+        nop
+        to      R14                     ; gsu-lint: allow-r14-rom-buffer
+        add     R1
+        move    R2, R0
+        or      R3
+        moveb   (R11), R0
+        getb
+        with    R7
+        sub     R0
+        from    R6
+        lsr
+        lsr
+        bcc     @EByteAdvance           ; mode 1 (world behind): skip mask plane
+        nop
+@EMaskHalf:
+        moveb   R0, (R10)
+        move    R3, R0
+        not
+        and     R2
+        beq     @EByteAdvance
+        nop
+        to      R14                     ; gsu-lint: allow-r14-rom-buffer
+        add     R1
+        or      R3
+        moveb   (R10), R0
+        getb
+        with    R5
+        sub     R0
+@EByteAdvance:
+        inc     R10
+        inc     R11
+        move    R2, R4
+        dec     R13
+        bpl     @EByteClipLast
+        nop
+        from    R8
+        sub     R5
+        bne     AliasMaskStraddleEmitTailCold
+        nop
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskStraddleEmitLoopROM)
+
+AliasMaskStraddleEmitWindowEnd:
+.assert AliasMaskStraddleEmitWindowEnd - AliasMaskStraddleEmitWindowStart <= 512, error, "AliasMaskStraddleEmitWindow exceeds 512-byte cache window"
+.assert (^AliasMaskStraddleEmitWindowStart & $7F) = ALIAS_MASK_INFRONT_BANK, lderror, "AliasMaskStraddleEmitWindow escaped brush stage GSU ROM bank"
+
+; Cold helpers for Pass 2 (same bank $6F, preserve CBR).
+AliasMaskStraddleEmitTailCold:
+        from    R9
+        to      R2
+        sub     #2
+        movew   R1, (R2)                ; row_max_z
+        lm      R0, (OCCLUSION_MASK_CEILING)
+        cmp     R1
+        bcs     :+
+        nop
+        sm      (OCCLUSION_MASK_CEILING), R1
+:       moves   R5, R5
+        beq     @ECovered
+        nop
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskStraddleEmitLoopROM)
+@ECovered:
+        sm      (OCCLUSION_MASK_WORLD_REMAINING), R7
+        sm      (OCCLUSION_MASK_REMAINING), R5
+        sub     R0
+        sm      (BRUSH_ARB_CANDIDATE_CURSOR), R0
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskInFrontCoveredExitCold)
+
+AliasMaskStraddleEmitToMixedCold:
+        sm      (OCCLUSION_MASK_WORLD_REMAINING), R7
+        sm      (OCCLUSION_MASK_REMAINING), R5
+        sm      (BRUSH_ARB_CANDIDATE_CURSOR), R9
+        lm      R0, (OCCLUSION_MASK_SCALE_X3)
+        moves   R0, R0
+        bne     @MixX3
+        nop
+        iwt     R8, #.loword(BrushMaskDepthRowDoneE1M2)
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskInFrontLjmp70Cold)
+@MixX3:
+        iwt     R8, #.loword(F3_BrushMaskDepthRowDoneE1M2)
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskInFrontLjmp70Cold)
+
+AliasMaskStraddleEmitDoneCold:
+        sm      (OCCLUSION_MASK_WORLD_REMAINING), R7
+        sm      (OCCLUSION_MASK_REMAINING), R5
+        sub     R0
+        sm      (BRUSH_ARB_CANDIDATE_CURSOR), R0
+        lm      R0, (TEXTURE_LEFT_S)
+        moves   R0, R0
+        bmi     @AllDone
+        nop
+        sm      (OCCLUSION_MASK_Y), R0
+        iwt     R0, #OCCLUSION_MASK_SCREEN
+        sm      (BRUSH_ARB_CANDIDATE_CURSOR), R0
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskStraddleEntryROM)
+@AllDone:
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskInFrontDoneCold)
+
+; ---------------------------------------------------------------------------
+; Fused Bank-$6F world-mask bounds, X/Y overlap reject, and depth dispatch.
+; Replaces Bank-$70 WorldBoundsVertexLoopCached + uncached WorldBoundsRightReady
+; + BrushMaskRasterize + BrushMaskRowsPresent + @SlimDepthLoop +
+; AliasMaskBank6FDispatchROM with one single-pass cached vertex scan.
+; Inputs: R10 = OCCLUSION_MASK_BOUNDS slot, ALIAS_VIS_RASTER_RETURN = caller.
+; ---------------------------------------------------------------------------
+.align 16, $01
+WorldMaskClassifyWindowStart:
+WorldMaskClassifyAndDispatchROM:
+        iwt     R3, #32767
+        iwt     R4, #-32768
+        iwt     R5, #$7FFF
+        ibt     R6, #0
+        ibt     R7, #0
+        iwt     R9, #TEXTURE_SCREEN
+        lm      R12, (CONVEX_SCREEN_COUNT)
+        iwt     R13, #.loword(@VertLoop)
+@VertLoop:
+        movew   R0, (R9)
+        cmp     R3
+        MASK_SIGNED_BRANCH $06, @MinXOk
+        nop
+        move    R3, R0
+@MinXOk:
+        cmp     R4
+        MASK_SIGNED_BRANCH $07, @MaxXOk
+        nop
+        move    R4, R0
+@MaxXOk:
+        with    R9
+        add     #8
+        movew   R0, (R9)
+        to      R7
+        or      R7
+        cmp     R5
+        bcs     @MinZOk
+        nop
+        move    R5, R0
+@MinZOk:
+        cmp     R6
+        bcc     @MaxZOk
+        nop
+        move    R6, R0
+@MaxZOk:
+        inc     R9
+        loop
+        inc     R9
+        ; Exact arithmetic >>7 for Q7 screen X.
+        moves   R3, R3
+        bpl     @MinNonNeg
+        nop
+        ibt     R3, #0
+        bra     @LeftReady
+        nop
+@MinNonNeg:
+        from    R3
+        add     R3
+        to      R3
+        hib
+@LeftReady:
+        moves   R4, R4
+        bpl     @MaxNonNeg
+        nop
+        GSU_ABSOLUTE_GOTO .loword(WorldMaskMaxNegCold)
+@MaxNonNeg:
+        from    R4
+        add     R4
+        to      R4
+        hib
+        inc     R4
+        ibt     R0, #BSP_VIEW_WIDTH-1
+        cmp     R4
+        bcs     WorldMaskClassifyRightReady
+        nop
+        move    R4, R0
+WorldMaskClassifyRightReady:
+        lm      R1, (CONVEX_RASTER_Y)
+        lm      R2, (CONVEX_TOP_PTR)
+        moveb   (R10), R3
+        inc     R10
+        moveb   (R10), R4
+        inc     R10
+        moveb   (R10), R1
+        inc     R10
+        moveb   (R10), R2
+        ; Exact X-overlap reject against [OCCLUSION_MASK_RECT_FIRST_X, OCCLUSION_MASK_RECT_LAST_X].
+        moves   R4, R4
+        bmi     @Disjoint
+        nop
+        lm      R0, (OCCLUSION_MASK_RECT_FIRST_X)
+        from    R4
+        cmp     R0
+        bcc     @Disjoint
+        nop
+        lm      R0, (OCCLUSION_MASK_RECT_LAST_X)
+        cmp     R3
+        bcc     @Disjoint
+        nop
+        ; Exact Y-overlap clip/reject against [OCCLUSION_MASK_FIRST_Y, OCCLUSION_MASK_RECT_LAST_Y].
+        lm      R0, (OCCLUSION_MASK_FIRST_Y)
+        cmp     R1
+        bcc     @FirstYOk
+        nop
+        move    R1, R0
+@FirstYOk:
+        lm      R0, (OCCLUSION_MASK_RECT_LAST_Y)
+        cmp     R2
+        bcs     @LastYOk
+        nop
+        move    R2, R0
+@LastYOk:
+        from    R2
+        sub     R1
+        bmi     @Disjoint
+        nop
+.if BSP_RENDER_SCALE = 2
+        lm      R0, (CONVEX_PLANE)
+        moves   R0, R0
+        bne     WorldMaskClassifyGoNonMonotone
+        nop
+.endif
+        sm      (OCCLUSION_MASK_Y), R1
+        sm      (OCCLUSION_MASK_LAST_Y), R2
+        iwt     R0, #TEXTURE_SCREEN
+        sm      (TEXTURE_EDGE_WALK_SCREEN_START), R0
+        sub     R0
+        sm      (BRUSH_ARB_CANDIDATE_CURSOR), R0
+        ; Classify depth directly from fused R5=min_z, R6=max_z, R7=or_z.
+        lm      R1, (OCCLUSION_MASK_DEPTH)
+        from    R1
+        or      R7
+        bmi     @GoFallbackRAM
+        nop
+        from    R1
+        cmp     R5
+        bcc     @GoAllBehindWorld
+        nop
+        move    R0, #BSP_GSU_ROM2_BANK
+        romb
+        from    R1
+        sub     R6
+        bcs     @GoAllInFront
+        nop
+        iwt     R0, #OCCLUSION_MASK_SCREEN
+        sm      (BRUSH_ARB_CANDIDATE_CURSOR), R0
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskStraddleEntryROM)
+@GoAllInFront:
+        move    R2, R5
+        move    R4, R6
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskInFrontSetupCold)
+@GoAllBehindWorld:
+        GSU_ABSOLUTE_GOTO .loword(WorldMaskGoBehindCold)
+@Disjoint:
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskInFrontDoneCold)
+@GoFallbackRAM:
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskInFrontBailCold)
+.if BSP_RENDER_SCALE = 2
+WorldMaskClassifyGoNonMonotone:
+        GSU_ABSOLUTE_GOTO .loword(WorldMaskNonMonotoneCold)
+.endif
+WorldMaskClassifyWindowEnd:
+.assert WorldMaskClassifyWindowEnd - WorldMaskClassifyWindowStart <= 512, error, "WorldMaskClassifyWindow exceeds 512-byte cache window"
+.assert (^WorldMaskClassifyWindowStart & $7F) = ALIAS_MASK_INFRONT_BANK, lderror, "WorldMaskClassifyWindow escaped brush stage GSU ROM bank"
+
+WorldMaskGoBehindCold:
+        move    R0, #BSP_GSU_ROM2_BANK
+        romb
+        ibt     R9, #PLAYABLE_MAP_ID
+        lm      R0, (OCCLUSION_MASK_SCALE_X3)
+        moves   R0, R0
+        bne     @BehindX3
+        nop
+        iwt     R8, #.loword(AliasMaskPolygonEntryROM)
+        from    R8
+        ljmp    R9
+        nop
+@BehindX3:
+        iwt     R8, #.loword(F3_AliasMaskPolygonEntryROM)
+        from    R8
+        ljmp    R9
+        nop
+
+WorldMaskMaxNegCold:
+        .repeat 7
+        with    R4
+        asr
+        .endrepeat
+        inc     R4
+        GSU_ABSOLUTE_GOTO .loword(WorldMaskClassifyRightReady)
+
+.if BSP_RENDER_SCALE = 2
+WorldMaskNonMonotoneCold:
+        lm      R11, (ALIAS_VIS_RASTER_RETURN)
+        move    R12, #BSP_GSU_ROM3_BANK
+        from    R0
+        ljmp    R12
+        nop
+.endif
+
+.include "occlusion/BrushMaskPolyCacheROM.sgs"
+.popseg
+.endif

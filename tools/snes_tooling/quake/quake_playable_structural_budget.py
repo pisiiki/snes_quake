@@ -184,6 +184,19 @@ def compact_brush_structure_spans(directory, spans, *, module):
         return spans, dict(schema='quake-playable-structural-compaction-v1', module=module, savedBytes=0, chunks=[])
     sizes, report = structural_prefixes(directory)
     metadata = json.loads((Path(directory)/'QuakeBSPBrushAssets.json').read_bytes())
+    # Only a self-contained, validated RLE bank can leave GSU ROM. Keep
+    # every QBSA section, including any sharing a bank with PVS, addressable.
+    rows = metadata['worldComposition']['leafPvs'].get('rowStorage', ())
+    runtime = metadata['runtime']
+    archive = None
+    if len(rows) == 1 and 'sha256' in rows[0]:
+        row = rows[0]
+        index = row['bank'] - runtime['firstBank']
+        if index in range(runtime['bankCount']):
+            name = f'QuakeBSPBrushRuntime{index}.bin'
+            chunk = next(c for c in report['chunks'] if c['file'] == name)
+            if chunk['ranges'] == [(0, row['bytes'], 'brush PVS RLE 0')]:
+                archive = name
     changes = {}
     for prefix, stem, first in ((*FAMILIES[0], metadata['runtime']['firstBank']),
                                 (*FAMILIES[1], metadata['worldComposition']['fragments']['firstBank'])):
@@ -197,7 +210,8 @@ def compact_brush_structure_spans(directory, spans, *, module):
             _need(span.original_offset == gsu_offset(first+index, 0x8000)
                   and len(span.payload) == BANK_BYTES and span.payload == normal,
                   'structural linked image differs from its canonical source: '+name)
-            changes[span.key] = replace(span, payload=span.payload[:sizes[filename]])
+            changes[span.key] = replace(span, payload=span.payload[:sizes[filename]],
+                                        archive_pvs=filename == archive)
     _need(len(changes) == len(matching), 'structural segment count differs from source metadata')
     report['module'] = module
     return [changes.get(span.key, span) for span in spans], report

@@ -93,20 +93,20 @@ def asset_include(metadata: dict[str, Any]) -> bytes:
     external_replay = external_source.get("replay", {})
     external_models = external_source.get("models", {})
     link_bounds = metadata["visualStates"]["fragmentLinkBounds"]
-    fly_link_max = (
+    complete_link_max = (
         link_bounds["flyCombinedMaximumNonSolidLinks"]
         if dynamic_replay_supported
         else 0
     )
-    fly_leaf_marker_max = (
+    complete_leaf_marker_max = (
         link_bounds["flyCombinedMaximumLeafMarkers"] if dynamic_replay_supported else 0
     )
-    fly_group_fragment_max = (
+    complete_group_fragment_max = (
         link_bounds["flyCombinedMaximumLeafGroupFragments"]
         if dynamic_replay_supported
         else 0
     )
-    fly_group_projected_vertex_max = (
+    complete_group_projected_vertex_max = (
         link_bounds["flyCombinedMaximumLeafGroupProjectedVertices"]
         if dynamic_replay_supported
         else 0
@@ -140,8 +140,8 @@ def asset_include(metadata: dict[str, Any]) -> bytes:
             "BSP_EXTERNAL_BSP_SOURCE_FACE_COUNT = "
             f"{external_models.get('sourceFaceCount', 0)}"
         ),
-        f"BSP_EXTERNAL_BSP_FLY_STATIC_COUNT = {external['flyStaticCount']}",
-        f"BSP_EXTERNAL_BSP_FLY_EXTRA_SLOT_COUNT = {external['flyExtraSlotCount']}",
+        f"BSP_EXTERNAL_BSP_STATIC_COUNT = {external['flyStaticCount']}",
+        f"BSP_EXTERNAL_BSP_EXTRA_SLOT_COUNT = {external['flyExtraSlotCount']}",
         f"BSP_EXTERNAL_BSP_ACTIVE_ROW_BYTES = {external['activeRowBytes']}",
         f"BSP_BRUSH_RUNTIME_FIRST_BANK = ${runtime['firstBank']:02X}",
         f"BSP_BRUSH_RUNTIME_BANK_COUNT = {runtime['bankCount']}",
@@ -156,6 +156,7 @@ def asset_include(metadata: dict[str, Any]) -> bytes:
             "BSP_BRUSH_VISUAL_STATE_COUNT = "
             f"{metadata['visualStates']['visualStateCount']}"
         ),
+        f"BSP_BRUSH_COMPLETE_STATE_IDENTITY = {int(metadata['visualStates']['completeStateMapIdentity'])}",
         (f"BSP_BRUSH_ENTITY_ID_MAX = {metadata['visualStates']['maximumEntityId']}"),
         (
             "BSP_BRUSH_INLINE_MODEL_MAX = "
@@ -177,7 +178,7 @@ def asset_include(metadata: dict[str, Any]) -> bytes:
             "BSP_BRUSH_STATIC_LINK_COUNT = "
             f"{metadata['visualStates']['fragmentLinkBounds']['staticBaselineNonSolidLinks']}"
         ),
-        (f"BSP_BRUSH_FLY_LINK_MAX = {fly_link_max}"),
+        (f"BSP_BRUSH_COMPLETE_LINK_MAX = {complete_link_max}"),
         (
             "BSP_BRUSH_REPLAY_LEAF_MARKER_MAX = "
             f"{metadata['visualStates']['fragmentLinkBounds']['replayMaximumLeafMarkers']}"
@@ -186,7 +187,7 @@ def asset_include(metadata: dict[str, Any]) -> bytes:
             "BSP_BRUSH_STATIC_LEAF_MARKER_COUNT = "
             f"{metadata['visualStates']['fragmentLinkBounds']['staticBaselineLeafMarkers']}"
         ),
-        (f"BSP_BRUSH_FLY_LEAF_MARKER_MAX = {fly_leaf_marker_max}"),
+        (f"BSP_BRUSH_COMPLETE_LEAF_MARKER_MAX = {complete_leaf_marker_max}"),
         (
             "BSP_BRUSH_REPLAY_GROUP_FRAGMENT_MAX = "
             f"{metadata['visualStates']['fragmentLinkBounds']['replayMaximumLeafGroupFragments']}"
@@ -195,10 +196,10 @@ def asset_include(metadata: dict[str, Any]) -> bytes:
             "BSP_BRUSH_REPLAY_GROUP_PROJECTED_VERTEX_MAX = "
             f"{metadata['visualStates']['fragmentLinkBounds']['replayMaximumLeafGroupProjectedVertices']}"
         ),
-        (f"BSP_BRUSH_FLY_GROUP_FRAGMENT_MAX = {fly_group_fragment_max}"),
+        (f"BSP_BRUSH_COMPLETE_GROUP_FRAGMENT_MAX = {complete_group_fragment_max}"),
         (
-            "BSP_BRUSH_FLY_GROUP_PROJECTED_VERTEX_MAX = "
-            f"{fly_group_projected_vertex_max}"
+            "BSP_BRUSH_COMPLETE_GROUP_PROJECTED_VERTEX_MAX = "
+            f"{complete_group_projected_vertex_max}"
         ),
         f"BSP_BRUSH_TEXTURE_COUNT = {metadata['textures']['extraTextureCount']}",
         (
@@ -210,7 +211,8 @@ def asset_include(metadata: dict[str, Any]) -> bytes:
         "",
     ]
     for section in runtime["sections"]:
-        prefix = f"BSP_BRUSH_{section['name']}"
+        name = "COMPLETE_STATE" if section["name"] == "FLYSTATE" else section["name"]
+        prefix = f"BSP_BRUSH_{name}"
         lines.extend(
             [
                 f"{prefix}_BANK = ${section['bank']:02X}",

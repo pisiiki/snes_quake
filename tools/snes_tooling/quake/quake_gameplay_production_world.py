@@ -8,6 +8,7 @@ import re
 
 from snes_tooling.quake import quake_playable_relocation as relocation
 from snes_tooling.quake.quake_bsp_assets import WORLD_PVS_FIRST_GSU_ROM_BANK
+from snes_tooling.quake.quake_lightmap_packing import unpack_six_bit_samples
 from snes_tooling.quake.quake_playable_layout import gsu_address
 from snes_tooling.quake.quake_playable_materials import (
     PVS, pooled, original_offset, source_pixel_ranges, recover_pixel_file, restore_texture_directory,
@@ -16,12 +17,13 @@ from snes_tooling.quake.quake_playable_raw_contours import (
     RAW_CONTOUR_DIRECTORY, RAW_CONTOUR_SHARD, verify_raw_contours,
 )
 from snes_tooling.quake.quake_playable_world_lightmap import (
-    LIGHTMAP, RESIDENT_BANK_NIBBLE_WIDTH_TAG, RESIDENT_GRIDS, RESIDENT_ORIGINALS,
-    build_world_lightmap_plan, pack_resident_lightmap_banks, restore_resident_lightmaps,
+    EXPANDED_PREFIX, LIGHTMAP, RESIDENT_BANK_NIBBLE_WIDTH_TAG, RESIDENT_GRIDS, RESIDENT_ORIGINALS,
+    build_world_lightmap_plan, expand_stream_directory, pack_resident_lightmap_banks, restore_resident_lightmaps,
 )
 from snes_tooling.quake.quake_playable_world_coordinates import (
     AFFINE_DESCRIPTOR_COUNT_MASK, AFFINE_DESCRIPTOR_SEGMENT, AFFINE_MODE_MASK,
-    AFFINE_VARIANT_MASK, WORLD_FACES_FILE, build_world_affine_uv_records, restore_world_face_modes,
+    AFFINE_VARIANT_MASK, WORLD_FACES_FILE, WORLD_INDEX_FILES, WORLD_VERTEX_FILE,
+    build_world_affine_uv_records, restore_world_face_modes,
 )
 
 
@@ -156,14 +158,14 @@ def segment_name(filename):
     return None
 
 
-def recover_file(filename, expected, segments, labels, read_segment, *, source_first=None):
+def recover_file(filename, expected, segments, labels, read_segment, *, source_first=None, directory=None):
     size = expected["bytes"]
     if not size:
         return b""
     if source_first is not None and pooled(segments):
         return recover_pixel_file(size, source_first, segments, read_segment)
     if filename == "QuakeBSPWorldLightmapDirectory.bin":
-        return b"".join(
+        payload = b"".join(
             read_segment(segments[name])
             for name in (
                 "BSP_WORLD_LIGHTMAP_DIRECTORY",
@@ -171,9 +173,12 @@ def recover_file(filename, expected, segments, labels, read_segment, *, source_f
             )
             if name in segments
         )
+        return expand_stream_directory(payload, size // LIGHTMAP.size)
     segment = segment_name(filename)
     if segment in segments:
         payload = read_segment(segments[segment])
+        if segment == "BSP_WORLD_PLANES" and "BSP_WORLD_PLANES_TAIL" in segments:
+            payload += read_segment(segments["BSP_WORLD_PLANES_TAIL"])
         if filename == "QuakeBSPWorldFaceOwners.bin" and len(payload) < size:
             _, header = relocation.face_owner_format(payload)
             if (len(payload) - header) * 2 != size:
@@ -212,6 +217,12 @@ def recover_file(filename, expected, segments, labels, read_segment, *, source_f
         padding = bytes([255]) * size
         if identity(padding)["sha256"] == expected["sha256"]:
             return padding
+    if filename == "QuakeBSPWorldShading.bin" and directory is not None:
+        # Playable PacketShadeFaceBody skips this table. The reference still
+        # validates it against the face records, distance LUT and shade pairs.
+        payload = (directory / filename).read_bytes()
+        require_identity(payload, expected, filename)
+        return payload
     raise ValueError(
         "production packed file has no symbol/segment or exact padding proof: "
         + filename
@@ -247,6 +258,14 @@ def restore_brush_files(raw, brush, inverse, *, segments=None):
         relocation.BRUSH_SECTION.pack_into(payload, offset, *row)
     raw[filename] = bytes(payload)
     pvs = brush["worldComposition"]["leafPvs"]
+    # Archived RLE rows were linked at their original logical addresses.
+    # Their directory is already canonical. File hashes are checked below.
+    if segments is not None and len(pvs.get("rowStorage", ())) == 1:
+        source_bank = pvs["rowStorage"][0]["bank"]
+        name = f"BSP_BRUSH_RUNTIME_{source_bank - runtime['firstBank']}"
+        row = segments.get(name, {})
+        if row.get("storage") == "msu" and row.get("brushPvsOrigin") == source_bank * 32768:
+            return
     bank, runtime_first = pvs["directoryBank"], brush["runtime"]["firstBank"]
     if bank >= runtime_first:
         filename = f"QuakeBSPBrushRuntime{bank - runtime_first}.bin"
@@ -320,18 +339,21 @@ def recover_packed_files(directory, segments, labels, read_segment, expected, *,
             )
         raw[filename] = recover_file(
             filename, expected[filename], segments, labels, read_world_file,
-            source_first=pixel_ranges.get(filename),
+            source_first=pixel_ranges.get(filename), directory=directory,
         )
     from snes_tooling.quake.quake_face_colors import FILE, brush_material_location, install_colors
     from snes_tooling.quake.quake_switchable_lights import (
         ALL_ON, COLOR_PAGE_SPLIT, COLOR_ROW_BYTES, FIVE_STYLE_SEGMENT, FOUR_STYLE_SEGMENT, MASK_COUNT,
         REFERENCE_COLORS, REPAIR, REPAIR_SEGMENT, STREAM_SEGMENT, restore_grid_pointers,
     )
+    from snes_tooling.quake.quake_castle_lights import CASTLE_COLORS, CASTLE_LIGHTS
     switched = b""
     switched_world_faces = frozenset()
     modern_lights = STREAM_SEGMENT in segments or FIVE_STYLE_SEGMENT in segments
-    if modern_lights or FOUR_STYLE_SEGMENT in segments:
-        if STREAM_SEGMENT in segments:
+    if modern_lights or FOUR_STYLE_SEGMENT in segments or CASTLE_LIGHTS in segments:
+        if CASTLE_LIGHTS in segments:
+            segment, extent = CASTLE_LIGHTS, 2 * CASTLE_COLORS
+        elif STREAM_SEGMENT in segments:
             segment, extent = STREAM_SEGMENT, MASK_COUNT * COLOR_ROW_BYTES
         elif FIVE_STYLE_SEGMENT in segments:
             segment, extent = FIVE_STYLE_SEGMENT, 32 * COLOR_ROW_BYTES
@@ -364,7 +386,9 @@ def recover_packed_files(directory, segments, labels, read_segment, expected, *,
         if switched:
             tables = switched if palette_inverse is None else switched.translate(palette_inverse)
             outputs[REFERENCE_COLORS] = tables + bytes(baked)
-            if modern_lights:
+            if CASTLE_LIGHTS in segments:
+                baked = bytes(switched[token] for token in baked)
+            elif modern_lights:
                 row = switched[ALL_ON * COLOR_ROW_BYTES:(ALL_ON + 1) * COLOR_ROW_BYTES]
                 baked = (bytes(baked[:COLOR_PAGE_SPLIT]).translate(row[:256]) +
                          bytes(baked[COLOR_PAGE_SPLIT:]).translate(row[256:]))
@@ -372,7 +396,14 @@ def recover_packed_files(directory, segments, labels, read_segment, expected, *,
                 baked = bytes(baked).translate(switched[-256:])
         outputs[FILE] = bytes(baked) if palette_inverse is None else bytes(baked).translate(palette_inverse)
     nodes, planes = relocation.WORLD_NODES_FILE, relocation.WORLD_PLANES_FILE
-    if identity(raw[nodes]) != {key: expected[nodes][key] for key in ("bytes", "sha256")}:
+    node_formats = {segments.get(name, {}).get("nodePlaneFormat") for name in ("BSP_WORLD_NODES", "BSP_WORLD_PLANES")}
+    if node_formats != {None}:
+        if node_formats != {relocation.DENSE_PLANE_FORMAT}:
+            raise ValueError("unsupported world node plane format")
+        size = segments["BSP_WORLD_PLANES"]["bytes"]
+        raw[nodes], prefix = relocation.restore_dense_node_planes(raw[nodes], raw[planes][:size])
+        raw[planes] = prefix + raw[planes][size:]
+    elif identity(raw[nodes]) != {key: expected[nodes][key] for key in ("bytes", "sha256")}:
         raw[nodes] = relocation.restore_axial_node_planes(raw[nodes], raw[planes])
     face_segment = segments.get("BSP_WORLD_FACES", {})
     mode_bits = face_segment.get("affineUvModeBits")
@@ -391,13 +422,30 @@ def recover_packed_files(directory, segments, labels, read_segment, expected, *,
     if raw_directory != raw_shards or (raw_directory and not descriptors):
         raise ValueError("unsupported world raw contour encoding")
     linked_faces = raw[WORLD_FACES_FILE]
+    count_mask = 0xFF ^ AFFINE_DESCRIPTOR_COUNT_MASK if descriptors else 0xFF
+    plane_segment = segments.get("BSP_WORLD_FACE_PLANES", {})
+    bounds = plane_segment.get("axialFaceBounds")
+    compact = plane_segment.get("compactFacePlanes")
+    if compact is not None:
+        if (compact != relocation.COMPACT_FACE_PLANE_FORMAT or bounds is not None
+                or axial_bits != relocation.AXIAL_FACE_TAG_MASK or plane_segment.get("storage") != "gsu"):
+            raise ValueError("unsupported compact face planes")
+        key = relocation.WORLD_FACE_PLANES_FILE
+        raw[key] = relocation.restore_compact_face_planes(linked_faces, raw[key])
+    if bounds is not None:
+        if bounds != relocation.AXIAL_BOUND_FORMAT or axial_bits != relocation.AXIAL_FACE_TAG_MASK:
+            raise ValueError("unsupported axial face bounds")
+        key = relocation.WORLD_FACE_PLANES_FILE
+        raw[key] = relocation.axial_face_bounds(
+            linked_faces, raw[key], raw[WORLD_VERTEX_FILE], b"".join(raw[name] for name in WORLD_INDEX_FILES),
+            count_mask=count_mask, restore=True)
     if axial_bits is not None:
         if axial_bits != relocation.AXIAL_FACE_TAG_MASK:
             raise ValueError("unsupported world face axial culling bits")
         raw[WORLD_FACES_FILE] = relocation.restore_axial_face_flags(
             raw[WORLD_FACES_FILE], raw[relocation.WORLD_FACE_PLANES_FILE],
             mode_mask=mode_bits or AFFINE_MODE_MASK,
-            count_mask=0xFF ^ AFFINE_DESCRIPTOR_COUNT_MASK if descriptors else 0xFF)
+            count_mask=count_mask)
     if mode_bits is not None:
         raw[WORLD_FACES_FILE] = restore_world_face_modes(
             raw[WORLD_FACES_FILE], mode_mask=mode_bits, descriptors=descriptors)
@@ -406,6 +454,17 @@ def recover_packed_files(directory, segments, labels, read_segment, expected, *,
                        if re.fullmatch(r"BSP_WORLD_LIGHTMAP_[0-4]", name)}
     if len(lightmap_stores) > 1:
         raise ValueError("mixed resident and streamed world lightmap samples")
+    expanded = {name for name in segments if name.startswith(EXPANDED_PREFIX)}
+    if expanded:
+        chunks = world["world"]["packing"]["exact_textures"]["lightmaps"]["sample_chunks"]
+        expected_streams = {EXPANDED_PREFIX + str(i): raw[row["file"]] for i, row in enumerate(chunks)
+                            if raw[row["file"]]}
+        if lightmap_stores != {"msu"} or expanded != set(expected_streams):
+            raise ValueError("incomplete expanded world lightmap set")
+        for name, packed in expected_streams.items():
+            samples = unpack_six_bit_samples(packed, 0, len(packed) * 4 // 3)
+            if segments[name]["storage"] != "msu" or read_segment(segments[name]) != bytes(s | 0xc0 for s in samples):
+                raise ValueError(f"{name} differs from canonical packed samples")
     resident_rows = {name for name in (RESIDENT_GRIDS, RESIDENT_ORIGINALS) if name in segments}
     if resident_rows and (len(resident_rows) != 2 or lightmap_stores != {"msu"}):
         raise ValueError("Incomplete resident lightmap package")

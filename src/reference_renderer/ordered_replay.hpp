@@ -7,7 +7,6 @@
 #include "audio.hpp"
 #include "external_models.hpp"
 #include "aliases.hpp"
-#include "source_fly_aliases.hpp"
 #include "packed_brushes.hpp"
 #include "particles.hpp"
 
@@ -126,8 +125,6 @@ int run_realtime_demo(
     const ParticleReplay* particles = nullptr,
     bool particles_enabled = false,
     bool inspect_external_visibility = false,
-    const BrushReplay* fly_brush_replay = nullptr,
-    const SourceFlyAliases* fly_aliases = nullptr,
     const X2WeaponAssets* x2_weapon = nullptr,
     const FullPrecisionReplay* full_precision = nullptr
 );

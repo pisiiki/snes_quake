@@ -1,5 +1,10 @@
 ; Engine movement for the stock grunt's QuakeC walkmove and movetogoal.
 ; Navigation distances are Q6. Collision sweeps reuse the player's Q4 hull 1.
+.ifdef QC_DOG_FIRST
+QC_WIDE_FIRST = QC_DOG_FIRST
+.elseif .defined(QC_OGRE_FIRST)
+QC_WIDE_FIRST = QC_OGRE_FIRST
+.endif
 GRUNT_STEP = 18*16
 GRUNT_NO_DIRECTION = $ffff
 
@@ -83,22 +88,13 @@ GruntWalkMove:
         rts
 
 GruntMoveToGoal:
+        ; Keep Y on self through the goal deltas and GruntMoveRandom.
         GRUNT_FIELD lda, QC_FIELD_GOALENTITY
 .ifdef QC_PATROL_TOKEN
         bpl     :+
         sta     a:gr_goal_actor
-        and     #$7fff
-        tax
         lda     a:qcg+8
         sta     a:gr_move_distance
-        lda     f:GruntCorners,x
-        sec
-        GRUNT_FIELD sbc, QC_FIELD_ORIGIN
-        sta     a:gr_goal_x
-        lda     f:GruntCorners+2,x
-        sec
-        GRUNT_FIELD sbc, QC_FIELD_ORIGIN+2
-        sta     a:gr_goal_y
         jmp     @Pursue
 :
 .endif
@@ -116,11 +112,14 @@ GruntMoveToGoal:
         lsr
         clc
         adc     #34*8                  ; Two 16-unit radii and link padding.
-.ifdef QC_DOG_FIRST
+.ifdef QC_WIDE_FIRST
         cpx     #QC_ENTITY_STRIDE
         bne     :+
-        ldy     a:qcg+QC_GLOBAL_SELF
-        cpy     #QC_DOG_FIRST
+.ifdef QC_SCRAG_FIRST
+        cpy     #QC_SCRAG_FIRST
+        bcs     :+
+.endif
+        cpy     #QC_WIDE_FIRST
         bcc     :+
         adc     #(16*8-1)              ; Carry set from CPY; matches GruntClearOfPlayer (48u).
 :
@@ -128,22 +127,26 @@ GruntMoveToGoal:
         sta     a:gr_close_xy
         lda     a:qce+QC_FIELD_ORIGIN,x
         sec
-        GRUNT_FIELD sbc, QC_FIELD_ORIGIN
+        sbc     a:qce+QC_FIELD_ORIGIN,y
         sta     a:gr_goal_x
-        jsr     QCAbs
-        cmp     a:gr_close_xy
+        bpl     :+
+        eor     #$ffff
+        inc
+:       cmp     a:gr_close_xy
         bcc     :+
         bne     @Pursue
 :       lda     a:qce+QC_FIELD_ORIGIN+2,x
         sec
-        GRUNT_FIELD sbc, QC_FIELD_ORIGIN+2
-        jsr     QCAbs
-        cmp     a:gr_close_xy
+        sbc     a:qce+QC_FIELD_ORIGIN+2,y
+        bpl     :+
+        eor     #$ffff
+        inc
+:       cmp     a:gr_close_xy
         bcc     :+
         bne     @Pursue
 :       lda     a:qce+QC_FIELD_ORIGIN+4,x
         sec
-        GRUNT_FIELD sbc, QC_FIELD_ORIGIN+4
+        sbc     a:qce+QC_FIELD_ORIGIN+4,y
         bpl     @Above
         jsr     QCNegate
         cpx     #QC_ENTITY_STRIDE
@@ -160,6 +163,17 @@ GruntMoveToGoal:
         bcc     @Close
         beq     @Close
 @Pursue:
+        jsr     GruntMoveRandom
+        and     #3
+        dec
+        beq     @Reroute
+        lda     a:qce+QC_FIELD_IDEAL_YAW,y
+        jsr     GruntStepIdealDirection
+        bcc     @Reroute
+@Close: rts
+@Reroute:
+        ; A failed direct step preserves ideal yaw and origin. Only the
+        ; alternate-direction search needs the old octant and goal deltas.
         GRUNT_FIELD lda, QC_FIELD_IDEAL_YAW
         jsr     GruntAngleIndex
         .repeat 5
@@ -168,22 +182,26 @@ GruntMoveToGoal:
         sta     a:gr_old_direction
         eor     #4
         sta     a:gr_reverse
-        jsr     GruntMoveRandom
-        and     #3
-        dec
-        beq     @Reroute
-        GRUNT_FIELD lda, QC_FIELD_IDEAL_YAW
-        jsr     GruntStepDirection
-        bcc     @Reroute
-@Close: rts
-@Reroute:
 
 ; Try the target diagonal and preferred axes, continue the old heading, then
 ; scan the other octants. The turnaround is the final choice.
 GruntNewChaseDirection:
         ldx     a:gr_goal_actor
 .ifdef QC_PATROL_TOKEN
-        bmi     @PatrolGoal
+        bpl     :+
+        txa
+        and     #$7fff
+        tax
+        lda     f:GruntCorners,x
+        sec
+        GRUNT_FIELD sbc, QC_FIELD_ORIGIN
+        sta     a:gr_goal_x
+        lda     f:GruntCorners+2,x
+        sec
+        GRUNT_FIELD sbc, QC_FIELD_ORIGIN+2
+        sta     a:gr_goal_y
+        bra     @PatrolGoal
+:
 .endif
         lda     a:qce+QC_FIELD_ORIGIN+2,x
         sec
@@ -200,26 +218,26 @@ GruntNewChaseDirection:
         adc     #2
 :       sta     a:gr_nav_y
         ora     a:gr_nav_x
-        bmi     @AxisOrder
+        bmi     @SingleAxis
+        ; NW/SE add one octant to Y. NE/SW subtract one.
         lda     a:gr_nav_x
-        beq     @East
+        eor     a:gr_nav_y
+        cmp     #4
         lda     a:gr_nav_y
-        inc                             ; NW 3, or SW 5.
-        and     #7
-        cmp     #7
-        bne     @TryDiagonal
-        lda     #5
+        bcc     :+
+        inc
         bra     @TryDiagonal
-@East:
-        lda     a:gr_nav_y
-        dec                             ; NE 1, or SE 7.
-        cmp     #5
-        bne     @TryDiagonal
-        lda     #7
+:       dec
 @TryDiagonal:
         jsr     GruntTryOctant
         bcc     @AxisOrder
         rts
+@SingleAxis:
+        ; Preserve the axis-order RNG draw. $ffff is neutral under AND.
+        jsr     GruntMoveRandom
+        lda     a:gr_nav_x
+        and     a:gr_nav_y
+        bra     @TryLastAxis
 @AxisOrder:
         jsr     GruntMoveRandom
         lsr
@@ -241,6 +259,7 @@ GruntNewChaseDirection:
         jsr     GruntTryOctant
         bcs     @Done
         lda     a:gr_nav_y
+@TryLastAxis:
         jsr     GruntTryOctant
         bcs     @Done
         lda     a:gr_old_direction
@@ -332,32 +351,38 @@ GruntMoveRandom:
 
 GruntStepDirection:
         GRUNT_FIELD sta, QC_FIELD_IDEAL_YAW
-        jsr     GruntChangeYaw
-        GRUNT_FIELD lda, QC_FIELD_ANGLES+2
+GruntStepIdealDirection:
+        cmp     #360*64
+        bcs     :+
+        cmp     a:qce+QC_FIELD_ANGLES+2,y
+        bne     :+
+        stz     a:gr_turn_only
+        bra     GruntSweepKnownSelf
+:       jsr     GruntChangeYawKnown
         sec
-        GRUNT_FIELD sbc, QC_FIELD_IDEAL_YAW
+        sbc     a:qce+QC_FIELD_IDEAL_YAW,y
         bpl     :+
         clc
         adc     #360*64
-:       cmp     #45*64+1
-        bcc     @Step
-        cmp     #315*64
-        bcs     @Step
-        ; Test the route while turning, but commit only once facing it.
-        lda     #1
-        bra     @Try
-@Step:  lda     #0
+:       ; Turn only for an unsigned yaw difference strictly inside (45,315).
+        sec
+        sbc     #(45*64+1)
+        cmp     #(315*64-45*64-1)
+        lda     #0
+        bcs     @Try
+        inc
 @Try:   sta     a:gr_turn_only
-        GRUNT_FIELD lda, QC_FIELD_IDEAL_YAW
-        jsr     GruntSweepMove
-        rts
+        lda     a:qce+QC_FIELD_IDEAL_YAW,y
+        bra     GruntSweepKnownSelf
 
 GruntTryMove:
         stz     a:gr_turn_only
 GruntSweepMove:
+        ldy     a:qcg+QC_GLOBAL_SELF
+GruntSweepKnownSelf:
         pha
-        GRUNT_FIELD lda, QC_FIELD_FLAGS
-        bit     #512                    ; FL_ONGROUND
+        lda     a:qce+QC_FIELD_FLAGS,y
+        bit     #513                    ; FL_ONGROUND or FL_FLY
         bne     :+
         pla
         clc
@@ -372,7 +397,29 @@ GruntSweepMove:
         cmp     #360*64
         bcc     :+
         sbc     #360*64
-:       jsr     GruntAngleIndex
+:
+.if .defined(PLAYABLE_GRUNT_DP) .and .defined(PLAYABLE_MAP_ID) .and (QC_GRUNT_COUNT > 0)
+        sta     f:WRDIVL
+        RW      a8
+        lda     #90
+        sta     f:WRDIVB
+        RW      a16
+        ; Y still indexes self from the flags check.
+        .repeat 3, I
+        lda     a:qce+QC_FIELD_ORIGIN+2*I,y
+        asl
+        sta     a:gr_move_base+2*I
+.ifndef PLAYABLE_E1M2_WALK_FLOOR_BYTES
+        sta     a:w_from+2*I
+.endif
+        .endrepeat
+        lda     f:RDDIVL
+.ifndef PLAYABLE_E1M1_M7_LATCH_RESTORE
+        sta     a:gr_move_angle
+.endif
+        tax
+.else
+        jsr     GruntAngleIndex
         sta     a:gr_move_angle
         ldy     a:qcg+QC_GLOBAL_SELF
         .repeat 3, I
@@ -382,24 +429,69 @@ GruntSweepMove:
         sta     a:w_from+2*I
         .endrepeat
         ldx     a:gr_move_angle
+.endif
+.ifdef PLAYABLE_E1M1_M7_LATCH_RESTORE
+        ; Keep the signed Q6 distance in M7A for both axes. NMI restores
+        ; the shared write latch from w_mul_a between the two stores.
+        phy
+        lda     a:gr_move_distance
+        tay
+        sta     z:w_mul_a
+        RW      a8
+        sta     f:M7A
+        xba
+        sta     f:M7A
+.endif
         lda     f:CameraAngleCos,x
         jsr     GruntMoveComponent
+        RW_assume a16i16
         clc
-        adc     a:w_from
+        adc     a:gr_move_base
         and     #$fffe
         sta     a:gr_move_target
+.ifdef PLAYABLE_E1M1_M7_LATCH_RESTORE
+        RW      a8
+.else
         ldx     a:gr_move_angle
+.endif
         lda     f:CameraAngleSin,x
         jsr     GruntMoveComponent
+        RW_assume a16i16
         clc
-        adc     a:w_from+2
+        adc     a:gr_move_base+2
         and     #$fffe
         sta     a:gr_move_target+2
+.ifdef PLAYABLE_E1M1_M7_LATCH_RESTORE
+        ply
+        ; ScragSweep needs Z in A and sets its own trace origin.
+        lda     a:gr_move_base+4
+.else
         lda     a:gr_move_base+4
         sta     a:w_from+4
-.if .defined(PLAYABLE_E1M1_WALK_RESUME_BYTES) .and .defined(PLAYABLE_E1M1_TRACE_LAYOUT) .and .defined(PLAYABLE_MAP_ID)
+.endif
+.ifdef QC_SCRAG_FIRST
+  .ifndef PLAYABLE_E1M1_M7_LATCH_RESTORE
+        ldy     a:qcg+QC_GLOBAL_SELF
+  .endif
+        cpy     #QC_SCRAG_FIRST
+        bcc     :+
+        jmp     ScragSweep
+:
+.endif
+.if .defined(PLAYABLE_E1M1_WALK_FLOOR_BYTES)
+        jsl     E1M1WalkFloor
+        bcs     @Grounded
+.elseif .defined(PLAYABLE_E1M1_WALK_RESUME_BYTES) .and .defined(PLAYABLE_E1M1_TRACE_LAYOUT) .and .defined(PLAYABLE_MAP_ID)
         jsr     GruntFlatFloor
         bcs     @Grounded
+.elseif .defined(PLAYABLE_E1M2_WALK_FLOOR_BYTES)
+        jsl     E1M2WalkFloor
+        bcs     @Grounded
+        ; Only the full trace needs the original XYZ copied to w_from.
+        .repeat 3, I
+        lda     a:gr_move_base+2*I
+        sta     a:w_from+2*I
+        .endrepeat
 .endif
         jsr     GruntSweepAcross
         bcc     @Drop
@@ -457,7 +549,37 @@ GruntSweepMove:
         clc
         rts
 
+.if .defined(PLAYABLE_E1M1_M7_LATCH_RESTORE) .and .defined(PLAYABLE_E1M1_VM_PBR_DISPATCH)
+        ; Share the VM bank's bytecode slack without a long call.
+        .pushseg
+        .segment "BSP_QUAKEC_BYTECODE"
+        .assert ^GruntMoveComponent = ^GruntSweepMove, lderror, "Movement multiply crosses a bank"
+.endif
 GruntMoveComponent:
+.ifdef PLAYABLE_E1M1_M7_LATCH_RESTORE
+        RW_assume a8i16
+        ; A8 signed trig in [-64,64], Y16 distance, X16 angle unchanged.
+        ; The wide Q6 path treats abs(-32768) as a signed multiplicand.
+        cpy     #$8000
+        bne     :+
+        eor     #$ff
+        inc
+:       sta     f:M7B
+        ; Two rounds (nearest Q6 away from zero, then +2 and ASR twice)
+        ; reduce to (product + 159 + [product >= 0]) >> 8.
+        lda     f:MPYH
+        eor     #$80
+        asl
+        lda     f:MPYL
+        adc     #159
+        RW      a16
+        lda     f:MPYM
+        adc     #0
+        cmp     #$2000                  ; Preserve the signed Q6 wrap at +32768.
+        bne     :+
+        lda     #$e000
+:       rts
+.else
         jsr     ShotgunSignedByte
         ldx     a:gr_move_distance
         stx     z:qc_rhs
@@ -469,6 +591,11 @@ GruntMoveComponent:
         cmp     #$8000
         ror
         rts
+.endif
+
+.if .defined(PLAYABLE_E1M1_M7_LATCH_RESTORE) .and .defined(PLAYABLE_E1M1_VM_PBR_DISPATCH)
+        .popseg
+.endif
 
 GruntSweepAcross:
         lda     a:gr_move_target
@@ -479,7 +606,7 @@ GruntSweepAcross:
         sta     a:w_to+4
         jmp     WalkTrace
 
-.if .defined(PLAYABLE_E1M1_WALK_RESUME_BYTES) .and .defined(PLAYABLE_E1M1_TRACE_LAYOUT) .and .defined(PLAYABLE_MAP_ID)
+.if (.defined(PLAYABLE_E1M1_WALK_FLOOR_BYTES) = 0) .and .defined(PLAYABLE_E1M1_WALK_RESUME_BYTES) .and .defined(PLAYABLE_E1M1_TRACE_LAYOUT) .and .defined(PLAYABLE_MAP_ID)
 ; Each row proves an empty horizontal segment and an immediate upward
 ; floor normal for the drop. Keep footprint, player and actor tests live.
 .pushseg
@@ -530,26 +657,35 @@ GruntFlatFloor:
 GruntClearOfPlayer:
         lda     a:shot_player+QC_FIELD_SOLID
         beq     @Clear
-.ifdef QC_DOG_FIRST
-        ldy     a:qcg+QC_GLOBAL_SELF
-.endif
         ldx     #2
 @Axis:
+        ; Bias the open Q4 interval to start at zero. Outside the widest
+        ; hull no class lookup is needed. The comparison also handles -32768.
         lda     a:shot_player+QC_FIELD_ORIGIN,x
         asl
         sec
         sbc     a:gr_move_target,x
-        jsr     QCAbs
-.ifdef QC_DOG_FIRST
-        cpy     #QC_DOG_FIRST
-        bcc     :+
-        cmp     #48*16
-        bra     :++
-:
-.endif
-        cmp     #32*16
-:
+        clc
+.ifdef QC_WIDE_FIRST
+        adc     #(48*16-1)
+        cmp     #(2*48*16-1)
         bcs     @Clear
+        ldy     a:qcg+QC_GLOBAL_SELF
+.ifdef QC_SCRAG_FIRST
+        cpy     #QC_SCRAG_FIRST
+        bcs     @Narrow
+.endif
+        cpy     #QC_WIDE_FIRST
+        bcs     @Inside
+@Narrow:
+        sec
+        sbc     #((48-32)*16)
+.else
+        adc     #(32*16-1)
+.endif
+        cmp     #(2*32*16-1)
+        bcs     @Clear
+@Inside:
         dex
         dex
         bpl     @Axis
@@ -557,12 +693,9 @@ GruntClearOfPlayer:
         asl
         sec
         sbc     a:gr_move_target+4
-        bmi     @Below
-        cmp     #64*16
-        rts
-@Below:
-        jsr     QCNegate
-        cmp     #56*16
+        clc
+        adc     #(56*16-1)
+        cmp     #((56+64)*16-1)
         rts
 @Clear: sec
         rts
@@ -572,11 +705,15 @@ GruntClearOfActors:
         sec
         rts
 
-.elseif .defined(PLAYABLE_E1M1_ACTOR_BOUNDS) && .defined(PLAYABLE_E1M1_TRACE_LAYOUT)
+.elseif .defined(PLAYABLE_E1M1_ACTOR_BOUNDS) && .defined(PLAYABLE_GRUNT_DP)
         ; Precompute mod-65536 lower bounds in DP and reject on X first.
         lda     a:gr_move_q3
         sec
+  .if .defined(GR_NEXT) && !.defined(GR_BIN_MASK)
+        sbc     #(32*8)                 ; Pre-decremented by 1 for C=0 loop invariant.
+  .else
         sbc     #(32*8-1)
+  .endif
         sta     z:gr_dp_box_x
         lda     a:gr_move_q3+2
         sec
@@ -588,7 +725,7 @@ GruntClearOfActors:
         sta     z:gr_dp_box_z
         lda     a:qcg+QC_GLOBAL_SELF
         sta     z:gr_dp_self
-  .if QC_GRUNT_COUNT >= 4
+  .if (QC_GRUNT_COUNT >= 4) && (.defined(GR_NEXT) = 0)
         .assert QC_GRUNT >= 4*QC_ENTITY_STRIDE, error, "Grunt unroll step underflows"
         ldx     #(QC_GRUNT_DROP - 4*QC_ENTITY_STRIDE)
         sec
@@ -681,6 +818,66 @@ GruntClearOfActors:
 @ClearY:
         sec
         rts
+  .elseif .defined(GR_BIN_MASK)
+        .include "quake/GruntActorBins.i"
+  .elseif .defined(GR_NEXT)
+        ; 2x X/Y ping-pong walk with C=0 invariant (cpy/cpx < QC_GRUNT_DROP leaves C=0).
+        ldx     #QC_GRUNT
+        clc
+@Check:
+        lda     a:qce+QC_FIELD_ORIGIN,x
+        sbc     z:gr_dp_box_x
+        cmp     #(32*16-1)
+        bcc     @HitX
+@NextX:
+        ldy     a:qce+GR_NEXT,x
+        cpy     #QC_GRUNT_DROP
+        bcs     @Done
+@CheckY:
+        lda     a:qce+QC_FIELD_ORIGIN,y
+        sbc     z:gr_dp_box_x
+        cmp     #(32*16-1)
+        bcc     @HitY
+@NextY:
+        ldx     a:qce+GR_NEXT,y
+        cpx     #QC_GRUNT_DROP
+        bcc     @Check
+@Done:
+        rts
+@HitX:
+        lda     a:qce+QC_FIELD_SOLID,x
+        beq     @NextX
+        cpx     z:gr_dp_self
+        beq     @NextX
+        lda     a:qce+QC_FIELD_ORIGIN+2,x
+        sec
+        sbc     z:gr_dp_box_y
+        cmp     #(32*16-1)
+        bcs     @NextX
+        lda     a:qce+QC_FIELD_ORIGIN+4,x
+        sec
+        sbc     z:gr_dp_box_z
+        cmp     #(64*16-1)
+        bcs     @NextX
+        clc
+        rts
+@HitY:
+        lda     a:qce+QC_FIELD_SOLID,y
+        beq     @NextY
+        cpy     z:gr_dp_self
+        beq     @NextY
+        lda     a:qce+QC_FIELD_ORIGIN+2,y
+        sec
+        sbc     z:gr_dp_box_y
+        cmp     #(32*16-1)
+        bcs     @NextY
+        lda     a:qce+QC_FIELD_ORIGIN+4,y
+        sec
+        sbc     z:gr_dp_box_z
+        cmp     #(64*16-1)
+        bcs     @NextY
+        clc
+        rts
   .else
         ldx     #QC_GRUNT
 @Check:
@@ -759,7 +956,68 @@ GruntClearOfActors:
 .endif
 ; Check the stock center and footprint corners against the point BSP.
 ; All corners must find ground within 18 units below the center's support.
+.ifdef QC_SCRAG_FIRST
+; SV_movestep tries the enemy-relative altitude first. If the hull or
+; another actor blocks the move, sweep again horizontally at the old Z.
+ScragSweep:
+        sta     a:gr_move_target+4
+        ldx     a:qce+QC_FIELD_ENEMY,y
+        beq     @Try
+        lda     a:qce+QC_FIELD_ORIGIN+4,y
+        sec
+        sbc     a:qce+QC_FIELD_ORIGIN+4,x
+        bmi     @Rise
+        cmp     #30*8
+        bcc     @Rise
+        cmp     #40*8+1
+        bcc     @Try
+        lda     a:gr_move_base+4
+        sbc     #8*16
+        bra     @Target
+@Rise:  lda     a:gr_move_base+4
+        clc
+        adc     #8*16
+@Target:
+        sta     a:gr_move_target+4
+@Try:   ldx     #4
+@Axis:  lda     a:gr_move_base,x
+        sta     a:w_from,x
+        lda     a:gr_move_target,x
+        sta     a:w_to,x
+        dex
+        dex
+        bpl     @Axis
+        jsr     WalkTrace
+        bcs     @Retry
+        jsr     GruntClearOfPlayer
+        bcc     @Retry
+        jsr     GruntMoveQ3
+        jsr     GruntClearOfActors
+        bcc     @Retry
+        lda     a:gr_turn_only
+        bne     @Done
+        jsr     GruntCommitMove
+@Done:  sec
+        rts
+@Retry: lda     a:gr_move_base+4
+        cmp     a:gr_move_target+4
+        bne     @Target
+        inc     a:grunt_blocked_moves
+        clc
+        rts
+GruntMoveQ3:
+.else
 GruntCheckBottom:
+.endif
+.ifdef PLAYABLE_E1M2_FOOTING_BYTES
+        .repeat 3, I
+        lda     a:gr_move_target+2*I
+        inc
+        cmp     #$8000
+        ror
+        sta     a:gr_move_q3+2*I
+        .endrepeat
+.else
         ldx     #4
 @Convert:
         lda     a:gr_move_target,x
@@ -770,6 +1028,12 @@ GruntCheckBottom:
         dex
         dex
         bpl     @Convert
+.endif
+.ifdef QC_SCRAG_FIRST
+        rts
+GruntCheckBottom:
+        jsr     GruntMoveQ3
+.endif
         lda     a:gr_move_q3+4
         sec
         sbc     #24*8
@@ -779,6 +1043,34 @@ GruntCheckBottom:
         jsl     ShotSupportCertificate
         bcc     @Foot
         rts
+.elseif .defined(PLAYABLE_E1M2_FOOTING_BYTES)
+        sta     a:w_from+4
+        lda     a:gr_move_q3
+        sta     a:w_from
+        lda     a:gr_move_q3+2
+        sta     a:w_from+2
+        ldy     a:qcg+QC_GLOBAL_SELF
+        lda     #128
+  .ifdef QC_WIDE_FIRST
+        cpy     #QC_WIDE_FIRST
+        bcc     :+
+        asl
+:
+  .endif
+        jsl     E1M2Footing
+        bcc     @MissFooting
+        rts
+@MissFooting:
+        stz     a:gr_foot_index
+        lda     a:w_from
+        sta     a:w_to
+        lda     a:w_from+2
+        sta     a:w_to+2
+        lda     a:gr_foot_z
+        sec
+        sbc     #36*8
+        sta     a:w_to+4
+        bra     @Trace
 .else
         ldx     #0
         stx     a:gr_foot_index
@@ -786,9 +1078,9 @@ GruntCheckBottom:
 @Foot:
         ldx     a:gr_foot_index
         lda     f:GruntFootOffsets,x
-.ifdef QC_DOG_FIRST
+.ifdef QC_WIDE_FIRST
         ldy     a:qcg+QC_GLOBAL_SELF
-        cpy     #QC_DOG_FIRST
+        cpy     #QC_WIDE_FIRST
         bcc     :+
         asl
 :
@@ -798,8 +1090,8 @@ GruntCheckBottom:
         sta     a:w_from
         sta     a:w_to
         lda     f:GruntFootOffsets+2,x
-.ifdef QC_DOG_FIRST
-        cpy     #QC_DOG_FIRST
+.ifdef QC_WIDE_FIRST
+        cpy     #QC_WIDE_FIRST
         bcc     :+
         asl
 :
@@ -819,7 +1111,16 @@ GruntCheckBottom:
         jsl     ShotCornerSupportCertificate
         bcs     @Next
 :
+.elseif .defined(PLAYABLE_E1M2_FOOTING_Z_SPAN)
+        ; Only corners reach this lookup. A hit within 18 units of
+        ; the feet satisfies the drop limit for any supported center.
+  .ifndef QC_WIDE_FIRST
+        ldy     a:qcg+QC_GLOBAL_SELF
+  .endif
+        jsl     E1M2Corner
+        bcs     @Next
 .endif
+@Trace:
         jsr     ShotHull::WalkTrace
         bcc     @Unsupported
         lda     a:gr_foot_index
@@ -850,12 +1151,25 @@ GruntCheckBottom:
 .if .defined(PLAYABLE_E1M1_CORNER_SUPPORT) .or .defined(PLAYABLE_E1M1_TRACE_LAYOUT)
         .pushseg
         .segment "BSP_CPU_FOOTING_LOOKUP"
+.elseif .defined(PLAYABLE_E1M2_SHOT_STATIC_FIRST)
+        .pushseg
+        .segment "BSP_CPU_SHOT_COMPILED"
 .endif
 GruntFootOffsets:
         .word 0, 0, .loword(-128), .loword(-128), .loword(-128), 128
         .word 128, .loword(-128), 128, 128
-.if .defined(PLAYABLE_E1M1_CORNER_SUPPORT) .or .defined(PLAYABLE_E1M1_TRACE_LAYOUT)
+.if .defined(PLAYABLE_E1M1_CORNER_SUPPORT) .or .defined(PLAYABLE_E1M1_TRACE_LAYOUT) .or .defined(PLAYABLE_E1M2_SHOT_STATIC_FIRST)
         .popseg
+.endif
+
+.ifdef PLAYABLE_E1M1_WALK_FLOOR_BYTES
+        .include "quake/E1M1WalkFloor.s"
+.endif
+.ifdef PLAYABLE_E1M2_FOOTING_BYTES
+        .include "quake/E1M2Footing.s"
+.endif
+.ifdef PLAYABLE_E1M2_WALK_FLOOR_BYTES
+        .include "quake/E1M2WalkFloor.s"
 .endif
 
 GruntCommitMove:
@@ -873,15 +1187,24 @@ GruntCommitMove:
 :
 GruntStoreOrigin:
         ldy     a:qcg+QC_GLOBAL_SELF
+.ifdef GR_BIN_MASK
+        lda     a:gr_move_q3
+        eor     a:qce+QC_FIELD_ORIGIN,y
+        and     #(GR_BIN_MASK << 8)
+        beq     :+
+        sta     f:GrBinDirty
+:
+.endif
         .repeat 3, I
         lda     a:gr_move_q3+2*I
+        tax
         sta     a:qce+QC_FIELD_ORIGIN+2*I,y
         clc
         adc     a:qce+QC_FIELD_MINS+2*I,y
         sec
         sbc     #8
         sta     a:qce+QC_FIELD_ABSMIN+2*I,y
-        lda     a:gr_move_q3+2*I
+        txa
         clc
         adc     a:qce+QC_FIELD_MAXS+2*I,y
         clc

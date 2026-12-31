@@ -1,7 +1,24 @@
-; A tagged QBSF occurrence stores its Z at the low stop. Apply the frozen
-; platform height in Q2 before either Full or Flat decodes the packed vertex.
-; Preserve the streamed XY word, cursor, bank and live loop registers.
+; Resolve tagged QBSF corners from the frozen slot before Full or Flat
+; decodes the packed vertex. Preserve the stream cursor, bank and loop.
 BrushResolvePlatformVertex:
+  .ifdef QC_E1M2_MOTION
+        ; Both E1M2 callers pre-filter stationary slots via BRUSH_CURRENT_SLOT_MOVING
+        ; bit 15. Read ORIGIN_Z_Q3 directly first; horizontal-only movers reuse R5
+        ; without recomputing 8*slot + BRUSH_SLOT_TABLE.
+        lm      R0, (BRUSH_CURRENT_SLOT)
+        add     R0
+        add     R0
+        add     R0
+        iwt     R5, #BRUSH_SLOT_TABLE+BRUSH_SLOT_ORIGIN_X_Q3+4
+        with    R5
+        add     R0
+        movew   R0, (R5)
+        .repeat 5
+        asr
+        .endrepeat
+        beq     @HorizontalMoving
+        nop
+  .else
         from    R7
         hib
         iwt     R5, #$00C0              ; IBT would sign-extend the tag to $FFC0.
@@ -25,6 +42,7 @@ BrushResolvePlatformVertex:
         lm      R0, (GSU_PLATFORM_HEIGHTS)
         lob
 @Height:
+  .endif
         move    R2, R0
         from    R7
         hib
@@ -53,9 +71,11 @@ BrushResolvePlatformVertex:
         swap
         to      R7
         or      R5
+  .ifndef QC_E1M2_MOTION
 @Done:  ret
         nop
-  .ifdef QC_SECRET_DOOR_COUNT
+  .endif
+  .if .defined(QC_SECRET_DOOR_COUNT) || .defined(QC_E1M2_MOTION)
 @Horizontal:
         lm      R0, (BRUSH_CURRENT_SLOT)
         add     R0
@@ -72,6 +92,21 @@ BrushResolvePlatformVertex:
         or      R3
         beq     @HorizontalZeroOrigin
         nop
+  .ifdef QC_E1M2_MOTION
+        bra     @HorizontalApply
+        nop
+@HorizontalMoving:
+        with    R5
+        sub     #4                      ; R5 -> ORIGIN_X_Q3.
+        movew   R3, (R5)
+        inc     R5
+        inc     R5                      ; R5 -> ORIGIN_Y_Q3.
+        movew   R0, (R5)
+        or      R3
+        beq     @HorizontalZeroOrigin
+        nop
+@HorizontalApply:
+  .endif
         from    R7
         hib
         to      R2

@@ -47,9 +47,8 @@ Row:
 ; rows to a neutral ramp. Technique 2 ignores this RAM.
 SyncTextureColormap:
         RW_assume a16i16
-        ; The final-index cache is valid only when both texture and lightmap
-        ; output are requested. Publish this once while the GSU is idle so the
-        ; established per-face gate remains unchanged in cost.
+        ; The GSU also uses this technique-4 flag to select textured sky,
+        ; sprites and brush samples when composed surfaces are compiled out.
         lda     render_camera+10
         and     #$00FF
         cmp     #BSP_TECHNIQUE_TEXTURED_LIGHTMAP
@@ -82,7 +81,7 @@ SyncTextureColormapDispatch:
         beq     @ReloadTechnique
   .if BSP_RENDER_SCALE = 2
     .ifdef PLAYABLE_E1M1_SHADED_PROJECTOR
-      .if PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID
+      .if (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID)
         stz     texture_phase_overlay_valid
         jsr     SyncTextureDivideQ12Mirror
       .else
@@ -122,7 +121,7 @@ SyncFlatMonotoneOverlay:
     .endif
         BSP_STATIC_COPY __GSU_FLAT_MONOTONE_CODE_RUN__, BSP_CPU_CODE_ADDRESS(__GSU_FLAT_MONOTONE_CODE_LOAD__), __GSU_FLAT_MONOTONE_CODE_SIZE__
     .ifdef PLAYABLE_E1M1_SHADED_PROJECTOR
-      .if PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID
+      .if (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID)
         jsl     StageWorldScreenBuildCode
       .endif
     .endif

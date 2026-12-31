@@ -3,6 +3,7 @@
 namespace quake_bsp_reference {
 namespace {
 constexpr int kHubTeleportCooldown = 45;
+constexpr char kSecretSound[] = "misc/secret.wav";
 
 int hub_integer(const Json& value, int low, int high)
 {
@@ -45,6 +46,7 @@ void GameplaySession::Impl::hub_init()
         liquid_ceiling = liquid.at("ceilingQ4");
     }
     const bool start = assets().map == "start";
+    const bool castle = assets().map == "e1m2";
     std::string_view destination;
     if (start)
         destination = "e1m1";
@@ -168,11 +170,12 @@ void GameplaySession::Impl::hub_init()
             throw std::runtime_error("unexpected episode skill trigger");
         if (hub.at("teleports") != Json::array())
         {
-            if (assets().map != "e1m1")
-                throw std::runtime_error("unexpected episode teleport");
-            parse(hub.at("teleports"), hub_teleporters, 1);
-            hub_arrival_cooldown_tick = gw(kHubTeleportCooldown -
-                hub_integer(hub.at("teleportArrivalDelayQ6"), 1, kHubTeleportCooldown - 1));
+            if ((!castle && assets().map != "e1m1") || hub.at("teleports").size() != (castle ? 3u : 1u))
+                throw std::runtime_error("unexpected episode teleport roster");
+            parse(hub.at("teleports"), hub_teleporters, castle ? 3 : 1);
+            if (!castle)
+                hub_arrival_cooldown_tick = gw(kHubTeleportCooldown -
+                    hub_integer(hub.at("teleportArrivalDelayQ6"), 1, kHubTeleportCooldown - 1));
         }
     }
     if (hub.contains("hints"))
@@ -180,12 +183,14 @@ void GameplaySession::Impl::hub_init()
         const auto& hints = hub.at("hints");
         const auto& triggers = hints.at("triggers");
         const auto& removers = hints.at("removers");
-        if (assets().map != "e1m1" || triggers.size() != 3 || removers.size() != 2)
-            throw std::runtime_error("invalid E1M1 hint roster");
+        if (castle ? triggers.size() != 1 || !removers.empty()
+                   : assets().map != "e1m1" || triggers.size() != 3 || removers.size() != 2)
+            throw std::runtime_error("invalid episode hint roster");
         parse(triggers, hub_warning_triggers, 3);
-        parse(removers, hub_hint_removers, 2);
+        if (!removers.empty())
+            parse(removers, hub_hint_removers, 2);
         hub_warning_duration = gw(hub_integer(hints.at("durationQ6"), 1, 32767));
-        hub_warning_repeat = gw(hub_integer(hints.at("cooldownQ6"), 1, 32767));
+        hub_warning_repeat = gw(hub_integer(hints.at("cooldownQ6"), 1, castle ? 65535 : 32767));
         hub_warning_cooldowns.resize(triggers.size());
         for (std::size_t i = 0; i < triggers.size(); ++i)
         {
@@ -212,9 +217,9 @@ void GameplaySession::Impl::hub_init()
     if (hub.contains("secrets"))
     {
         const auto& descriptor = hub.at("secrets");
-        if (assets().map != "e1m1" || descriptor.at("triggers").size() != 6 ||
-            descriptor.at("sound") != "misc/secret.wav" || hub_messages.empty())
-            throw std::runtime_error("invalid E1M1 secret roster");
+        if ((!castle && assets().map != "e1m1") || descriptor.at("triggers").size() != (castle ? 3u : 6u) ||
+            descriptor.at("sound") != kSecretSound || hub_messages.empty())
+            throw std::runtime_error("invalid episode secret roster");
         parse(descriptor.at("triggers"), secrets, 6);
         hub_messages.push_back(descriptor.at("message").get<std::string>());
         secret_gate = gw(hub_messages.size());
@@ -222,6 +227,9 @@ void GameplaySession::Impl::hub_init()
             hub_messages.push_back(hub.at("secretDoorHint").get<std::string>());
         if (hub.contains("ordinaryDoorHint"))
             hub_messages.push_back(hub.at("ordinaryDoorHint").get<std::string>());
+        if (hub.contains("doorMessages"))
+            for (const auto& text : hub.at("doorMessages"))
+                hub_messages.push_back(text.get<std::string>());
     }
     parse(hub.at("exits"), hub_exits, start ? 4 : 1);
     std::set<unsigned> skills;
@@ -305,6 +313,11 @@ bool GameplaySession::Impl::intermission_service()
         return false;
     if (gameplay_menu() || gameplay_release())
         return intermission_phase != 0;
+    // Stock tape playback can spend extra video frames rendering a single
+    // service. The exit lockout follows consumed input time in that mode.
+    const auto lockout_clock = [this] {
+        return input_clock.tape_samples ? gw(unsigned(last) * input_vblanks) : video;
+    };
     if (intermission_phase != 2)
     {
         if (++intermission_subseconds == simulation_hz)
@@ -341,14 +354,14 @@ bool GameplaySession::Impl::intermission_service()
         walk.velocity_z = 0;
         publish_walk();
         // The cartridge reads its clock after the one-time MSU panel load.
-        const auto armed_video = video;
+        const auto armed_video = lockout_clock();
         checkpoint("intermission.arm");
         intermission_video = armed_video;
         return true;
     }
     if (intermission_wait)
     {
-        const auto sampled_video = video;
+        const auto sampled_video = lockout_clock();
         checkpoint("intermission.clock");
         const auto elapsed = gw(sampled_video - intermission_video);
         intermission_wait = elapsed < 120 ? gw(120 - elapsed) : 0;
@@ -361,7 +374,8 @@ bool GameplaySession::Impl::intermission_service()
     if (!constant("QC_TERMINAL_EPISODE_EXIT") && (gameplay_buttons() & 0x30))
     {
         pending_map = hub_exits.at(0).target;
-        campaign_exit = assets().map == "e1m1" && pending_map == "e1m2";
+        campaign_exit = (assets().map == "e1m1" && pending_map == "e1m2") ||
+                        (assets().map == "e1m2" && pending_map == "e1m3");
         switch_pending = true;
     }
     else
@@ -413,6 +427,21 @@ void GameplaySession::Impl::hub_tick()
     if (hub_teleport_cooldown)
     {
         --hub_teleport_cooldown;
+        if (reference_visuals && collect_sound && assets().map == "e1m2" &&
+            hub_teleport_cooldown == kHubTeleportCooldown - 13)
+        {
+            // Vary the two existing samples without advancing the simulation RNG.
+            for (int end = 0; end < 2; ++end)
+            {
+                auto point = end ? teleport_arrival_eye : teleport_departure_eye;
+                for (auto& coordinate : point)
+                    coordinate = gs(game_asr(coordinate, 1));
+                point[2] = gs(point[2] - 22 * 8);
+                const auto cue = 1 + (2 * hub_teleports + end) % 5;
+                play_sound("misc/r_tele" + std::to_string(cue) + ".wav", gw(0x5820 + end),
+                           2, 255, 64, sound_position_q3(point));
+            }
+        }
         if (constant("QC_TELEFRAG_KILLED") && hub_teleport_cooldown > hub_arrival_cooldown_tick)
             teleport_death_touch();
         if (hub_arrival_cooldown_tick && hub_teleport_cooldown == hub_arrival_cooldown_tick)
@@ -456,6 +485,7 @@ void GameplaySession::Impl::hub_tick()
             hub_warning_gate = secret_gate;
             ++hub_warning_events;
             ++sounds;
+            play_sound(kSecretSound, 512, 2);
         }
     }
     for (std::size_t i = 0; i < hub_warning_triggers.size(); ++i)
@@ -484,11 +514,19 @@ void GameplaySession::Impl::hub_tick()
                 // The NMI publishes this whole pose; no old-heading movement
                 // may overwrite it while foreground catch-up is still pending.
                 teleport_departure_eye = point;
+                teleport_arrival_eye = trigger.destination;
+                if (assets().map == "e1m2")
+                    teleport_arrival_eye[1] = gs(teleport_arrival_eye[1] + (trigger.value == 64 ? 32 : -32) * 16);
+                else
+                    teleport_arrival_eye[0] = gs(teleport_arrival_eye[0] + 32 * 16);
                 walk.pending = false;
                 walk.pending_xyz = trigger.destination;
                 pending_yaw = trigger.value;
-                // Stock teleport_touch launches the player along t6's due-east mangle.
-                walk.velocity_xy = {static_cast<std::int16_t>(hub_skills.empty() ? 300 * 16 / 20 : 0), 0};
+                constexpr int speed = 300 * 16 / 20;
+                if (assets().map == "e1m2")
+                    walk.velocity_xy = {0, gs(trigger.value == 64 ? speed : -speed)};
+                else
+                    walk.velocity_xy = {gs(hub_skills.empty() ? speed : 0), 0};
                 walk.velocity_z = 0;
                 walk.grounded = 0;
                 walk.support_valid = false;
@@ -516,6 +554,7 @@ void GameplaySession::Impl::hub_tick()
                 return;
             }
             pending_map = trigger.target;
+            campaign_exit = assets().map == "e1m2" && pending_map == "e1m3";
             switch_pending = true;
             return;
         }

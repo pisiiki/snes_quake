@@ -12,24 +12,33 @@ PickupPaletteSources:
         PICKUP_BASE_PALETTES
         PICKUP_BASE_PALETTES
 
-; Prepare the peak at the accepted touch, including the newly granted artifact.
+; Prepare the peak at the accepted touch, including the newly granted artifact
+; and any damage/muzzle flash armed during the same simulation step.
 PickupPalettePeak:
         RW_assume a16i16
-        lda     f:weapon_obj_tint_effect
-        and     #$1c
-        cmp     #WEAPON_OBJ_DAMAGE_TINT
-        beq     @Scene
-        cmp     #WEAPON_OBJ_SHOT_TINT
-        beq     @Scene
+        lda     f:grunt_damage_flash_wram
+        and     #$00ff
+        beq     @CheckShot
+        lda     #WEAPON_OBJ_DAMAGE_TINT
+        bra     @Scene
+@CheckShot:
+        lda     f:shotgun_flash
+        and     #$00ff
+        beq     @CheckPowerup
+        lda     #WEAPON_OBJ_SHOT_TINT
+        bra     @Scene
+@CheckPowerup:
         lda     f:QuakeCItemsHigh
         bit     #QC_POWERUP_0_ITEM_HIGH
         beq     :+
         lda     #WEAPON_OBJ_QUAD_TINT
         bra     @Scene
+.if QC_POWERUP_COUNT > 1
 :       bit     #QC_POWERUP_1_ITEM_HIGH
         beq     :+
         lda     #WEAPON_OBJ_SUIT_TINT
         bra     @Scene
+.endif
 :       lda     #0
 @Scene: ora     f:presented_palette_mode
         and     #$1f
@@ -194,11 +203,13 @@ PickupWaterPaletteKey:
         pla
         ora     #$4000
         rts
+.if QC_POWERUP_COUNT > 1
 :       bit     #QC_POWERUP_1_ITEM_HIGH
         beq     :+
         pla
         ora     #$8000
         rts
+.endif
 :       pla
 @Done:  rts
 

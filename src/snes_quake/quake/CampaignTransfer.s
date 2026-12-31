@@ -1,6 +1,6 @@
 ; The checked warm header is live only from the quiescent module switch through
 ; BootVector. Keep stock map-change parameters outside both modules' edict RAM.
-.if PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID || PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID
+.if .defined(QC_CAMPAIGN_ITEMS) || (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID)
 CampaignPacket = PLAYABLE_HANDOFF+12
 CampaignSignature = $4349
 CampaignFields:
@@ -13,11 +13,11 @@ CampaignAxeWord = CampaignItemsHighWord+2
 CampaignBytes = CampaignAxeWord+2
 .endif
 
-.if PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID
+.if PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID || PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID
 CampaignRequestMap:
         RW_assume a16i16
         jsl     PlayableRequestMapLong
-        lda     #2                      ; Explicit intermission action.
+        lda     #2                      ; Authored campaign exit.
         sta     f:playable_switch_pending
         rtl
 

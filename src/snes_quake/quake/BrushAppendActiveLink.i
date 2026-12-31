@@ -1,8 +1,12 @@
 ; Append active brush fragment link(s) to the per-leaf linked list.
 .if .defined(PLAYABLE_MAP_ID) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_E1M1_X3_WORLD_CLIP))
+  .ifdef BRUSH_SHARED_LINK_CACHE
+BrushAppendActiveLink:
+  .else
         .align  GSU_CACHE_LINE_BYTES, $01
 BrushAppendActiveLink:
         cache
+  .endif
         lm      R12, (BRUSH_CURRENT_FRAGMENT_COUNT)
         moves   R12, R12
         beq     BrushAppendActiveLinkDone

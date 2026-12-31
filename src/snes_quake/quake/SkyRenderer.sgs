@@ -269,10 +269,48 @@ SKY_STEP_RETURN              = SKY_STATE + $92
 SKY_FOCAL_PITCH_COS          = SKY_STATE + $94
 SKY_FOCAL_PITCH_SIN          = SKY_STATE + $96
 SKY_ROW_SCAN_END             = SKY_STATE + $98
-SKY_STATE_END                = SKY_STATE + $9A
+SKY_C_NX0_LO                 = SKY_STATE + $9A
+SKY_C_NX0_HI                 = SKY_STATE + $9C
+SKY_C_NY0_LO                 = SKY_STATE + $9E
+SKY_C_NY0_HI                 = SKY_STATE + $A0
+SKY_C_64_YS                  = SKY_STATE + $A2
+SKY_C_64_YC                  = SKY_STATE + $A4
+SKY_C_PS_YC                  = SKY_STATE + $A6
+SKY_C_PS_YS                  = SKY_STATE + $A8
+SKY_C_FOCAL_PS               = SKY_STATE + $AA
+SKY_RUN_PTR                  = SKY_STATE + $AC
+SKY_EP_END                   = SKY_STATE + $AE
+SKY_CHUNK_END                = SKY_STATE + $B0
+SKY_CUR_PTR                  = SKY_STATE + $B2
+SKY_FLUSH_RETURN             = SKY_STATE + $B4
+SKY_BATCH_RETURN             = SKY_STATE + $B6
+SKY_STAGE_RETURN             = SKY_STATE + $B8
+SKY_SCAN_RESUMING            = SKY_STATE + $BA
+SKY_SAVED_SCAN_Y             = SKY_STATE + $BC
+SKY_SAVED_MAPPED_Y           = SKY_STATE + $BE
+SKY_RUN_CURSOR               = SKY_STATE + $C0
+SKY_SAVED_ROW_BASE           = SKY_STATE + $C2
+SKY_STATE_END                = SKY_STATE + $C4
 .if BSP_RENDER_SCALE = 2
 .include "quake/SkyExactState.i"
 .endif
+SKY_BATCH_BASE               = $7C00
+.if BSP_RENDER_SCALE = 2
+.assert SF_STATE_END <= SKY_BATCH_BASE, error, "Exact sky scratch overlaps sky batch buffer"
+.else
+.assert SKY_STATE_END <= SKY_BATCH_BASE, error, "Sky state overlaps sky batch buffer"
+.endif
+SKY_RUN_BUF                  = SKY_BATCH_BASE          ; 128 runs * 4 B = 512 B ($7C00..$7DFF)
+SKY_RUN_BUF_END              = SKY_RUN_BUF + 128 * 4
+SKY_EP_BUF                   = SKY_RUN_BUF_END         ; 72 endpoints * 16 B = 1152 B ($7E00..$827F)
+SKY_EP_BUF_END               = SKY_EP_BUF + 72 * 16
+SKY_CHUNK_BUF                = SKY_EP_BUF_END          ; 64 chunks * 6 B = 384 B ($8280..$83FF)
+SKY_CHUNK_BUF_END            = SKY_CHUNK_BUF + 64 * 6
+.assert SKY_CHUNK_BUF_END <= GSU_SIN_OFFSET, error, "Sky batch buffers overlap trigonometry tables"
+SKY_MAX_RUN_CHUNKS           = (BSP_VIEW_WIDTH + BSP_SKY_SPAN_MAXIMUM - 1) / BSP_SKY_SPAN_MAXIMUM
+SKY_MAX_RUN_EPS              = SKY_MAX_RUN_CHUNKS + 1
+SKY_EP_FLUSH_LIMIT           = SKY_EP_BUF_END - SKY_MAX_RUN_EPS * 16
+SKY_CHUNK_FLUSH_LIMIT        = SKY_CHUNK_BUF_END - SKY_MAX_RUN_CHUNKS * 6
 
 .assert SKY_STATE_END <= GSU_SIN_OFFSET, error, "Sky compositor scratch reaches live trigonometry tables"
 .assert BSP_VIEW_HEIGHT <= GSU_SKY_ROW_BOUNDS_ROWS, error, "Sky row bounds do not cover this viewport"
@@ -495,30 +533,17 @@ SkyCompositor:
         GSU_ABSOLUTE_GOTO SkyScanFlushBeforeBlocks
         .assert * - SkyCompositor = 4, error, "Sky initial drain hook moved compositor setup"
 .if BSP_RENDER_SCALE = 3
-        ; Focal products are assembled for every possible quantized pitch.
-        ; Select once, then use the same two forward terms for every sky ray.
-        iwt     R8, #.loword(SkyFocalNormal)
-        move    R0, #BSP_GSU_ROM2_BANK
-        romb
-        .repeat 2, axis
-          .if axis = 0
-            lm  R0, (PITCH_COS)
-          .else
-            lm  R0, (PITCH_SIN)
-          .endif
-          iwt   R1, #64
-          add   R1
-          add   R0
-          move  R4, R8
-          with  R4
-          add   R0
-          GSU_SET_ROM_BUFFER_ADDRESS R4
-          getb
-          inc   R4
-          GSU_SET_ROM_BUFFER_ADDRESS R4
-          getbh
-          sm    (SKY_FOCAL_PITCH_COS+axis*2), R0
-        .endrepeat
+        ; Quantized pitch cos/sin lie in [-64, +64]; (x << 8) >> 1 computes x * 128 exactly.
+        lm      R0, (PITCH_COS)
+        lob
+        swap
+        asr
+        sm      (SKY_FOCAL_PITCH_COS), R0
+        lm      R0, (PITCH_SIN)
+        lob
+        swap
+        asr
+        sm      (SKY_FOCAL_PITCH_SIN), R0
 .endif
 
 .if BSP_RENDER_SCALE = 2
@@ -553,56 +578,96 @@ SkyCompositor:
         move    R0, #0
         moveb   R0, (R10)
         sm      (SKY_SCAN_Y), R0
+        iwt     R0, #SKY_RUN_BUF
+        sm      (SKY_RUN_PTR), R0
+        move    R0, #0
+        sm      (SKY_SCAN_RESUMING), R0
+        jal     SkyPrecomputeFrameConstants
+        nop
 
-@RowLoop:
+; ============================================================================
+; Window 0: Cached sky row scan & run collection (<= 512 B)
+; ============================================================================
+SkyScanWindowStart:
+        cache
+        lm      R0, (SKY_SCAN_RESUMING)
+        moves   R0, R0
+        beq     SkyScanRowLoop
+        nop
+        move    R0, #0
+        sm      (SKY_SCAN_RESUMING), R0
+        GSU_ABSOLUTE_GOTO SkyScanPixelEntry
+
+SkyScanRowLoop:
         lm      R0, (SKY_SCAN_Y)
+        move    R2, R0
         iwt     R10, #GSU_TEXTURE_COORD_MAP_OFFSET
         with    R10
         add     R0
-        moveb   R0, (R10)
-        sm      (SKY_MAPPED_Y), R0
-        ; R8 is idle after focal setup. Keep X live until a marker run needs
-        ; the memory-backed ABI; the opaque reject loop makes no calls.
-@RowBoundsDispatch:
-        GSU_ABSOLUTE_GOTO SkyScanRowBounds
+        moveb   R2, (R10)
+        sm      (SKY_MAPPED_Y), R2
+        ; Read conservative row bounds [min_x, max_x].
+        add     R0
+        iwt     R4, #GSU_SKY_ROW_BOUNDS_OFFSET
+        with    R4
+        add     R0
+        move    R8, #0
+        moveb   R8, (R4)
+        inc     R4
+        move    R9, #0
+        moveb   R9, (R4)
+        inc     R9
+        with    R8
+        cmp     R9
+        bcc     @RowNonempty
+        nop
+        GSU_ABSOLUTE_GOTO SkyScanRowDone
+@RowNonempty:
+        ; Derive OBJ tile row byte base R3 from mapped Y.
+        move    R3, R2
+        iwt     R1, #$FFF8
+        with    R3
+        and     R1
+        with    R3
+        swap
+        with    R3
+        lsr
+        move    R0, R2
+        and     #7
+        add     R0
+        with    R3
+        add     R0
 
-@ScanPixel:
+SkyScanPixelEntry:
   .if BSP_SKY_BLOCK_CONSTRAINTS
         ; Keep admission resident: ordinary scalar pixels never enter cold
-        ; code. X+7 must be below the conservative exclusive end, including
-        ; the final partial X3 tile and any unaligned run continuation.
+        ; code. X+7 must be below the conservative exclusive end.
         move    R0, R8
         and     #7
-        bne     @ScanScalar
+        bne     SkyScanScalarEntry
         nop
         move    R0, R8
         add     #7
         cmp     R9
-        bcs     @ScanScalar
+        bcs     SkyScanScalarEntry
         nop
         GSU_ABSOLUTE_GOTO SkyScanBlockReject
   .endif
-@ScanScalar:
-:
+SkyScanScalarEntry:
         move    R0, R8
-        ; R9 is this row's conservative exclusive end, restored after a run.
-        move    R1, R9
+        cmp     R9
+        bcc     @ScanPixelPresent
         nop
-        cmp     R1
-        bne     @ScanPixelPresent
-        nop
-        GSU_ABSOLUTE_GOTO @RowDone
+        GSU_ABSOLUTE_GOTO SkyScanRowDone
 @ScanPixelPresent:
         move    R1, R0
         iwt     R10, #GSU_TEXTURE_COORD_MAP_OFFSET
         with    R10
         add     R1
-        moveb   R1, (R10)
+        movew   R1, (R10)
         lm      R2, (SKY_MAPPED_Y)
         rpix
         move    R7, R0
-        ; Most opaque samples are below every reserved marker. Reject them
-        ; before the exact identity chain while retaining R7 for sky runs.
         iwt     R1, #BSP_SKY_SCAN_MARKER_MINIMUM
         cmp     R1
         bcc     @ScanNextPixel
@@ -629,27 +694,14 @@ SkyCompositor:
         nop
 @ScanNextPixel:
         inc     R8
-        ; The taken absolute jump has already put ScanPixel in R15, so CACHE
-        ; anchors the whole no-call scan without changing the compare flags.
-        GSU_ABSOLUTE_GOTO @ScanPixel, shared_delay
-        cache
-@ScanResume:
-        ; SkyProcessRun may clobber R8. Only run completion enters here; its
-        ; memory X is the first pixel not included in the completed run.
-        GSU_ABSOLUTE_GOTO SkyScanResumeBounds
-.assert * - @ScanNextPixel = 9, error, "Sky scan continuation moved its marker entry"
+        GSU_ABSOLUTE_GOTO SkyScanPixelEntry
 
 @MarkerFound:
         lm      R0, (GSU_SKY_FLAGS_OFFSET)
         or      #BSP_SKY_FLAG_PRESENTED
         sm      (GSU_SKY_FLAGS_OFFSET), R0
-        sm      (SKY_RUN_MARKER), R7
-@MarkerScanX:
-        move    R0, R8
-        .res 4 - (* - @MarkerScanX), $01
-        sm      (SKY_RUN_START), R0
-        inc     R0
-        sm      (SKY_SCAN_X), R0
+        move    R5, R8                  ; R5 = run_start
+        inc     R8                      ; R8 = next scan X
         iwt     R1, #BSP_SKY_TOKEN_END
         with    R7
         cmp     R1
@@ -662,16 +714,16 @@ SkyCompositor:
         nop
 
 @ExtendRun:
-        lm      R0, (SKY_SCAN_X)
+        move    R0, R8
         iwt     R1, #BSP_VIEW_WIDTH
         cmp     R1
-        beq     @RunAtRightEdge
+        beq     @RunComplete
         nop
         move    R1, R0
         iwt     R10, #GSU_TEXTURE_COORD_MAP_OFFSET
         with    R10
         add     R1
-        moveb   R1, (R10)
+        movew   R1, (R10)
         lm      R2, (SKY_MAPPED_Y)
         rpix
         iwt     R1, #BSP_SKY_TOKEN_BODY
@@ -682,34 +734,38 @@ SkyCompositor:
         cmp     R1
         bne     @RunComplete
         nop
-        lm      R0, (SKY_SCAN_X)
-        inc     R0
-        sm      (SKY_SCAN_X), R0
-        GSU_ABSOLUTE_GOTO @RunComplete
+        inc     R8
+        bra     @RunComplete
+        nop
 @RunBody:
-        lm      R0, (SKY_SCAN_X)
-        inc     R0
-        sm      (SKY_SCAN_X), R0
+        inc     R8
         GSU_ABSOLUTE_GOTO @ExtendRun
 
-@RunAtRightEdge:
-        move    R0, #BSP_VIEW_WIDTH-1
-        sm      (SKY_RUN_END), R0
-        jal     SkyProcessRun
-        nop
-        bra     @RowDone
-        nop
-
 @RunComplete:
-        lm      R0, (SKY_SCAN_X)
+        lm      R10, (SKY_RUN_PTR)
+        lm      R0, (SKY_SCAN_Y)
+        moveb   (R10), R0               ; y
+        inc     R10
+        moveb   (R10), R5               ; run_start
+        inc     R10
+        move    R0, R8
         dec     R0
-        sm      (SKY_RUN_END), R0
-        jal     SkyProcessRun
+        moveb   (R10), R0               ; run_end
+        inc     R10
+        inc     R10                     ; pad byte
+        sm      (SKY_RUN_PTR), R10
+        iwt     R1, #SKY_RUN_BUF_END
+        move    R0, R10
+        cmp     R1
+        bcs     @FlushRunsMid
         nop
-        GSU_ABSOLUTE_GOTO @ScanResume
+        GSU_ABSOLUTE_GOTO SkyScanPixelEntry
+@FlushRunsMid:
+        sm      (SKY_SCAN_X), R8
+        sm      (SKY_ROW_SCAN_END), R9
+        GSU_ABSOLUTE_GOTO SkyFlushRunsAndResume
 
-@RowDone:
-:
+SkyScanRowDone:
         lm      R0, (SKY_SCAN_Y)
         inc     R0
         sm      (SKY_SCAN_Y), R0
@@ -720,35 +776,14 @@ SkyCompositor:
         nop
         beq     @MoreRows
         nop
-        bra     @AllRowsDone
-        nop
+        GSU_ABSOLUTE_GOTO SkyScanAllRowsDone
 @MoreRows:
-        GSU_ABSOLUTE_GOTO @RowLoop
-@AllRowsDone:
-
-        ; Drain the final deferred sky PLOT before returning to alias work or
-        ; the renderer's normal telemetry/STOP tail.
-        move    R1, #0
-        move    R2, #0
-        rpix
-; Cold helpers return to these exact old scan continuations.
-SkyScanPixelEntry = @ScanPixel
-SkyScanScalarEntry = :--
-SkyScanRowDone = :-
-SkyCompositorDone:
-        lm      R8, (GSU_SKY_ROM_RETURN_OFFSET)
-        jmp     R8
-        nop
+        GSU_ABSOLUTE_GOTO SkyScanRowLoop
 
 ; The resident admission gate supplies only complete aligned tiles.
-; R8/R9 retain logical X/exclusive end. Both coordinate maps permute within
-; each eight-pixel tile, never across tiles. Scalar returns bypass the gate.
+; R8/R9 retain logical X/exclusive end. R3 is the OBJ row byte base.
 SkyScanBlockReject:
   .if BSP_SKY_BLOCK_CONSTRAINTS
-        ; All sky owners set CMODE=$11: OBJ tiles are row-major even though
-        ; SCMR selects a128-high screen. SCBR=0,8bpp: tileY*128+tileX*8,
-        ; then the mapped within-tile row*2.
-        ; R3 is this row's physical byte base, restored after every run.
         move    R4, R8
         .repeat 3
           with  R4
@@ -774,7 +809,6 @@ SkyScanBlockReject:
             and     R2
           .endif
         .endrepeat
-        ; Restore bank71 before any sky-state access or scalar RPIX path.
         move    R0, #1
         ramb
         with    R2
@@ -789,524 +823,24 @@ SkyScanBlockReject:
         GSU_ABSOLUTE_GOTO SkyScanPixelEntry
   .endif
 SkyScanBlockRejectEnd:
-.assert SkyScanBlockRejectEnd - (SkyScanPixelEntry & $FFFFF0) <= 512, lderror, "Sky block probe escaped resident scan window"
+.assert SkyScanBlockRejectEnd - (SkyScanWindowStart & $FFFFF0) <= 512, lderror, "Sky scan window exceeds 512B cache"
 
-; Build the exact common-denominator-64 ray. Inputs R0/R1 are logical u/v;
-; outputs are three signed 32-bit numerators in scratch.
-SkyBuildRayNumerators:
-        sm      (SKY_RAY_RETURN), R11
-.if BSP_RENDER_SCALE = 3
-        move    R2, R0
-        add     R0
-        add     R2
-        move    R2, R1
-        with    R1
-        add     R1
-        with    R1
-        add     R2
-.endif
-        move    R2, R0
-.if BSP_RENDER_SCALE = 3
-        ; X3's center is 129. MOVE chooses sign-extending IBT for a byte-sized
-        ; immediate, which would turn this positive center into -127.
-        iwt     R3, #BSP_VIEW_CENTER_X * (2 * BSP_RENDER_SCALE - 3)
-.else
-        move    R3, #BSP_VIEW_CENTER_X * (2 * BSP_RENDER_SCALE - 3)
-.endif
-        with    R2
-        sub     R3
-        sm      (SKY_DU), R2
-        move    R2, #BSP_VIEW_CENTER_Y * (2 * BSP_RENDER_SCALE - 3)
-        with    R2
-        sub     R1
-        sm      (SKY_DV), R2
-
-        ; Nx = 64*pc*yc - 64*du*ys - dv*ps*yc.
-.if BSP_RENDER_SCALE = 3
-        lm      R0, (SKY_FOCAL_PITCH_COS)
-        lm      R6, (YAW_COS)
-        lmult
-.else
-        lm      R0, (PITCH_COS)
-        lm      R6, (YAW_COS)
-        jal     SkyMultiplyScale64
+SkyScanAllRowsDone:
+        jal     SkyFlushRuns
         nop
-.endif
-        sm      (SKY_NX_LO), R4
-        sm      (SKY_NX_HI), R0
-        lm      R0, (SKY_DU)
-        lm      R6, (YAW_SIN)
-        jal     SkyMultiplyScale64
-        nop
-        lm      R1, (SKY_NX_LO)
-        lm      R2, (SKY_NX_HI)
-        with    R1
-        sub     R4
-        with    R2
-        sbc     R0
-        sm      (SKY_NX_LO), R1
-        sm      (SKY_NX_HI), R2
-        lm      R0, (PITCH_SIN)
-        lm      R6, (YAW_COS)
-        lmult
-        move    R0, R4
-        lm      R6, (SKY_DV)
-        lmult
-        lm      R1, (SKY_NX_LO)
-        lm      R2, (SKY_NX_HI)
-        with    R1
-        sub     R4
-        with    R2
-        sbc     R0
-        sm      (SKY_NX_LO), R1
-        sm      (SKY_NX_HI), R2
-
-        ; Ny = 64*pc*ys + 64*du*yc - dv*ps*ys.
-.if BSP_RENDER_SCALE = 3
-        lm      R0, (SKY_FOCAL_PITCH_COS)
-        lm      R6, (YAW_SIN)
-        lmult
-.else
-        lm      R0, (PITCH_COS)
-        lm      R6, (YAW_SIN)
-        jal     SkyMultiplyScale64
-        nop
-.endif
-        sm      (SKY_NY_LO), R4
-        sm      (SKY_NY_HI), R0
-        lm      R0, (SKY_DU)
-        lm      R6, (YAW_COS)
-        jal     SkyMultiplyScale64
-        nop
-        lm      R1, (SKY_NY_LO)
-        lm      R2, (SKY_NY_HI)
-        with    R1
-        add     R4
-        with    R2
-        adc     R0
-        sm      (SKY_NY_LO), R1
-        sm      (SKY_NY_HI), R2
-        lm      R0, (PITCH_SIN)
-        lm      R6, (YAW_SIN)
-        lmult
-        move    R0, R4
-        lm      R6, (SKY_DV)
-        lmult
-        lm      R1, (SKY_NY_LO)
-        lm      R2, (SKY_NY_HI)
-        with    R1
-        sub     R4
-        with    R2
-        sbc     R0
-        sm      (SKY_NY_LO), R1
-        sm      (SKY_NY_HI), R2
-
-        ; Nz = 192*(64*ps + dv*pc). The parenthesized value is signed16.
-        lm      R0, (SKY_DV)
-        lm      R6, (PITCH_COS)
-        lmult
-        move    R1, R4
-        move    R2, R0
-.if BSP_RENDER_SCALE = 3
-        lm      R0, (SKY_FOCAL_PITCH_SIN)
-        move    R6, #1
-        lmult
-.else
-        lm      R0, (PITCH_SIN)
-        move    R6, #1
-        jal     SkyMultiplyScale64
-        nop
-.endif
-        with    R1
-        add     R4
-        with    R2
-        adc     R0
-        move    R0, R1
-        iwt     R6, #192
-        lmult
-        sm      (SKY_NZ_LO), R4
-        sm      (SKY_NZ_HI), R0
-        lm      R11, (SKY_RAY_RETURN)
-        ret
-        nop
-
-SkyMultiplyScale64:
-        lmult
-  .repeat 6
-        with    R4
-        add     R4
-        adc     R0
-  .endrepeat
-        ret
-        nop
-
-; Square unsigned WORK as a base-2^15 value into SQUARE[47:0].
-.include "quake/SkyIntegerMath.sgs"
-
-; Quake full partitions use signed arithmetic floor(delta/32).
-SkyDdaFullFloor:
-  .repeat 5
-        lm      R0, (SKY_WORK_LO)
-        lm      R1, (SKY_WORK_HI)
-        with    R1
-        asr
-        ror
-        sm      (SKY_WORK_LO), R0
-        sm      (SKY_WORK_HI), R1
-  .endrepeat
-        ret
-        nop
-
-; Final partial partitions use signed C truncation toward zero by count-1.
-SkyDdaPartialTrunc0:
-        sm      (SKY_DDA_RETURN), R11
-        lm      R4, (SKY_WORK_LO)
-        lm      R0, (SKY_WORK_HI)
+        ; Drain the final deferred sky PLOT before returning to alias work or
+        ; the renderer's normal telemetry/STOP tail.
         move    R1, #0
-        sm      (SKY_SIGN), R1
-        moves   R0, R0
-        bpl     @DdaMagnitudeReady
-        nop
-        move    R1, #1
-        sm      (SKY_SIGN), R1
-        move    R1, #0
-        with    R1
-        sub     R4
         move    R2, #0
-        with    R2
-        sbc     R0
-        move    R4, R1
-        move    R0, R2
-@DdaMagnitudeReady:
-        sm      (SKY_NUMERATOR_LO), R4
-        sm      (SKY_NUMERATOR_MID), R0
-        move    R1, #0
-        sm      (SKY_NUMERATOR_HI), R1
-.if BSP_RENDER_SCALE = 2
-        sm      (SKY_NUMERATOR_TOP), R1
-.endif
-        lm      R0, (SKY_CHUNK_COUNT)
-        dec     R0
-        sm      (SKY_DENOMINATOR_LO), R0
-        sm      (SKY_DENOMINATOR_HI), R1
-        jal     SkyUnsignedDivide48By32
-        nop
-        lm      R4, (SKY_QUOTIENT_LO)
-        lm      R0, (SKY_QUOTIENT_HI)
-        lm      R1, (SKY_SIGN)
-        moves   R1, R1
-        beq     @DdaStore
-        nop
-        move    R1, #0
-        with    R1
-        sub     R4
-        move    R2, #0
-        with    R2
-        sbc     R0
-        move    R4, R1
-        move    R0, R2
-@DdaStore:
-        sm      (SKY_WORK_LO), R4
-        sm      (SKY_WORK_HI), R0
-        lm      R11, (SKY_DDA_RETURN)
-        ret
+        rpix
+SkyCompositorDone:
+        lm      R8, (GSU_SKY_ROM_RETURN_OFFSET)
+        jmp     R8
         nop
 
-; Select the exact released-Quake DDA rounding rule for WORK. A one-pixel
-; terminal partition has a zero step and never divides by zero.
-SkyPrepareDdaStep:
-        sm      (SKY_STEP_RETURN), R11
-        lm      R0, (SKY_CHUNK_COUNT)
-        dec     R0
-        bne     @DdaHasIntervals
-        nop
-        move    R0, #0
-        sm      (SKY_WORK_LO), R0
-        sm      (SKY_WORK_HI), R0
-        bra     @DdaReady
-        nop
-@DdaHasIntervals:
-        lm      R0, (SKY_CHUNK_FULL)
-        moves   R0, R0
-        beq     @DdaPartial
-        nop
-        jal     SkyDdaFullFloor
-        nop
-        bra     @DdaReady
-        nop
-@DdaPartial:
-        jal     SkyDdaPartialTrunc0
-        nop
-@DdaReady:
-        lm      R11, (SKY_STEP_RETURN)
-        ret
-        nop
+; Batched cached ray/isqrt/quotient/DDA/pixel passes.
+.include "quake/SkyBatch.sgs"
 
-; Split one final marker run into Quake's 32-pixel partitions, project both
-; endpoints, derive the signed DDA, and overwrite only its owned pixels.
-SkyProcessRun:
-        sm      (SKY_RUN_RETURN), R11
-        lm      R0, (SKY_RUN_START)
-        sm      (SKY_CHUNK_X), R0
-        lm      R1, (SKY_RUN_END)
-        with    R1
-        sub     R0
-        inc     R1
-        sm      (SKY_CHUNK_REMAIN), R1
-
-        ; A nonfinal chunk's right endpoint is the next chunk's exact left
-        ; endpoint. DDA/pixel work leaves these projected words intact, so
-        ; project the first left once and reuse the preceding right thereafter.
-        lm      R0, (SKY_CHUNK_X)
-        lm      R1, (SKY_SCAN_Y)
-        jal     SkyProjectEndpoint
-        nop
-
-@ChunkLoop:
-        lm      R0, (SKY_CHUNK_REMAIN)
-        iwt     R1, #BSP_SKY_SPAN_MAXIMUM
-        cmp     R1
-        bcc     @ChunkCountReady
-        nop
-        move    R0, R1
-@ChunkCountReady:
-        sm      (SKY_CHUNK_COUNT), R0
-        lm      R1, (SKY_CHUNK_REMAIN)
-        with    R1
-        sub     R0
-        sm      (SKY_CHUNK_REMAIN), R1
-        lm      R2, (SKY_CHUNK_X)
-        moves   R1, R1
-        beq     @FinalChunk
-        nop
-        move    R3, #1
-        sm      (SKY_CHUNK_FULL), R3
-        with    R2
-        add     R0
-        bra     @ChunkEndpointReady
-        nop
-@FinalChunk:
-        move    R3, #0
-        sm      (SKY_CHUNK_FULL), R3
-        dec     R0
-        with    R2
-        add     R0
-@ChunkEndpointReady:
-        sm      (SKY_CHUNK_ENDPOINT_X), R2
-
-        lm      R0, (SKY_ENDPOINT_S_LO)
-        sm      (SKY_LEFT_S_LO), R0
-        sm      (SKY_DDA_S_LO), R0
-        lm      R0, (SKY_ENDPOINT_S_HI)
-        sm      (SKY_LEFT_S_HI), R0
-        sm      (SKY_DDA_S_HI), R0
-        lm      R0, (SKY_ENDPOINT_T_LO)
-        sm      (SKY_LEFT_T_LO), R0
-        sm      (SKY_DDA_T_LO), R0
-        lm      R0, (SKY_ENDPOINT_T_HI)
-        sm      (SKY_LEFT_T_HI), R0
-        sm      (SKY_DDA_T_HI), R0
-
-        lm      R0, (SKY_CHUNK_ENDPOINT_X)
-        lm      R1, (SKY_SCAN_Y)
-        jal     SkyProjectEndpoint
-        nop
-        lm      R0, (SKY_ENDPOINT_S_LO)
-        sm      (SKY_RIGHT_S_LO), R0
-        lm      R0, (SKY_ENDPOINT_S_HI)
-        sm      (SKY_RIGHT_S_HI), R0
-        lm      R0, (SKY_ENDPOINT_T_LO)
-        sm      (SKY_RIGHT_T_LO), R0
-        lm      R0, (SKY_ENDPOINT_T_HI)
-        sm      (SKY_RIGHT_T_HI), R0
-
-        ; S step = right - left with the partition-specific rounding rule.
-        lm      R0, (SKY_RIGHT_S_LO)
-        lm      R1, (SKY_RIGHT_S_HI)
-        lm      R2, (SKY_LEFT_S_LO)
-        lm      R3, (SKY_LEFT_S_HI)
-        sub     R2
-        with    R1
-        sbc     R3
-        sm      (SKY_WORK_LO), R0
-        sm      (SKY_WORK_HI), R1
-        jal     SkyPrepareDdaStep
-        nop
-        lm      R0, (SKY_WORK_LO)
-        sm      (SKY_STEP_S_LO), R0
-        lm      R0, (SKY_WORK_HI)
-        sm      (SKY_STEP_S_HI), R0
-
-        ; T step follows the same floor/full versus trunc0/final split.
-        lm      R0, (SKY_RIGHT_T_LO)
-        lm      R1, (SKY_RIGHT_T_HI)
-        lm      R2, (SKY_LEFT_T_LO)
-        lm      R3, (SKY_LEFT_T_HI)
-        sub     R2
-        with    R1
-        sbc     R3
-        sm      (SKY_WORK_LO), R0
-        sm      (SKY_WORK_HI), R1
-        jal     SkyPrepareDdaStep
-        nop
-        lm      R0, (SKY_WORK_LO)
-        sm      (SKY_STEP_T_LO), R0
-        lm      R0, (SKY_WORK_HI)
-        sm      (SKY_STEP_T_HI), R0
-
-@ChunkPixelLoop:
-        jal     SkyDrawChunkPixels
-        nop
-        lm      R0, (SKY_CHUNK_REMAIN)
-        moves   R0, R0
-        beq     @RunDone
-        nop
-        GSU_ABSOLUTE_GOTO @ChunkLoop
-@RunDone:
-        lm      R11, (SKY_RUN_RETURN)
-        ret
-        nop
-
-; DDA coordinates and steps stay live for one complete perspective chunk.
-; SKY_STEP_RETURN is dead after SkyPrepareDdaStep, and no endpoint word is
-; touched: the next chunk must still reuse its previous right endpoint.
-SkyDrawChunkPixels:
-        sm      (SKY_STEP_RETURN), R11
-.if BSP_RENDER_SCALE = 2
-        move    R0, #0
-        sm      (SF_CHUNK_EXACT), R0
-        lm      R0, (SKY_CHUNK_X)
-        sm      (SF_CHUNK_START), R0
-SkyReloadChunkPixels:
-.endif
-        lm      R3, (SKY_DDA_S_LO)
-        lm      R4, (SKY_DDA_S_HI)
-        lm      R5, (SKY_DDA_T_LO)
-        lm      R6, (SKY_DDA_T_HI)
-        lm      R7, (SKY_STEP_S_LO)
-        lm      R8, (SKY_STEP_S_HI)
-        lm      R9, (SKY_STEP_T_LO)
-        lm      R10, (SKY_STEP_T_HI)
-        lm      R0, (SKY_CHUNK_X)
-        lm      R12, (SKY_CHUNK_COUNT)
-        iwt     R11, #GSU_TEXTURE_COORD_MAP_OFFSET
-        with    R11
-        add     R0
-        add     R12
-        sm      (SKY_CHUNK_X), R0
-        iwt     R13, #SkyPlotSample
-.if BSP_RENDER_SCALE = 2
-        lm      R0, (SF_CHUNK_EXACT)
-        moves   R0, R0
-        bne     SkyPlotSample
-        nop
-        iwt     R13, #SkyPlotMaybeExactSample
-SkyPlotMaybeExactSample:
-        ; The complete Q3/float/DDA proof bounds either coordinate by71Q16.
-        ; A72-unit closed envelope is conservative at both wrap boundaries.
-        iwt     R1, #72
-        iwt     R2, #144
-        move    R0, R3
-        add     R1
-        cmp     R2
-        bcc     @CheckEnvelope
-        nop
-        move    R0, R5
-        add     R1
-        cmp     R2
-        bcs     SkyPlotSample
-        nop
-@CheckEnvelope:
-        GSU_ABSOLUTE_GOTO SkyCheckColorEnvelope
-.endif
-
-; R3:R4=S, R5:R6=T, R7:R8=dS, R9:R10=dT. Only R0/R1/R2 and the
-; ROM buffer are sampler temporaries. Index zero in the shifted foreground
-; is transparent; the background uses the original unshifted coordinates.
-SkyPlotSample:
-.assert (BSP_SKY_COORD_MASK >> BSP_SKY_COORD_FRACTION_BITS) <= $7F, error, "Sky mask must fit positive IBT"
-        move    R2, #(BSP_SKY_COORD_MASK >> BSP_SKY_COORD_FRACTION_BITS)
-        lm      R1, (SKY_PHASE_HI)
-        to      R0
-        from    R4
-        add     R1
-        and     R2
-        to      R1
-        from    R6
-        add     R1
-        with    R1
-        and     R2
-        with    R1
-        swap
-        with    R1
-        add     R0
-        lm      R0, (SKY_TEXTURE_ADDRESS)
-        with    R1
-        add     R0
-        GSU_SET_ROM_BUFFER_ADDRESS R1
-        to      R0
-        getb
-        moves   R0, R0
-        bne     @SkyColorReady
-        nop
-
-        to      R0
-        from    R4
-        and     R2
-        to      R1
-        from    R6
-        and     R2
-        with    R1
-        swap
-        with    R1
-        add     R0
-        lm      R0, (SKY_TEXTURE_ADDRESS)
-        iwt     R2, #BSP_SKY_LAYER_SIZE
-        add     R2
-        with    R1
-        add     R0
-        GSU_SET_ROM_BUFFER_ADDRESS R1
-        to      R0
-        getb
-@SkyColorReady:
-        color
-        moveb   R1, (R11)
-        lm      R2, (SKY_MAPPED_Y)
-SkyPlotPixel:
-        plot
-        with    R3
-        add     R7
-        with    R4
-        adc     R8
-        with    R5
-        add     R9
-        with    R6
-        adc     R10
-        inc     R11
-        loop
-        cache   ; Taken LOOP primes its destination, including both layers.
-        sm      (SKY_DDA_S_LO), R3
-        sm      (SKY_DDA_S_HI), R4
-        sm      (SKY_DDA_T_LO), R5
-        sm      (SKY_DDA_T_HI), R6
-        move    R0, #0
-        sm      (SKY_CHUNK_COUNT), R0
-        lm      R11, (SKY_STEP_RETURN)
-        ret
-        nop
-SkyPixelLoopEnd:
-.if BSP_RENDER_SCALE = 2
-.assert SkyPixelLoopEnd-(SkyPlotMaybeExactSample & $FFFFF0)<=512, lderror, "Exact gate escaped cached loop"
-.else
-.assert * - SkyPlotSample <= $1F0, error, "Sky pixel loop exceeds its cache window"
-.endif
-
-.if BSP_RENDER_SCALE = 3
-SkyFocalNormal:
-        .repeat 129, value
-          .word .loword((value-64)*128)
-        .endrepeat
-.endif
 ; The opaque marker phase owns this scratch until its compositor begins.
 ; Normal samplers clear it on every call; the fast row publishes its exact
 ; bank-$70 continuation. No formerly preserved working register is borrowed.
@@ -1391,54 +925,6 @@ SkyMarkerInitializeBounds:
 @Ready:
         GSU_ABSOLUTE_GOTO SkyMarkerBoundsPrepared
 
-; The outer scan is bounded; ExtendRun intentionally retains its original
-; viewport limit. A run reaching the conservative end sees one ordinary pixel
-; outside it, or the actual viewport edge, preserving all DDA run endpoints.
-SkyScanRowBounds:
-        lm      R0, (SKY_SCAN_Y)
-        add     R0
-        iwt     R4, #GSU_SKY_ROW_BOUNDS_OFFSET
-        with    R4
-        add     R0
-        move    R8, #0
-        moveb   R8, (R4)
-        inc     R4
-        move    R9, #0
-        moveb   R9, (R4)
-        inc     R9
-        sm      (SKY_ROW_SCAN_END), R9
-        with    R8
-        cmp     R9
-        bcc     @Nonempty
-        nop
-        GSU_ABSOLUTE_GOTO SkyScanRowDone
-@Nonempty:
-        sm      (SKY_SCAN_X), R8
-        GSU_ABSOLUTE_GOTO SkyScanPrepareRow
-SkyScanResumeBounds:
-        lm      R8, (SKY_SCAN_X)
-        lm      R9, (SKY_ROW_SCAN_END)
-SkyScanPrepareRow:
-        ; No-call scan owns R3; SkyProcessRun may clobber it, so both row
-        ; entry and run resume derive the OBJ row base again from mapped Y.
-        lm      R2, (SKY_MAPPED_Y)
-        move    R3, R2
-        iwt     R1, #$FFF8
-        with    R3
-        and     R1
-        with    R3
-        swap
-        with    R3
-        lsr
-        move    R0, R2
-        and     #7
-        add     R0
-        with    R3
-        add     R0
-        ; Install the same cache anchor even if the first block is rejected
-        ; or the row begins with surviving sky before the scalar backedge.
-        GSU_ABSOLUTE_GOTO SkyScanPixelEntry, shared_delay
-        cache
 ; Raw RAM loads do not drain either PLOT cache. Do this once before any
 ; block test; the established final RPIX still drains completed sky work.
 SkyScanFlushBeforeBlocks:
@@ -1463,6 +949,12 @@ SkyScanFlushBeforeBlocks:
 .include "quake/SkyExactGate.sgs"
 .endif
 
+.if BSP_RENDER_SCALE = 2
+.assert (* - SkyCompositor) <= ($1789 + (SkyScanBlockRejectEnd - SkyScanBlockReject)), error, "Sky compositor exceeded preserved ROM2 footprint"
+.res ($1789 + (SkyScanBlockRejectEnd - SkyScanBlockReject)) - (* - SkyCompositor), $01
+.elseif BSP_RENDER_SCALE = 3
+.assert (* - SkyCompositor) <= ($0B13 + (SkyScanBlockRejectEnd - SkyScanBlockReject)), error, "X3 sky compositor exceeded preserved ROM2 footprint"
+.endif
 SkyRomCodeEnd:
 .assert ^SkyRomCodeStart = ($80+BSP_GSU_ROM2_BANK), lderror, "Sky compositor left GSU ROM bank $02"
 .assert ^(SkyRomCodeEnd-1) = ($80+BSP_GSU_ROM2_BANK), lderror, "Sky compositor crosses its executable ROM bank"

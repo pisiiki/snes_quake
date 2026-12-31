@@ -1,14 +1,21 @@
 ; Reciprocal lookup and Q12 screen coordinate projection for PacketProjectInRange.
 PacketProjectionDepthReady:
+.ifdef PACKET_FAN_OUTCODES
+PACKET_FIRST_CACHE_SLOT = $401
+        move    R12, R8                 ; Preserve Q6 depth before loading the reciprocal.
+.else
+PACKET_FIRST_CACHE_SLOT = PROJECTION_CACHE / 2
+.endif
 .if PACKET_SELECTOR_FAN_CACHE && .defined(PLAYABLE_MAP_ID) && ((BSP_RENDER_SCALE = 3) || .defined(PLAYABLE_E1M1_SHADED_PROJECTOR))
         add     R0                      ; 2 * depth_index.
+        ; Keep the byte index intact on a ROM hit. Only RAM needs a pointer.
+        iwt     R4, #GSU_TEXTURE_COLORMAP_OFFSET - GSU_RECIPROCAL_OFFSET
+        cmp     R4
+        bcs     PacketProjectionRomReciprocalCold
+        nop
         iwt     R10, #GSU_RECIPROCAL_OFFSET
         with    R10
         add     R0
-        iwt     R4, #GSU_TEXTURE_COLORMAP_OFFSET - GSU_RECIPROCAL_OFFSET
-        sub     R4
-        bcs     PacketProjectionRomReciprocalCold
-        nop
 .else
         to      R5
         add     R0                      ; R5 = 2 * depth_index for RAM and ROM reciprocal lookups.
@@ -125,6 +132,10 @@ PacketProjectionX2YReady:
         BSP_SIGNED_MUL_SHIFT12 R0, R3, R8
     .endif
   .endif
+.ifdef PANEL_CHR_SEEK
+.export PanelPacketY
+PanelPacketY = * + 1
+.endif
 .if PACKET_SELECTOR_FAN_CACHE && .defined(PLAYABLE_MAP_ID)
         ibt     R7, #BSP_VIEW_CENTER_Y
         with    R7

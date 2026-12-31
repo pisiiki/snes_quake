@@ -1,13 +1,18 @@
-; Inline 10-byte BSP node ROM load + axial plane-side evaluation inside a painter
+; Inline BSP node ROM load + axial plane-side evaluation inside a painter
 ; cache window. Interleaves axial distance decode, count mask, stack pointer, and
 ; emit-tag preparation into the 5-cycle ROM-buffer refill shadows.
 ; Inputs:  R14 = node ROM address (bank already set to WORLD_NODES_ROM_BANK).
 ; Outputs: R1 = near child, R2 = far child, R7 = first face, R8 = face end,
 ;          R12 = stack pointer loaded from sp_var, R13 = emit tag.
 ;          Ordinary (~5%) nodes call PlayableCameraOrdinaryNode (preserves R5/R6/R12/R13).
-.macro PLAYABLE_LOAD_NODE_AND_PAINTER_SIDE sp_var, emit_mode, face_spill, end_spill, back_label, ready_label, switched_inc
+.macro PLAYABLE_LOAD_NODE_AND_PAINTER_SIDE sp_var, emit_mode, face_spill, end_spill, back_label, ready_label, switched_inc, ordinary_node
         .local  TaggedYZ, TaggedY, TaggedShifted, SideReady, Ordinary
+.ifdef PLAYABLE_COMPACT_NODES
+        ; First face, plane, front, back. The next first face is our end.
+        BSP_ROM_LOAD_WORD R7
+.else
         ibt     R3, #31
+.endif
         to      R4
         getb
         inc     R14                      ; gsu-lint: allow-r14-rom-buffer
@@ -49,43 +54,64 @@
         to      R13
         or      R13
   .endif
+.ifndef PLAYABLE_COMPACT_NODES
         to      R7
         getb
         inc     R14                      ; gsu-lint: allow-r14-rom-buffer
         with    R7
         getbh
         inc     R14                      ; gsu-lint: allow-r14-rom-buffer
+.endif
         to      R8
         getb
         inc     R14                      ; gsu-lint: allow-r14-rom-buffer
+        moves   R0, R4                   ; GETBH preserves the plane tag's sign.
         with    R8
         getbh
-        moves   R0, R4                   ; N = bit 15; delay slot sets R0 = 2*R4, N = bit 14.
         bmi     TaggedYZ
         add     R0
         bpl     Ordinary
         nop
-        lm      R10, (GSU_PLAYABLE_CAMERA_Q2_X)
+  .if ((emit_mode = 0) || (emit_mode = 2)) && .defined(PLAYABLE_AXIAL_FACE_FLAGS)
+        ; The selector's face culler cached 32*Q2 in GSU_PACKET_FACE_CAMERA_POSITIVE.
+        ; The staged camera is in [-512,511], so ASR is exact here.
+        lm      R0, (GSU_PACKET_FACE_CAMERA_POSITIVE)
         bra     TaggedShifted
-        nop
+        asr
 TaggedYZ:
         bpl     TaggedY
         nop
-        lm      R10, (GSU_PLAYABLE_CAMERA_Q2_Z)
+        lm      R0, (GSU_PACKET_FACE_CAMERA_POSITIVE+4)
         bra     TaggedShifted
-        nop
+        asr
 TaggedY:
-        lm      R10, (GSU_PLAYABLE_CAMERA_Q2_Y)
+        lm      R0, (GSU_PACKET_FACE_CAMERA_POSITIVE+2)
+        asr
 TaggedShifted:
+  .else
+        lm      R0, (GSU_PLAYABLE_CAMERA_Q2_X)
+        bra     TaggedShifted
+        add     R0
+TaggedYZ:
+        bpl     TaggedY
+        nop
+        lm      R0, (GSU_PLAYABLE_CAMERA_Q2_Z)
+        bra     TaggedShifted
+        add     R0
+TaggedY:
+        lm      R0, (GSU_PLAYABLE_CAMERA_Q2_Y)
+        add     R0
+TaggedShifted:
+    .repeat 3
+        add     R0
+    .endrepeat
+  .endif
+.ifndef PLAYABLE_COMPACT_NODES
         with    R8
         and     R3
         with    R8
         add     R7                       ; R8 = face_end = first_face + (count & 31).
-        from    R10
-        add     R10
-  .repeat 3
-        add     R0
-  .endrepeat
+.endif
         sub     R1                       ; N = sign(16*cam - dist).
 SideReady:
         bmi     back_label
@@ -95,14 +121,17 @@ SideReady:
         bra     ready_label
         nop
 Ordinary:
+        ; PlayableCameraOrdinaryNode preserves R5/R6/R7/R8/R12/R13 and returns
+        ; with N flag live from moves R0, R2.
+.ifndef PLAYABLE_COMPACT_NODES
         with    R8
         add     R7
-        sm      (face_spill), R7
-        sm      (end_spill), R8
+.endif
+  .ifblank ordinary_node
         jal     PlayableCameraOrdinaryNode
-        lm      R7, (face_spill)
-        lm      R8, (end_spill)
-        moves   R0, R0
+  .else
+        jal     ordinary_node
+  .endif
         bra     SideReady
         nop
   .if !.blank(switched_inc)

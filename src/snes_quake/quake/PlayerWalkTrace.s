@@ -1,10 +1,10 @@
-; Sweep a Q4 eye point through the packed player hull. The packer rebases
-; original body-space planes and chains the two moving brush hulls after
-; world EMPTY leaves. Far intervals use a bounded WRAM stack.
+; Sweep the packed hull with rebased planes and a bounded WRAM stack.
 WALK_T_ONE = 4096
 WALK_NO_PLANE = $ffff
 WALK_PLANE_OFFSET = $1ff8
-WALK_LAZY_STATIC_OBLIQUE = .defined(PLAYABLE_E1M1_TRACE_LAYOUT) .and .defined(PLAYABLE_MAP_ID)
+WALK_LAZY_STATIC_OBLIQUE = (.defined(PLAYABLE_E1M1_TRACE_LAYOUT) .and .defined(PLAYABLE_MAP_ID)) .or .defined(PLAYABLE_E1M2_OBLIQUE_OPT)
+WALK_SHOT_STATIC_FIRST = .defined(POINT_SHOT) .and (.defined(::PLAYABLE_E1M2_SHOT_STATIC_FIRST) .or .defined(::PLAYABLE_E1M1_SHOT_STATIC_FIRST))
+WALK_E1M2_SHOT_STATIC_FIRST = .defined(POINT_SHOT) .and .defined(::PLAYABLE_E1M2_SHOT_STATIC_FIRST)
 .ifdef POINT_SHOT
 WALK_TRACE_EXTENDED_PLANES = .defined(SHOT_HULL_EXTENDED_PLANES)
 .else
@@ -31,8 +31,7 @@ WALK_TRACE_EXIT_PLANE_TABLE = WALK_EXIT_PLANE_TABLE
         and     #WALK_PLANE_OFFSET
         ora     #$2000
         bra     :++
-:
-        and     #WALK_PLANE_OFFSET
+:       and     #WALK_PLANE_OFFSET
 :
   .else
         and     #WALK_PLANE_OFFSET
@@ -109,23 +108,19 @@ WALK_MAX_NODES_PER_TRACE = 4096
 .else
 WALK_MAX_NODES_PER_TRACE = 512
 .endif
-
 .if .defined(POINT_SHOT)
 WALK_REGISTER_TRACE = .defined(PLAYABLE_SHOT_HULL_BYTES)
 .else
 WALK_REGISTER_TRACE = .defined(PLAYABLE_REGISTER_WALK_TRACE)
 .endif
-
 .if .defined(POINT_SHOT)
 WALK_TRACE_OBLIQUE_BOUND = .defined(PLAYABLE_POINT_OBLIQUE_BOUND)
 .else
 WALK_TRACE_OBLIQUE_BOUND = .defined(PLAYABLE_WALK_HULL_OBLIQUE_BOUND)
 .endif
-
 .if .defined(PLAYABLE_E1M1_WALK_RESUME_BYTES) .and (!.defined(POINT_SHOT))
         .include "quake/WalkTraceResume.s"
 .endif
-
 .if WALK_REGISTER_TRACE
   .if .defined(POINT_SHOT)
 WALK_TRACE_ROOT = PLAYABLE_SHOT_HULL_ROOT
@@ -149,12 +144,26 @@ WALK_TRACE_SECRET_MORE = ::PLAYABLE_SHOT_HULL_SECRET_MORE_DEBT
 WALK_TRACE_SECRET_STACK = ::PLAYABLE_SHOT_HULL_SECRET_STACK_ENTRIES
       .endif
     .endif
+    .ifdef ::PLAYABLE_SHOT_HULL_E1M2_X_END
+WALK_TRACE_E1M2_COLD_END = ::PLAYABLE_SHOT_HULL_E1M2_COLD_END
+WALK_TRACE_E1M2_X_END = ::PLAYABLE_SHOT_HULL_E1M2_X_END
+WALK_TRACE_E1M2_Z_END = ::PLAYABLE_SHOT_HULL_E1M2_Z_END
+E1M2_TAIL_ROOT = ::PLAYABLE_SHOT_HULL_E1M2_TAIL_ROOT
+E1M2_CELL_SHIFT = 3
+    .endif
   .else
 WALK_TRACE_ROOT = PLAYABLE_WALK_HULL_ROOT
 WALK_TRACE_PLANES = PLAYABLE_WALK_HULL_PLANES
 WALK_TRACE_THIRD = PLAYABLE_WALK_HULL_THIRD
     .ifdef PLAYABLE_WALK_HULL_AXIS_X_END
 WALK_TRACE_AXIS_X_END = PLAYABLE_WALK_HULL_AXIS_X_END
+    .endif
+    .ifdef PLAYABLE_WALK_HULL_E1M2_X_END
+WALK_TRACE_E1M2_COLD_END = PLAYABLE_WALK_HULL_E1M2_COLD_END
+WALK_TRACE_E1M2_X_END = PLAYABLE_WALK_HULL_E1M2_X_END
+WALK_TRACE_E1M2_Z_END = PLAYABLE_WALK_HULL_E1M2_Z_END
+E1M2_TAIL_ROOT = PLAYABLE_WALK_HULL_E1M2_TAIL_ROOT
+E1M2_CELL_SHIFT = 4
     .endif
     .ifdef PLAYABLE_WALK_HULL_EXIT_GUARD
 WALK_TRACE_EXIT_GUARD = PLAYABLE_WALK_HULL_EXIT_GUARD
@@ -172,7 +181,6 @@ WALK_TRACE_SECRET_STACK = PLAYABLE_WALK_HULL_SECRET_STACK_ENTRIES
     .endif
   .endif
 WALK_NODE_BYTES = 8
-; The packed exit hull routes owned axial nodes through its cold decoder.
   .if .defined(QC_BASIC_GAMEPLAY) .or .defined(WALK_TRACE_EXIT_GUARD)
 WALK_CHECK_AXIAL_OWNER = 0
   .else
@@ -191,16 +199,24 @@ WALK_TRACE_THIRD = WALK_HULL_THIRD_COEFFICIENTS
   .endif
 .endif
 
-WALK_DIRECT_AXIAL_SPLIT = .defined(WALK_TRACE_EXIT_GUARD) .or .defined(POINT_SHOT)
-WALK_CACHE_AXIAL_SPLIT = .defined(POINT_SHOT) .and .defined(PLAYABLE_E1M1_TRACE_LAYOUT)
-WALK_UNROLL_BIAS = WALK_REGISTER_TRACE .and (.defined(POINT_SHOT) .or .defined(PLAYABLE_E1M1_TRACE_LAYOUT))
-WALK_FRONT_FALLTHROUGH = .defined(PLAYABLE_E1M1_TRACE_LAYOUT) .and (.defined(POINT_SHOT) .or .defined(WALK_TRACE_AXIS_X_END))
+WALK_MOVING_Q4 = WALK_REGISTER_TRACE .and .defined(QC_E1M2_Q4_BYTES)
+WALK_CACHED_MOVER_AXES = WALK_MOVING_Q4 .and !.defined(QC_E1M4_LIFTS)
+WALK_DIRECT_AXIAL_SPLIT = .defined(WALK_TRACE_EXIT_GUARD) .or .defined(POINT_SHOT) .or WALK_MOVING_Q4
+WALK_CACHE_AXIAL_SPLIT = .defined(POINT_SHOT) .and (.defined(PLAYABLE_E1M1_TRACE_LAYOUT) .or .defined(QC_E1M2_Q4_BYTES))
+WALK_UNROLL_BIAS = WALK_REGISTER_TRACE .and (.defined(POINT_SHOT) .or .defined(PLAYABLE_E1M1_TRACE_LAYOUT) .or .defined(QC_E1M2_Q4_BYTES))
+WALK_TAGGED_NORMAL = .defined(PLAYABLE_E1M1_M7_LATCH_RESTORE) .and .defined(PLAYABLE_MAP_ID) .and (.defined(WALK_TRACE_EXIT_GUARD) .or .defined(PLAYABLE_E1M2_OBLIQUE_OPT))
+WALK_KEEP_SKIN_SPAN = WALK_TAGGED_NORMAL .and WALK_UNROLL_BIAS .and !.defined(POINT_SHOT) .and WALK_TRACE_OBLIQUE_BOUND
+.include "quake/WalkTraceVisit.i"
 WALK_PACKED_POINT_CACHE = WALK_CACHE_AXIAL_SPLIT .and .defined(PLAYABLE_MAP_ID) .and (.defined(PLAYABLE_LARGE_DISTANCE_CACHE) .or .defined(PLAYABLE_KNIGHT_POINT_FRACTIONS))
 WALK_POINT_AXES = .defined(POINT_SHOT) .and .defined(::PLAYABLE_SHOT_HULL_STATIC_Y_END)
 WALK_LATE_PACKED_PLANE = WALK_PACKED_POINT_CACHE .and WALK_POINT_AXES
+WALK_DEFER_E1M2 = WALK_PACKED_POINT_CACHE .and .defined(WALK_TRACE_E1M2_X_END)
+WALK_DEFER_CHILDREN = WALK_LATE_PACKED_PLANE .or WALK_DEFER_E1M2
 WALK_Z_CUTS = WALK_LATE_PACKED_PLANE .and .defined(PLAYABLE_E1M1_TRACE_LAYOUT)
-.if .defined(POINT_SHOT) .and .defined(PLAYABLE_MAP_ID) .and .defined(PLAYABLE_LARGE_DISTANCE_CACHE)
-  .if ::PLAYABLE_MAP_ID = ::PLAYABLE_E1M1_MAP_ID
+.if .defined(POINT_SHOT) .and ((.defined(PLAYABLE_MAP_ID) .and .defined(PLAYABLE_LARGE_DISTANCE_CACHE)) .or .defined(PLAYABLE_E1M2_OBLIQUE_OPT))
+  .if .defined(PLAYABLE_E1M2_OBLIQUE_OPT)
+WALK_POINT_PAIRED_END = 1
+  .elseif ::PLAYABLE_MAP_ID = ::PLAYABLE_E1M1_MAP_ID
 WALK_POINT_PAIRED_END = 1
   .endif
 .endif
@@ -215,57 +231,18 @@ WALK_FAST_EXIT_AXIAL = .defined(PLAYABLE_E1M1_MOVING_PLANE_ADD) .and .defined(PL
     .assert PLAYABLE_WALK_HULL_LIVE_EXIT_AXIAL = 2*QC_SECRET_DOOR_COUNT, error, "Unexpected number of live secret axes"
   .endif
 .endif
-; Exit hulls index the sparse axis table with the encoded tag bits.
-.ifdef WALK_TRACE_EXIT_GUARD
+; Exit hulls index the sparse axis table with encoded tag bits.
+.if .defined(WALK_TRACE_EXIT_GUARD) .or .defined(PLAYABLE_E1M2_OBLIQUE_OPT)
 WALK_TAG_STEP = $20
 .else
 WALK_TAG_STEP = 2
 .endif
-; w_from, w_to, w_result are consecutive XYZ vectors. All run-time plane and
-; trace scratch is in DB=$7f. The result is in w_result, with carry on impact.
+; Consecutive XYZ vectors w_from, w_to, w_result in DB=$7f. Carry on impact.
 WalkTrace:
         QC_YIELD_COORDINATE_STREAM
         .include "quake/WalkTraceCacheEntry.i"
-.if .defined(POINT_SHOT) .and .defined(PLAYABLE_POINT_SIGHT_CACHE)
-.assert !.defined(PLAYABLE_LARGE_DISTANCE_CACHE), error, "Sight cache expects the uncached point trace entry"
-WalkSightTraceBody:
-.endif
-.if .defined(POINT_SHOT) .and .defined(PLAYABLE_LARGE_DISTANCE_CACHE)
-        jmp     WalkPointTraceCached
-WalkTraceUncached:
-.endif
 .if .defined(WALK_IMPACT_CACHE_BYTES) .and !.defined(POINT_SHOT)
-        ; The basic map hull has no moving planes. Preserve exactly the
-        ; caller-visible outputs of a repeated segment. Clear paths do not
-        ; evict repeated gravity, wall and slide impacts from this FIFO.
-        ldx     #0
-@FindImpact:
-        lda     a:w_impact_cache+26,x
-        beq     @Uncached
-        .repeat 6, word
-          lda   a:w_from+2*word
-          cmp   a:w_impact_cache+2*word,x
-          bne   @NextImpact
-        .endrepeat
-        .repeat 6, word
-          lda   a:w_impact_cache+12+2*word,x
-          sta   a:w_result+2*word
-        .endrepeat
-        lda     a:w_impact_cache+24,x
-        sta     a:w_enter
-        inc     a:w_impacts
-        cmp     #WALK_NO_PLANE
-        bne     :+
-        inc     a:w_startsolid
-:       sec
-        rts
-@NextImpact:
-        txa
-        clc
-        adc     #WALK_IMPACT_CACHE_STRIDE
-        tax
-        cpx     #WALK_IMPACT_CACHE_BYTES
-        bcc     @FindImpact
+        .include "quake/WalkTraceImpactCache.i"
 @Uncached:
         lda     a:w_trace_fault
         pha
@@ -309,16 +286,34 @@ WalkTraceUncached:
         stz     a:w_secret_tail_state
 @TraceInit:
 .endif
-.if !.defined(QC_BASIC_GAMEPLAY)
+.if .defined(PLAYABLE_E1M1_WALK_RESUME_BYTES) .and !.defined(POINT_SHOT)
+        .include "quake/TraceResultCacheCheck.i"
+.elseif !.defined(QC_BASIC_GAMEPLAY)
         stz     a:w_entrance_probe_owner
 .endif
-.if .defined(WALK_TRACE_EXIT_GUARD) .and WALK_TRACE_OBLIQUE_BOUND .and !WALK_UNROLL_BIAS
+.if (.defined(WALK_TRACE_EXIT_GUARD) .or .defined(PLAYABLE_E1M2_OBLIQUE_OPT)) .and WALK_TRACE_OBLIQUE_BOUND .and !WALK_UNROLL_BIAS
         stz     z:w_oblique_negative_bound
+.endif
+.if WALK_SHOT_STATIC_FIRST
+        stz     a:w_sf_phase
+        stz     a:w_sf_saw_empty
+        stz     a:w_sf_best_is_mov
+        lda     #$ffff
+        sta     a:w_sf_best_node
+        lda     a:w_safe_t
+        sta     a:w_sf_best_lo
+.elseif .defined(E1M2_TAIL_ROOT)
+        stz     a:w_tail_charge
+@RetrySegment:
 .endif
 .include "quake/PlayerWalkTraceBias.i"
         stz     z:w_sp
         stz     z:w_lo
+.if .defined(POINT_SHOT) .and .defined(SHOT_ACTOR_LIMIT)
+        lda     a:w_safe_t              ; Inclusive upper bound, so world wins ties.
+.else
         lda     #WALK_T_ONE
+.endif
         sta     z:w_hi
 .if !WALK_REGISTER_TRACE
         lda     #WALK_HULL_ROOT
@@ -334,7 +329,7 @@ WalkTraceUncached:
         sta     a:w_enter
 .if WALK_REGISTER_TRACE
         ldy     #WALK_MAX_NODES_PER_TRACE
-        lda     #WALK_TRACE_ROOT
+        .include "quake/WalkTraceE1M2Entry.i"
   .if .defined(WALK_EXPLOBOX_ROOT) .and !.defined(POINT_SHOT)
         ldx     a:qce+QC_EXPLOBOX+QC_FIELD_SOLID
         beq     :+
@@ -360,8 +355,8 @@ WalkTraceUncached:
         lda     #WALK_MAX_NODES_PER_TRACE
         sta     z:w_limit
 .endif
-.ifdef PLAYABLE_E1M1_TRACE_LAYOUT
-        .assert WALK_REGISTER_TRACE, error, "E1M1 trace layout requires a register traversal"
+.if WALK_TIGHT_VISIT
+        .assert WALK_REGISTER_TRACE, error, "Compact visit layout requires a register traversal"
         bra     @Visit
 @Leaf:
 .else
@@ -397,10 +392,30 @@ WalkTraceUncached:
         bne     @Empty
 .endif
 .endif
+.if WALK_E1M2_SHOT_STATIC_FIRST
+        jmp     @StaticOrMoverImpact
+.elseif WALK_SHOT_STATIC_FIRST
+        jml     @StaticOrMoverImpact
+.else
         jmp     WalkTraceImpact
+.endif
 .if WALK_REGISTER_TRACE
 @VisitFault:
-  .ifdef WALK_TRACE_SECRET_BOUNDS
+  .if .defined(E1M2_TAIL_ROOT) .and !WALK_SHOT_STATIC_FIRST
+        lda     a:w_tail_charge
+        beq     :+
+  .ifdef ::PLAYABLE_E1M2_MOVER_GROUPS
+        cmp     #$ffff
+        beq     :+
+  .else
+        bmi     :+
+  .endif
+        lda     #$ffff
+        sta     a:w_tail_charge
+        jmp     @RetrySegment
+:
+  .endif
+  .if .defined(WALK_TRACE_SECRET_BOUNDS) .and !WALK_SHOT_STATIC_FIRST
     .ifdef WALK_TRACE_MOVER_TAIL_GUARD
         jml     @TraceFaultCheck
     .else
@@ -414,6 +429,22 @@ WalkTraceUncached:
         lda     z:w_sp
         bne     @Pop
 @Clear:
+.if WALK_SHOT_STATIC_FIRST
+  .if WALK_E1M2_SHOT_STATIC_FIRST
+        jmp     @StaticOrMoverEmpty
+  .else
+        jml     @StaticOrMoverEmpty
+  .endif
+@ActualClear:
+.endif
+.if .defined(POINT_SHOT) .and .defined(SHOT_ACTOR_LIMIT)
+        lda     a:w_safe_t
+        cmp     #WALK_T_ONE
+        bcs     :+
+        sta     z:w_lo                  ; Keep the actor's position and normal.
+        rts                             ; Carry clear from CMP.
+:
+.endif
         .repeat 3, I
         lda     a:w_to+2*I
         sta     a:w_result+2*I
@@ -447,8 +478,8 @@ WalkTraceUncached:
         lda     a:w_stack,y
         ldy     z:w_limit
 .endif
-.ifdef PLAYABLE_E1M1_TRACE_LAYOUT
-  .if WALK_FRONT_FALLTHROUGH .and .defined(WALK_TRACE_SECRET_BOUNDS)
+.if WALK_TIGHT_VISIT
+  .if WALK_BACK_FIRST
         bra     @Visit
 @FastBack:
         lda     f:WalkHullData+4,x
@@ -461,15 +492,18 @@ WalkTraceUncached:
         dey
         beq     @VisitFault
         tax
+  .if !WALK_PACKED_AXES
         bmi     @Leaf
+  .endif
 .else
         bra     @Visit
 .endif
 @Node:
 .if WALK_REGISTER_TRACE
-  .if .defined(WALK_TRACE_AXIS_X_END) .and !.defined(POINT_SHOT)
-.assert .defined(WALK_TRACE_EXIT_GUARD) .and !WALK_CHECK_AXIAL_OWNER, error, "Static axis ranges require packed E1M1 exit movers"
+  .if WALK_PACKED_AXES
         .include "quake/WalkTraceStaticAxes.i"
+  .elseif .defined(WALK_TRACE_E1M2_X_END)
+        .include "quake/WalkTraceE1M2StaticAxes.i"
   .else
   .ifdef WALK_TRACE_STATIC_Z_END
         .include "quake/PointTraceStaticAxes.i"
@@ -503,14 +537,19 @@ WalkTraceUncached:
         jml     @CertifiedMoverTail
 :
     .endif
-        lda     f:WalkHullData+6,x     ; Original moving axial plane reference.
-    .if !WALK_CHECK_AXIAL_OWNER
+    .if .defined(POINT_SHOT) .and .defined(PLAYABLE_E1M1_WALK_RESUME_BYTES)
+        sty     z:w_limit
+        stx     z:w_node
+        jmp     @Moving
+    .elseif !WALK_CHECK_AXIAL_OWNER
+        lda     f:WalkHullData+6,x
         ; The packed sentinel already classified this as a moving axis.
         sty     z:w_limit
         stx     z:w_node
         sta     z:w_plane
         jmp     @Moving
     .else
+        lda     f:WalkHullData+6,x
         bra     @SpillNode
     .endif
     .ifndef WALK_TRACE_STATIC_Z_END
@@ -523,8 +562,10 @@ WalkTraceUncached:
         bne     @SpillNode
         lda     f:WalkHullData+6,x
         sty     z:w_limit
+      .if !WALK_CACHED_MOVER_AXES
         stx     z:w_node
         sta     z:w_plane
+      .endif
         jmp     @Moving
 :
     .else
@@ -545,37 +586,20 @@ WalkTraceUncached:
         WALK_STATIC_AXIAL 2, @FastFront, @FastBack, @FastSplit, WALK_CHECK_AXIAL_OWNER
   .endif
   .endif
-@SpillNode:
-        sty     z:w_limit
-        stx     z:w_node
-        sta     z:w_plane
-  .if .defined(WALK_TRACE_EXIT_GUARD) .and !WALK_CHECK_AXIAL_OWNER
-        ; Only the low-tag oblique test reaches this spill.
-        jmp     @Oblique
-  .else
-    .if .defined(QC_BASIC_GAMEPLAY)
-        cmp     #$E000
-    .else
-        cmp     #$6000                 ; All spilled E1M1 axial nodes move.
-    .endif
-        bcs     :+
-        jmp     @Oblique
-:       jmp     @Moving
-  .endif
 .if !WALK_FRONT_FALLTHROUGH
 @FastFront:
         lda     f:WalkHullData+2,x
         jmp     @Visit
 .endif
-.if !(WALK_LATE_PACKED_PLANE .and .defined(PLAYABLE_MAP_ID))
-.if WALK_FRONT_FALLTHROUGH .and .defined(WALK_TRACE_SECRET_BOUNDS)
+.if !(WALK_PACKED_AXES .or (WALK_LATE_PACKED_PLANE .and .defined(PLAYABLE_MAP_ID)))
+.if WALK_BACK_FIRST
 @FastFront:
         lda     f:WalkHullData+2,x
 .else
 @FastBack:
         lda     f:WalkHullData+4,x
 .endif
-  .if .defined(PLAYABLE_E1M1_TRACE_LAYOUT)
+  .if WALK_TIGHT_VISIT
         dey
         beq     @FastChildFault
         tax
@@ -587,7 +611,24 @@ WalkTraceUncached:
         jmp     @Visit
   .endif
 .endif
-  .ifdef WALK_TRACE_EXIT_GUARD
+@SpillNode:
+        sty     z:w_limit
+        stx     z:w_node
+        sta     z:w_plane
+  .if WALK_CACHED_MOVER_AXES .or (.defined(WALK_TRACE_EXIT_GUARD) .and !WALK_CHECK_AXIAL_OWNER)
+        ; The packed mover sentinel already branched to @Moving.
+        jmp     @Oblique
+  .else
+    .if .defined(QC_BASIC_GAMEPLAY)
+        cmp     #$E000
+    .else
+        cmp     #$6000                 ; All spilled E1M1 axial nodes move.
+    .endif
+        bcs     :+
+        jmp     @Oblique
+:       jmp     @Moving
+  .endif
+  .if .defined(WALK_TRACE_EXIT_GUARD) .and !WALK_SHOT_STATIC_FIRST
 @ExitTail:
         iny                            ; Synthetic node; no visit debit.
     .if .defined(PLAYABLE_E1M1_WALK_TAIL_BYTES) && !.defined(POINT_SHOT)
@@ -640,7 +681,7 @@ WalkTraceUncached:
         POINT_TRACE_FINISH_PACKED @DividePrepared, @ClassifyFraction, 1
         .include "quake/PointTraceDeferredChildren.i"
   .elseif WALK_DIRECT_AXIAL_SPLIT
-    .if !WALK_LATE_PACKED_PLANE
+    .if !WALK_DEFER_CHILDREN
         sta     z:w_d0
         stx     z:w_node
         lda     f:WalkHullData,x
@@ -662,14 +703,15 @@ WalkTraceUncached:
         stz     z:w_denominator_high
         stz     z:w_numerator_high
   .else
-    .ifndef PLAYABLE_E1M1_TRACE_LAYOUT
+    .if (.defined(PLAYABLE_E1M1_TRACE_LAYOUT) = 0) .and (WALK_DEFER_E1M2 = 0)
         QC_YIELD_COORDINATE_STREAM
     .endif
   .endif
     .if WALK_CACHE_AXIAL_SPLIT
-      .if WALK_LATE_PACKED_PLANE
+      .if WALK_DEFER_CHILDREN
         ; A holds the reverse-biased threshold. A borrow selects back,
         ; while equality stays front with a zero numerator.
+        .assert * = @PackedAxialSplit, error, "Packed threshold must reach subtraction in A"
         sec
         sbc     a:w_axial_start,y
         bcc     @PackedNearBack
@@ -685,7 +727,7 @@ WalkTraceUncached:
         WALK_PACKED_AXIAL_FRONT_NUM @PackedNearBack
     .endif
         POINT_TRACE_PACKED_BOUNDS @FastFront, @FastBack, 2, 4
-    .if WALK_LATE_PACKED_PLANE
+    .if WALK_DEFER_CHILDREN
         bra     @PackedFar
     .else
         lda     f:WalkHullData+2,x
@@ -695,7 +737,7 @@ WalkTraceUncached:
     .endif
 @PackedNearBack:
     .if WALK_CACHE_AXIAL_SPLIT
-      .if WALK_LATE_PACKED_PLANE
+      .if WALK_DEFER_CHILDREN
         eor     #$ffff
       .endif
         inc
@@ -703,7 +745,7 @@ WalkTraceUncached:
         WALK_PACKED_AXIAL_BACK_NUM
     .endif
         POINT_TRACE_PACKED_BOUNDS @FastBack, @FastFront, 4, 2
-    .if WALK_LATE_PACKED_PLANE
+    .if WALK_DEFER_CHILDREN
         inx                          ; Tag the node with its back-child offset.
         inx
     .else
@@ -713,12 +755,17 @@ WalkTraceUncached:
         lda     f:WalkHullData+2,x
     .endif
 @PackedFar:
-    .if WALK_LATE_PACKED_PLANE
+    .if WALK_DEFER_CHILDREN
         txy                          ; Exact point division preserves Y.
     .else
         sta     z:w_far
     .endif
+    .if WALK_DEFER_E1M2
+        POINT_TRACE_FINISH_PACKED @DividePrepared, @ClassifyFraction, 1
+        .include "quake/PointTraceDeferredChildren.i"
+    .else
         POINT_TRACE_FINISH_PACKED @DividePrepared, @ClassifyFraction
+    .endif
   .ifndef POINT_SHOT
 @WideAxialSplit:
         ; Preserve the legacy signed-distance saturation for wide sweeps.
@@ -743,7 +790,7 @@ WalkTraceUncached:
         lda     f:WalkHullData,x
         sta     z:w_plane
 .ifdef QC_E1M2_GROUP_COUNT
-  .if .defined(QC_E1M3_GOLD_KEY) || .defined(QC_TERMINAL_EPISODE_EXIT)
+  .if .defined(::WALK_MOVING_BEVEL_COUNT)
         and     #$e000
         cmp     #$6000
         bcs     :+
@@ -837,12 +884,26 @@ WalkTraceUncached:
 .include "quake/PointTraceMovingRankDispatch.i"
   .endif
 @Moving:
-.if WALK_REGISTER_TRACE .and (.defined(WALK_TRACE_EXIT_GUARD) .or (.defined(POINT_SHOT) .and .defined(QC_E1M2_Q4_BYTES)))
+.if WALK_CACHED_MOVER_AXES
+  .ifdef E1M2_TAIL_ROOT
+        cpx     #E1M2_TAIL_ROOT
+        beq     @TestTail
+@LoadMover:
+    .ifndef ::PLAYABLE_E1M2_INDEXED_MOVERS
+        lda     f:WalkHullData+6,x
+    .endif
+  .endif
+        .include "quake/WalkTraceMovingE1M2.i"
+  .if WALK_E1M2_SHOT_STATIC_FIRST
+        .include "quake/ShotStaticFirstE1M2.i"
+  .elseif .defined(E1M2_TAIL_ROOT)
+        .include "quake/WalkTraceE1M2Tail.i"
+  .endif
+.elseif WALK_REGISTER_TRACE .and (.defined(WALK_TRACE_EXIT_GUARD) .or .defined(QC_E1M2_Q4_BYTES))
   .if .defined(POINT_SHOT) .and .defined(PLAYABLE_LARGE_DISTANCE_CACHE)
         .include "quake/WalkTraceMovingCache.i"
-  .elseif .defined(POINT_SHOT) .and .defined(QC_E1M2_Q4_BYTES)
-        jsr     WalkE1M2MovingThreshold  ; Every authored pose fits a signed word.
-        eor     #$7fff
+  .elseif .defined(QC_E1M2_Q4_BYTES)
+        .include "quake/WalkTraceE1M2Moving.i"
   .elseif .defined(QC_E1M2_TRANSLATION_CACHE)
         jsr     WalkLoadE1M2MovingAxial
         lda     z:w_dist
@@ -852,12 +913,14 @@ WalkTraceUncached:
   .endif
         ; The packer bounds translated axial planes to signed words.
         ; Classify against the sorted endpoints before evaluating a split.
+  .if !(.defined(PLAYABLE_E1M1_TRACE_LAYOUT) .and .defined(PLAYABLE_LARGE_DISTANCE_CACHE) .and (.defined(POINT_SHOT) .or .defined(PLAYABLE_E1M1_WIDE_Q3)) .and !(.defined(QC_E1M2_Q4_BYTES) .or .defined(QC_E1M2_TRANSLATION_CACHE)))
         WALK_MOVING_CLASSIFY_AXIAL @Back, @Front
       .if !WALK_LATE_PACKED_PLANE
         sta     z:w_d0
       .endif
         ldx     z:w_node
         jmp     @PackedAxialSplit
+  .endif
 .else
   .ifdef QC_E1M2_TRANSLATION_CACHE
         jsr     WalkE1M2MovingSide
@@ -883,7 +946,7 @@ WalkTraceUncached:
 :
 .endif
 .if WALK_LAZY_STATIC_OBLIQUE
-.assert WALK_REGISTER_TRACE .and (.defined(WALK_TRACE_AXIS_X_END) .or .defined(WALK_TRACE_STATIC_Z_END)) .and .defined(WALK_TRACE_EXIT_GUARD) .and !WALK_CHECK_AXIAL_OWNER, error, "Lazy oblique start requires packed E1M1 spill"
+.assert WALK_REGISTER_TRACE .and (((.defined(WALK_TRACE_AXIS_X_END) .or .defined(WALK_TRACE_STATIC_Z_END)) .and .defined(WALK_TRACE_EXIT_GUARD) .and !WALK_CHECK_AXIAL_OWNER) .or .defined(PLAYABLE_E1M2_OBLIQUE_OPT)), error, "Lazy oblique start requires packed spill"
   .ifdef POINT_SHOT
         lda     z:w_plane
   .endif
@@ -897,13 +960,13 @@ WalkTraceUncached:
 .if WALK_LAZY_STATIC_OBLIQUE
 @ObliqueStart:
 .endif
-.if .defined(PLAYABLE_LARGE_DISTANCE_CACHE) .and !.defined(QC_BASIC_GAMEPLAY)
+.if (.defined(PLAYABLE_LARGE_DISTANCE_CACHE) .and !.defined(QC_BASIC_GAMEPLAY)) .or .defined(PLAYABLE_E1M2_OBLIQUE_OPT)
         jsr     WalkStartObliqueDistance
 .else
         ldy     #0
         jsr     WalkPlaneDistance
 .endif
-.if .defined(WALK_TRACE_EXIT_GUARD) .and WALK_TRACE_OBLIQUE_BOUND
+.if (.defined(WALK_TRACE_EXIT_GUARD) .or .defined(PLAYABLE_E1M2_OBLIQUE_OPT)) .and WALK_TRACE_OBLIQUE_BOUND
         ; The packer proves |ca|+|cb| <= $6000, so the raw dot product
         ; changes by at most $6000*M. The high word alone can prove a side.
         lda     z:w_eval_high
@@ -940,6 +1003,7 @@ WalkTraceUncached:
         bra     @Child
 @Back:
         ldx     z:w_node
+        .include "quake/WalkTraceE1M2ShotBack.i"
         lda     f:WalkHullData+4,x
 @Child:
 .if WALK_REGISTER_TRACE
@@ -949,9 +1013,7 @@ WalkTraceUncached:
 .endif
         jmp     @Visit
 @Split:
-.ifdef POINT_SHOT
         QC_YIELD_COORDINATE_STREAM
-.endif
         ldx     z:w_node
         lda     f:WalkHullData+2,x
         sta     a:w_front
@@ -1008,7 +1070,7 @@ WalkTraceUncached:
 .endif
         jsr     WalkFractionWithWidth
 @WalkWideSplit:
-.if !WALK_LATE_PACKED_PLANE
+.if !WALK_DEFER_CHILDREN
 @ClassifyFraction:
         sta     z:w_mid
 .endif
@@ -1027,15 +1089,15 @@ WalkTraceUncached:
         lda     z:w_far
         jmp     @Child
 @Push:
-.if WALK_LATE_PACKED_PLANE
+.if WALK_DEFER_CHILDREN
         sta     z:w_mid
 @PushPrepared:
 .endif
         lda     z:w_sp
-        cmp     #WALK_HULL_STACK_ENTRIES*8
+        cmp     #(WALK_HULL_STACK_ENTRIES - 4 * WALK_SHOT_STATIC_FIRST) * 8
         bcc     :+
 @PushOverflow:
-.ifdef WALK_TRACE_SECRET_BOUNDS
+.if .defined(WALK_TRACE_SECRET_BOUNDS) .and !WALK_SHOT_STATIC_FIRST
   .ifdef WALK_TRACE_MOVER_TAIL_GUARD
         jml     @TraceFaultCheck
   .else
@@ -1063,7 +1125,6 @@ WalkTraceUncached:
         sta     z:w_sp
         lda     z:w_near
         jmp     @Child
-
 .if WALK_LATE_PACKED_PLANE .and !.defined(PLAYABLE_MAP_ID)
 .include "quake/PointTraceDeferredChildren.i"
 .endif
@@ -1073,8 +1134,11 @@ WalkTraceUncached:
 .if WALK_Z_CUTS
 .include "quake/PointTraceZCuts.i"
 .endif
+.if WALK_SHOT_STATIC_FIRST .and !WALK_E1M2_SHOT_STATIC_FIRST
+.include "quake/ShotStaticFirstE1M2.i"
+.elseif !WALK_SHOT_STATIC_FIRST
 .include "quake/WalkTraceMoverTail.i"
-
+.endif
 .if .defined(POINT_SHOT) .and .defined(PLAYABLE_E1M1_WIDE_Q3)
 ; Publish after the last cheap-local reference in the trace. The native
 ; packed probe also accepts the existing @PackedPointFractionProbe label.
@@ -1095,7 +1159,14 @@ WalkTraceFault:
         lda     #WALK_NO_PLANE
         sta     a:w_enter
         stz     z:w_lo
+.if .defined(POINT_SHOT) .and .defined(PLAYABLE_E1M1_TRACE_LAYOUT) .and WALK_TAGGED_NORMAL
+        jmp     WalkTraceImpact
+.pushseg
+.segment "BSP_QUAKEC_BYTECODE"
+        .assert ^WalkTraceImpact = ^WalkTraceFault, lderror, "Point impact crosses a bank"
+.else
         bra     WalkTraceImpact
+.endif
 
 WalkTraceImpact:
 .if !.defined(POINT_SHOT)
@@ -1114,6 +1185,26 @@ WalkTraceImpact:
         jmp     WalkTraceInterpolate
 @Normal:
         sta     z:w_plane
+.if WALK_TAGGED_NORMAL
+        ; Translation changes plane distance, never its normal.
+        and     #$e000
+        cmp     #$6000
+        bcc     @LoadNormal
+        cmp     #$c000
+        bcs     @LoadNormal
+        xba
+        tax
+        lda     f:::WalkAxesByTag,x
+        tax
+        lda     z:w_plane
+        lsr
+        lda     #$4000
+        bcc     :+
+        lda     #$c000
+:       sta     a:w_normal,x
+        bra     @Skin
+@LoadNormal:
+.endif
         jsr     WalkLoadPlane
         ldx     z:w_axis_a
         lda     z:w_tag
@@ -1161,10 +1252,28 @@ WalkTraceImpact:
         lda     z:w_lo
         sta     a:w_safe_t
 .else
-        ; Leave two Q4 units of skin along the dominant move axis. Start and
-        ; end are bounded before this path, so the differences fit a word.
-        stz     z:w_denominator
+  .if WALK_KEEP_SKIN_SPAN
+        lda     z:w_lo
+        beq     @AtStart                ; Subtracting a nonnegative skin still clamps to zero.
+    .ifdef PLAYABLE_E1M1_TRACE_LAYOUT
+        lda     z:w_axial_span
+    .else
+        lda     a:w_axial_span
+    .endif
+        bmi     @Recompute              ; A signed delta might have wrapped.
+        sta     z:w_denominator
+        bra     @HaveSpan
+@Recompute:
+        jsr     @WrappedSpan
+        bra     @HaveSpan
+.pushseg
+.segment "BSP_QUAKEC_BYTECODE"
+@WrappedSpan:
+        .assert ^@WrappedSpan = ^WalkTraceImpact, lderror, "Skin recovery crosses a bank"
+  .else
         stz     z:w_denominator_high
+  .endif
+        stz     z:w_denominator
         ldx     #4
 @Dominant:
         lda     a:w_to,x
@@ -1179,12 +1288,32 @@ WalkTraceImpact:
 :       dex
         dex
         bpl     @Dominant
+  .if WALK_KEEP_SKIN_SPAN
+        rts
+.popseg
+@HaveSpan:
+        ; Only the low words are needed for 2 / span, with span <= $8000.
+        lda     z:w_denominator
+        cmp     #3
+        bcc     @AtStart
+        cmp     #256
+        bcs     @WordSkin
+        lda     #2*WALK_T_ONE
+        jsr     WalkDivideByte
+        bra     @SubtractSkin
+@WordSkin:
+        lda     #2
+        sta     z:w_numerator
+        jsr     ShotHull::WalkFractionSmallCached
+@SubtractSkin:
+  .else
         lda     #2
         sta     z:w_numerator
         stz     z:w_numerator_high
         cmp     z:w_denominator
         bcs     @AtStart
         jsr     WalkFraction
+  .endif
         sta     a:w_temp
         lda     z:w_lo
         sec
@@ -1211,61 +1340,17 @@ WalkTraceImpact:
         sec
         rts
 .endif
-
-WalkTraceInterpolate:
-        lda     a:w_safe_t
-        bne     @Interpolate
-        ldx     #4
-@Copy:
-        lda     a:w_from,x
-        sta     a:w_result,x
-        dex
-        dex
-        bpl     @Copy
-        sec
-        rts
-@Interpolate:
-        ldy     #4
-@Axis:
-        lda     a:w_to,y
-        sec
-        sbc     a:w_from,y
-.ifdef QC_QUEUED_INPUT
-        beq     @SameAxis
-        ; The short signed delta usually fits one PPU product.
-        tax
-        lda     a:w_safe_t
-.else
-        ldx     a:w_safe_t
+.include "quake/WalkInterpolateQ12.i"
+.if .defined(POINT_SHOT) .and .defined(PLAYABLE_E1M1_TRACE_LAYOUT) .and WALK_TAGGED_NORMAL
+.popseg
 .endif
-        jsr     WalkMultiply
-        jsr     WalkProductQ12
-        clc
-        adc     a:w_from,y
-.ifdef QC_QUEUED_INPUT
-        bra     @StoreAxis
-@SameAxis:
-        lda     a:w_from,y
-@StoreAxis:
-.endif
-        sta     a:w_result,y
-        dey
-        dey
-        bpl     @Axis
-        sec
-        rts
-
 .include "quake/WalkTraceBounds.i"
-
-; Tag indices 0..2 identify the two nonzero axes of an oblique plane.
-; Indices 3..5 are static axial planes, 6 translates door Z and 7 button X.
 .ifndef WALK_TRACE_EXIT_GUARD
 WalkAxisA:
         .word   0, 0, 2, 0, 2, 4, 4, 0
 WalkAxisB:
         .word   2, 4, 4
 .endif
-
 .if WALK_FAST_EXIT_AXIAL
 .assert .defined(WALK_TRACE_EXIT_GUARD) .and !WALK_CHECK_AXIAL_OWNER, error, "Fast exit loader requires preclassified moving axial nodes"
 WalkLoadMovingAxial:
@@ -1310,8 +1395,7 @@ WalkLoadPlane:
         jmp     WalkLoadThreeAxisPlane
 :
 .endif
-.ifdef WALK_TRACE_EXIT_GUARD
-        ; Only bits from the high byte of the reference survive the mask.
+.if .defined(WALK_TRACE_EXIT_GUARD) .or .defined(PLAYABLE_E1M2_OBLIQUE_OPT)
         .assert .loword(w_plane) <= $FD, lderror, "Plane tag load crosses direct page"
         lda     z:w_plane+1
 .else
@@ -1319,7 +1403,7 @@ WalkLoadPlane:
         xba
 .endif
         and     #$00e0
-.ifndef WALK_TRACE_EXIT_GUARD
+.if !(.defined(WALK_TRACE_EXIT_GUARD) .or .defined(PLAYABLE_E1M2_OBLIQUE_OPT))
         lsr
         lsr
         lsr
@@ -1327,34 +1411,32 @@ WalkLoadPlane:
 .endif
         tax
         stx     z:w_tag
-.ifdef WALK_TRACE_EXIT_GUARD
+.if .defined(WALK_TRACE_EXIT_GUARD) .or .defined(PLAYABLE_E1M2_OBLIQUE_OPT)
         lda     f:::WalkAxesByTag,x
 .else
         lda     f:WalkAxisA,x
 .endif
         sta     z:w_axis_a
         cpx     #3 * WALK_TAG_STEP
-.ifdef WALK_TRACE_EXIT_GUARD
+.if .defined(WALK_TRACE_EXIT_GUARD) .or .defined(PLAYABLE_E1M2_OBLIQUE_OPT)
         bcs     @Axial
 .else
         bcs     :+
 .endif
-.ifdef WALK_TRACE_EXIT_GUARD
+.if .defined(WALK_TRACE_EXIT_GUARD) .or .defined(PLAYABLE_E1M2_OBLIQUE_OPT)
         lda     f:::WalkAxesByTag+2,x
 .else
         lda     f:WalkAxisB,x
 .endif
         sta     z:w_axis_b
 :       WALK_LOAD_PLANE_OFFSET WALK_TRACE_EXTENDED_PLANES
-.ifndef WALK_TRACE_EXIT_GUARD
+.if !(.defined(WALK_TRACE_EXIT_GUARD) .or .defined(PLAYABLE_E1M2_OBLIQUE_OPT))
         lda     z:w_tag
         cmp     #3 * WALK_TAG_STEP
         bcs     @Distance
 .endif
         WALK_LOAD_PLANE_COEFFICIENTS
-.ifdef WALK_TRACE_EXIT_GUARD
-        ; A two-axis tag has no legacy door or button translation. The
-        ; shared tail still translates its entrance or exit mover owner.
+.if .defined(WALK_TRACE_EXIT_GUARD) .or .defined(PLAYABLE_E1M2_OBLIQUE_OPT)
         WALK_LOAD_PLANE_DISTANCE
         bra     @Done
 @Axial:
@@ -1729,7 +1811,7 @@ WalkDistanceDone:
         .include "quake/PointObliqueEndPair.i"
 .endif
 
-.if .defined(PLAYABLE_LARGE_DISTANCE_CACHE) .and !.defined(QC_BASIC_GAMEPLAY)
+.if (.defined(PLAYABLE_LARGE_DISTANCE_CACHE) .and !.defined(QC_BASIC_GAMEPLAY)) .or .defined(PLAYABLE_E1M2_OBLIQUE_OPT)
 ; The trace already classified a two-axis plane at the start endpoint.
 WalkStartObliqueDistance:
         ldy     z:w_axis_a
@@ -1777,11 +1859,11 @@ WalkPlaneDistance:
         adc     z:w_axis_b
         tay
         lda     a:w_from,y
-.if .defined(PLAYABLE_LARGE_DISTANCE_CACHE) .and !.defined(QC_BASIC_GAMEPLAY)
+.if (.defined(PLAYABLE_LARGE_DISTANCE_CACHE) .and !.defined(QC_BASIC_GAMEPLAY)) .or .defined(PLAYABLE_E1M2_OBLIQUE_OPT)
 WalkObliqueDistanceCoordB:
 .endif
         sta     z:w_cache_coord_b
-.if .defined(QC_E1M3_GOLD_KEY) || .defined(QC_TERMINAL_EPISODE_EXIT)
+.if .defined(::WALK_MOVING_BEVEL_COUNT)
         lda     z:w_plane
         bit     #4
         bne     @ComputeDistance
@@ -1790,7 +1872,7 @@ WalkObliqueDistanceCoordB:
         bit     #6
         bne     @ComputeDistance
 .endif
-.if .defined(POINT_SHOT) .and .defined(PLAYABLE_LARGE_DISTANCE_CACHE)
+.if .defined(POINT_SHOT) .and (.defined(PLAYABLE_LARGE_DISTANCE_CACHE) .or .defined(PLAYABLE_E1M2_OBLIQUE_OPT))
         ; Sight and footing traces can share a plane without sharing
         ; the start point. Keep the full comparisons at the selected row.
         lda     z:w_cache_coord_a
@@ -1799,16 +1881,16 @@ WalkObliqueDistanceCoordB:
         xba
         eor     z:w_cache_coord_a
         eor     z:w_plane
-.elseif .defined(PLAYABLE_LARGE_DISTANCE_CACHE)
+.elseif .defined(PLAYABLE_LARGE_DISTANCE_CACHE) .or .defined(PLAYABLE_E1M2_OBLIQUE_OPT)
         ; Player sweeps often revisit a plane from several support points.
-        ; A still holds z:w_plane from the bit #6 check above.
+        ; A still holds z:w_plane from the moving-bevel check above.
         eor     z:w_cache_coord_b
         xba
         eor     z:w_cache_coord_a
 .else
         lda     z:w_plane
 .endif
-.if .defined(POINT_SHOT) && .defined(QC_DOG_FIRST)
+.if .defined(POINT_SHOT) && (.defined(QC_DOG_FIRST) || .defined(PLAYABLE_E1M2_OBLIQUE_OPT))
         and     #POINT_DISTANCE_CACHE_MASK
 .elseif .defined(QC_INTERMISSION_COUNT) && .defined(PLAYABLE_LARGE_DISTANCE_CACHE)
         and     a:.loword(intermission_walk_cache_mask)
@@ -1817,21 +1899,7 @@ WalkObliqueDistanceCoordB:
 .endif
         asl
         tax
-        lda     z:w_plane
-        ora     #1                      ; A zeroed key is always invalid.
-        cmp     a:w_distance_cache,x
-        bne     @Miss
-        lda     z:w_cache_coord_a
-        cmp     a:w_distance_cache+2,x
-        bne     @Miss
-        lda     z:w_cache_coord_b
-        cmp     a:w_distance_cache+4,x
-        bne     @Miss
-        lda     a:w_distance_cache+6,x
-        sta     z:w_eval
-        lda     a:w_distance_cache+8,x
-        sta     z:w_eval_high
-        rts
+.include "quake/WalkTraceDistanceProbe.i"
 @Miss:
         stx     z:w_cache_slot
 .if WALK_LAZY_STATIC_OBLIQUE
@@ -1851,112 +1919,22 @@ WalkObliqueDistanceCoordB:
         bne     @CpuDistance
 @RunFx3Distance:
         jsr     ::WalkPlaneDistanceFx3
-  .ifdef PLAYABLE_LARGE_DISTANCE_CACHE
+  .if .defined(PLAYABLE_LARGE_DISTANCE_CACHE) .or .defined(PLAYABLE_E1M2_OBLIQUE_OPT)
         jmp     @StoreDistance
   .else
         bra     @StoreDistance
   .endif
 @RunBakedDistance:
         jsl     ::WalkPlaneDistanceBaked
-  .ifdef PLAYABLE_LARGE_DISTANCE_CACHE
+  .if .defined(PLAYABLE_LARGE_DISTANCE_CACHE) .or .defined(PLAYABLE_E1M2_OBLIQUE_OPT)
         jmp     @StoreDistance
   .else
         bra     @StoreDistance
   .endif
 @CpuDistance:
 .endif
-.ifdef PLAYABLE_LARGE_DISTANCE_CACHE
-        ; Stock 45-degree planes share one coefficient across both axes.
-        ; Combine signed coordinates first when the sum fits a word.
-        lda     z:w_coeff_a
-        cmp     #11585
-        bne     @TryRatioPair
-        lda     z:w_plane
-        bit     #6
-        beq     :+
-        jmp     @ProductPair           ; Keep translated planes on the ordinary path.
-:
-        lda     z:w_coeff_b
-        cmp     #11585
-        beq     @PairSum
-        cmp     #.loword(-11585)
-        beq     :+
-        jmp     @ProductPair
-:       lda     z:w_cache_coord_a
-        sec
-        sbc     z:w_cache_coord_b
-        bra     @PairCombined
-@PairSum:
-        lda     z:w_cache_coord_a
-        clc
-        adc     z:w_cache_coord_b
-@PairCombined:
-        bvc     :+
-        jmp     @ProductPair           ; Full signed inputs remain supported.
-:
-        tax
-        QC_YIELD_COORDINATE_STREAM     ; X holds the combined coordinate.
-        jsr     ::WalkProduct11585Signed
-        jmp     @SubtractDistance
-@TryRatioPair:
-        ; The stock 2:1 bevels have a common factor of 7327. Only take
-        ; this path when the doubled coordinate and final word both fit.
-        cmp     #14654
-        beq     @RatioDoubleA
-        lda     z:w_coeff_b
-        cmp     #14654
-        bne     @ProductPair
-        lda     z:w_coeff_a
-        cmp     #7327
-        beq     @RatioDoubleBAdd
-        cmp     #.loword(-7327)
-        bne     @ProductPair
-        lda     z:w_cache_coord_b
-        clc
-        adc     z:w_cache_coord_b
-        bvs     @ProductPair
-        sec
-        sbc     z:w_cache_coord_a
-        bra     @RatioCombined
-@RatioDoubleBAdd:
-        lda     z:w_cache_coord_b
-        clc
-        adc     z:w_cache_coord_b
-        bvs     @ProductPair
-        clc
-        adc     z:w_cache_coord_a
-        bra     @RatioCombined
-@RatioDoubleA:
-        lda     z:w_coeff_b
-        cmp     #7327
-        beq     @RatioDoubleAAdd
-        cmp     #.loword(-7327)
-        bne     @ProductPair
-        lda     z:w_cache_coord_a
-        clc
-        adc     z:w_cache_coord_a
-        bvs     @ProductPair
-        sec
-        sbc     z:w_cache_coord_b
-        bra     @RatioCombined
-@RatioDoubleAAdd:
-        lda     z:w_cache_coord_a
-        clc
-        adc     z:w_cache_coord_a
-        bvs     @ProductPair
-        clc
-        adc     z:w_cache_coord_b
-@RatioCombined:
-        bvs     @ProductPair
-        tay
-        lda     z:w_plane
-        bit     #6
-        bne     @ProductPair
-        tyx
-        QC_YIELD_COORDINATE_STREAM
-        jsr     ::WalkProduct7327Signed
-        bra     @SubtractDistance
-@ProductPair:
+.if .defined(PLAYABLE_LARGE_DISTANCE_CACHE) .or .defined(PLAYABLE_E1M2_OBLIQUE_OPT)
+.include "quake/WalkTraceObliqueBevels.i"
 .endif
         lda     z:w_cache_coord_a
         ldx     z:w_coeff_a
@@ -1965,7 +1943,7 @@ WalkObliqueDistanceCoordB:
         sta     z:w_eval
         lda     z:w_mul_high
         sta     z:w_eval_high
-.ifdef PLAYABLE_LARGE_DISTANCE_CACHE
+.if .defined(PLAYABLE_LARGE_DISTANCE_CACHE) .or .defined(PLAYABLE_E1M2_OBLIQUE_OPT)
         ; The first product is saved and the next multiply reloads its latch.
         QC_YIELD_COORDINATE_STREAM
 .endif
@@ -1975,12 +1953,12 @@ WalkObliqueDistanceCoordB:
         lda     z:w_eval
         clc
         adc     z:w_mul_low
-        sta     z:w_eval
+        tax
         lda     z:w_eval_high
         adc     z:w_mul_high
         sta     z:w_eval_high
-        lda     z:w_eval
-.ifdef PLAYABLE_LARGE_DISTANCE_CACHE
+        txa
+.if .defined(PLAYABLE_LARGE_DISTANCE_CACHE) .or .defined(PLAYABLE_E1M2_OBLIQUE_OPT)
 @SubtractDistance:
 .endif
         sec
@@ -1992,7 +1970,7 @@ WalkObliqueDistanceCoordB:
 .ifdef PLAYABLE_FX3_PLANE_DISTANCE
 @StoreDistance:
 .endif
-.if .defined(QC_E1M3_GOLD_KEY) || .defined(QC_TERMINAL_EPISODE_EXIT)
+.if .defined(::WALK_MOVING_BEVEL_COUNT)
         lda     z:w_plane
         bit     #4
         beq     :+
@@ -2011,16 +1989,7 @@ WalkObliqueDistanceCoordB:
 .if .defined(QC_BASIC_GAMEPLAY)
         lda     z:w_plane
 .endif
-        ora     #1
-        sta     a:w_distance_cache,x
-        lda     z:w_cache_coord_a
-        sta     a:w_distance_cache+2,x
-        lda     z:w_cache_coord_b
-        sta     a:w_distance_cache+4,x
-        lda     z:w_eval
-        sta     a:w_distance_cache+6,x
-        lda     z:w_eval_high
-        sta     a:w_distance_cache+8,x
+.include "quake/WalkTraceDistanceStore.i"
         rts
 .include "quake/PlayerWalkFraction.i"
 .if .defined(QC_BASIC_GAMEPLAY)

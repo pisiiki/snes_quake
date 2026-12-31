@@ -1,4 +1,5 @@
 #include "gameplay_render.hpp"
+#include "gameplay_castle_flames.hpp"
 #include "gameplay_intermission.hpp"
 #include "gameplay_start_visibility.hpp"
 #include "aliases.hpp"
@@ -9,6 +10,7 @@
 #include "turbulence.hpp"
 #include "x2_weapon.hpp"
 #include "gameplay_x3_view.hpp"
+#include "mip_demand.hpp"
 
 namespace quake_bsp_reference {
 namespace {
@@ -133,9 +135,9 @@ std::size_t gameplay_sprite_base(const AliasAssets& assets, std::string_view mod
             continue;
         if (single_view)
             return base;
-        if (base >= kAliasDirectionalTag || base + kAliasFlyRowCount > assets.sprites.size())
+        if (base >= kAliasDirectionalTag || base + kAliasViewCount > assets.sprites.size())
             fail("gameplay billboard frame has no complete eight-view range");
-        for (std::size_t view = 0; view < kAliasFlyRowCount; ++view)
+        for (std::size_t view = 0; view < kAliasViewCount; ++view)
         {
             const auto& sprite = assets.sprites[base + view];
             if (sprite.model != first.model || sprite.frame != first.frame || sprite.view != view)
@@ -318,6 +320,9 @@ class GameplayRenderer::Impl
         PackedBrushAssets brushes;
         std::vector<std::uint8_t> nodes, planes;
         std::optional<GameplayStartVisibility> visibility;
+        MsuLayout traffic_layout;
+        std::vector<CastleFlameGroup> flames;
+        std::size_t native_sprites{};
         std::vector<BrushTextureAnimation> slipgate_animations;
         int slipgate_base{};
         std::map<int, std::uint8_t> slipgate_frames;
@@ -334,8 +339,10 @@ class GameplayRenderer::Impl
         std::vector<unsigned> native_sprite_frames;
         std::vector<std::uint8_t> native_pose_map;
         std::size_t dog_pose_map_offset = 0;
+        std::size_t soldier_offset = 0, ogre_offset = 0, fiend_offset = 0, scrag_offset = 0;
         std::optional<std::size_t> knight_key_row;
         std::map<std::pair<std::string, unsigned>, std::size_t> live_sprite_bases;
+        std::map<std::pair<std::string, unsigned>, std::size_t> combat_sprite_bases;
         X2WeaponAssets weapon;
         int first_software_pose = 256;
         Json shell_boxes;
@@ -343,7 +350,48 @@ class GameplayRenderer::Impl
         std::vector<std::uint16_t> entrance_entities;
         std::vector<std::uint16_t> exit_entities;
 
-        Map(std::span<const std::uint8_t> pak, const GameplayAssets& assets) :
+        void load_combat_poses(const GameplayAssets& assets)
+        {
+            const auto poses = assets.payloads.find("QuakeBSPCastlePoses.bin");
+            if (poses == assets.payloads.end())
+                return;
+            const auto& records = poses->second;
+            const auto& pixels = assets.payloads.at("QuakeBSPCastlePixels.bin");
+            constexpr std::size_t stride = 13;
+            if (records.empty() || records.size() % (stride * kAliasViewCount) ||
+                aliases.sprites.size() + records.size() / stride >= kAliasDirectionalTag)
+                fail("castle combat poses need eight consecutive views per frame");
+            for (std::size_t offset = 0; offset < records.size(); offset += stride)
+            {
+                const std::size_t start = read_u32(records, offset);
+                AliasSprite sprite;
+                sprite.pixel_offset = 0x10000000U + start;
+                sprite.model = records[offset + 4];
+                sprite.frame = records[offset + 5];
+                sprite.view = records[offset + 6];
+                sprite.width = records[offset + 7];
+                sprite.height = records[offset + 8];
+                sprite.world_width = records[offset + 9];
+                sprite.world_height = records[offset + 10];
+                sprite.left = static_cast<std::int8_t>(records[offset + 11]);
+                sprite.top = static_cast<std::int8_t>(records[offset + 12]);
+                const auto key = std::pair{aliases.model_names.at(sprite.model), unsigned(sprite.frame)};
+                if (sprite.view == 0 && !combat_sprite_bases.emplace(key, aliases.sprites.size()).second)
+                    fail("castle combat poses repeat a stock frame");
+                if (sprite.view != offset / stride % kAliasViewCount ||
+                    combat_sprite_bases.at(key) + sprite.view != aliases.sprites.size())
+                    fail("castle combat pose views are out of order");
+                const auto size = std::size_t(sprite.width) * sprite.height;
+                if (!size || start > pixels.size() || size > pixels.size() - start)
+                    fail("castle combat pose pixels escape the production atlas");
+                sprite.pixels.reserve(size);
+                for (std::size_t i = start; i < start + size; ++i)
+                    sprite.pixels.push_back(static_cast<std::uint8_t>(pixels[i] - 1U));
+                aliases.sprites.push_back(std::move(sprite));
+            }
+        }
+
+        Map(std::span<const std::uint8_t> pak, const GameplayAssets& assets, bool castle_visuals) :
         bsp(parse_bsp(
             extract_pak_entry(pak, assets.manifest.value("mapEntry", "maps/" + assets.map + ".bsp")),
             parse_quake_palette(extract_pak_entry(pak, "gfx/palette.lmp")),
@@ -351,7 +399,7 @@ class GameplayRenderer::Impl
         )),
         data_dir(billboard_path(assets)),
         world(build_quantized_world(data_dir, build_source_world(bsp))),
-        brushes(load_packed_brush_assets(data_dir)),
+        brushes(load_packed_brush_assets(data_dir, &bsp, pak)),
         nodes(read_file(data_dir / "QuakeBSPWorldNodes.bin")),
         planes(read_file(data_dir / "QuakeBSPWorldPlanes.bin")),
         aliases(load_alias_assets(billboard_path(assets))),
@@ -362,12 +410,13 @@ class GameplayRenderer::Impl
         health_boxes(assets.manifest.at("metadata").at("gameplay").value("stockHealth", Json::object())
             .value("boxes", Json::array()))
         {
-            if (assets.map == "start" && assets.payloads.contains("QuakeBSPWorldPVSDirectory.bin"))
+            if (assets.payloads.contains("QuakeBSPWorldPVSDirectory.bin"))
                 visibility.emplace(assets, static_cast<std::size_t>(world.face_count));
             const auto& gameplay = assets.manifest.at("metadata").at("gameplay");
             if (gameplay.contains("stockExplobox"))
                 explosive_boxes.push_back(gameplay.at("stockExplobox"));
             const auto& binding = assets.manifest.at("billboards");
+            traffic_layout.load(binding, world, assets.map);
             if (const auto first = assets.constants.find("BSP_WEAPON_NAIL_IDLE");
                 first != assets.constants.end() && !binding.value("allWeaponsObj", false))
                 first_software_pose = static_cast<int>(first->second);
@@ -383,11 +432,13 @@ class GameplayRenderer::Impl
             {
                 switched_colors = found->second;
                 const bool t3_lights = assets.constants.contains("QC_T3_LIGHT_STYLE");
-                switched_row_bytes = t3_lights ? 512 : 256;
+                const bool castle = assets.map == "e1m2" && assets.constants.contains("QC_TRAP_WAIT");
+                switched_row_bytes = castle ? 64 : t3_lights ? 512 : 256;
                 const auto palette_bytes = switched_colors.size() - face_colors.size();
-                if (assets.map != "e1m1" || (t3_lights ? (palette_bytes != 32 * 512 && palette_bytes != 64 * 512)
-                                                       : palette_bytes != 16 * 256))
-                    fail("invalid E1M1 light style palette tables");
+                if (castle ? palette_bytes != 128 :
+                    assets.map != "e1m1" || (t3_lights ? (palette_bytes != 32 * 512 && palette_bytes != 64 * 512)
+                                                        : palette_bytes != 16 * 256))
+                    fail("invalid light style palette tables");
                 switched_mask_count = static_cast<unsigned>(palette_bytes / switched_row_bytes);
                 source_style_masks.reserve(bsp.faces.size());
                 for (const auto& face : bsp.faces)
@@ -396,6 +447,8 @@ class GameplayRenderer::Impl
                     for (const auto style : face.light_styles)
                         if (style == 10 && switched_mask_count == 64)
                             mask |= 32;
+                        else if (style == 32 && castle)
+                            mask |= 1;
                         else if (style == 32 && t3_lights)
                             mask |= 16;
                         else if (style >= 33 && style <= 36)
@@ -436,6 +489,15 @@ class GameplayRenderer::Impl
             if (const auto found = assets.constants.find("QC_DOG_FRAME_MAP_OFFSET");
                 found != assets.constants.end())
                 dog_pose_map_offset = static_cast<std::size_t>(found->second);
+            if (assets.constants.contains("QC_OGRE_FIRST"))
+            {
+                soldier_offset = std::size_t(assets.constants.at("QC_SOLDIER_FRAME_OFFSET"));
+                ogre_offset = std::size_t(assets.constants.at("QC_OGRE_FRAME_OFFSET"));
+                if (assets.constants.contains("QC_FIEND_FRAME_OFFSET"))
+                    fiend_offset = std::size_t(assets.constants.at("QC_FIEND_FRAME_OFFSET"));
+                if (assets.constants.contains("QC_SCRAG_FRAME_OFFSET"))
+                    scrag_offset = std::size_t(assets.constants.at("QC_SCRAG_FRAME_OFFSET"));
+            }
             if (const auto found = assets.constants.find("QC_KNIGHT_KEY_ROW");
                 found != assets.constants.end())
                 knight_key_row = static_cast<std::size_t>(found->second);
@@ -450,7 +512,11 @@ class GameplayRenderer::Impl
             if (binding.at("spriteCount").get<std::size_t>() != aliases.sprites.size() ||
                 binding.at("rows").get<std::size_t>() != gameplay_row)
                 fail("gameplay billboard binding disagrees with the production catalog");
-            // Native standalone packages have animation/fly seed rows, not
+            native_sprites = aliases.sprites.size();
+            load_combat_poses(assets);
+            if (castle_visuals)
+                flames = load_castle_flames(aliases, assets);
+            // Native standalone packages have animation/view seed rows, not
             // live entity identities. Reserve a separate row even for the
             // intentionally empty E1M3 sprite package.
             aliases.rows.emplace_back();
@@ -502,6 +568,8 @@ class GameplayRenderer::Impl
             row.dynamic_states.clear();
             row.tokens.clear();
             entities.clear();
+            for (const auto& group : flames)
+                group.update(aliases, snapshot.start_texture_clock);
             if (aliases.static_states.size() > 128)
                 fail("gameplay static billboard table exceeds the native token capacity");
             for (std::size_t index = 0; index < aliases.static_states.size(); ++index)
@@ -517,10 +585,39 @@ class GameplayRenderer::Impl
                 const bool fireball = actor.model == "progs/lavaball.mdl";
                 if (fireball && std::ranges::find(aliases.model_names, actor.model) == aliases.model_names.end())
                     continue; // An independently built hazard module can omit the shared START atlas.
-                const auto dog = dog_pose_map_offset && actor.model == "progs/dog.mdl";
                 const bool ambient = fireball || actor.ambient_views != 0;
-                const auto offset = dog ? dog_pose_map_offset : std::size_t{0};
-                const auto end = dog || !dog_pose_map_offset ? native_pose_map.size() : dog_pose_map_offset;
+                std::size_t offset = 0, end = native_pose_map.size();
+                if (dog_pose_map_offset)
+                {
+                    if (actor.model == "progs/dog.mdl")
+                        offset = dog_pose_map_offset;
+                    else
+                        end = dog_pose_map_offset;
+                }
+                else if (ogre_offset)
+                {
+                    if (actor.model == "progs/wizard.mdl")
+                        offset = scrag_offset;
+                    else if (actor.model == "progs/demon.mdl")
+                    {
+                        offset = fiend_offset;
+                        if (scrag_offset)
+                            end = scrag_offset;
+                    }
+                    else if (actor.model == "progs/ogre.mdl")
+                    {
+                        offset = ogre_offset;
+                        if (fiend_offset)
+                            end = fiend_offset;
+                    }
+                    else if (actor.model == "progs/soldier.mdl")
+                    {
+                        offset = soldier_offset;
+                        end = ogre_offset;
+                    }
+                    else
+                        end = soldier_offset;
+                }
                 std::optional<std::size_t> explicit_row = actor.sprite_row;
                 if (!explicit_row && knight_key_row && !actor.slot)
                     explicit_row = *knight_key_row;
@@ -534,20 +631,29 @@ class GameplayRenderer::Impl
                 const bool direct = fireball || actor.ambient_views == 1 || actor.model == "progs/s_explod.spr" ||
                     actor.model == "effects/explobox-particles.spr" || actor.model == "effects/combat-impact.spr" ||
                     actor.model == "effects/te_teleport.spr";
-                auto found = live_sprite_bases.find(key);
-                if (found == live_sprite_bases.end())
+                const auto combat = ambient || explicit_row ? combat_sprite_bases.end() :
+                    combat_sprite_bases.find({actor.model, unsigned(actor.mdl_frame)});
+                std::size_t sprite_base;
+                if (combat != combat_sprite_bases.end())
+                    sprite_base = combat->second;
+                else
                 {
-                    const auto base = actor.sprite_row && !direct ? *actor.sprite_row * 8 :
-                        gameplay_sprite_base(aliases, actor.model, frame, direct);
-                    if (!direct && (dog_pose_map_offset || knight_key_row) && base != sprite_row * 8)
-                        fail("gameplay billboard row disagrees with the native enemy catalog");
-                    found = live_sprite_bases.emplace(key, base).first;
+                    auto found = live_sprite_bases.find(key);
+                    if (found == live_sprite_bases.end())
+                    {
+                        const auto base = actor.sprite_row && !direct ? *actor.sprite_row * 8 :
+                            gameplay_sprite_base(aliases, actor.model, frame, direct);
+                        if (!direct && (dog_pose_map_offset || knight_key_row) && base != sprite_row * 8)
+                            fail("gameplay billboard row disagrees with the native enemy catalog");
+                        found = live_sprite_bases.emplace(key, base).first;
+                    }
+                    sprite_base = found->second;
                 }
                 if (row.dynamic_states.size() >= 128)
                     fail("gameplay live billboard row exceeds the native token capacity");
                 row.tokens.push_back({false, static_cast<std::uint8_t>(row.dynamic_states.size()), 0, 0});
                 row.dynamic_states.push_back(
-                    {static_cast<std::uint16_t>(direct ? found->second : found->second | kAliasDirectionalTag),
+                    {static_cast<std::uint16_t>(direct ? sprite_base : sprite_base | kAliasDirectionalTag),
                      actor.render_origin_q2,
                      static_cast<std::int8_t>(kSinTable[actor.yaw]),
                      static_cast<std::int8_t>(kCosTable[actor.yaw])}
@@ -559,7 +665,7 @@ class GameplayRenderer::Impl
         std::vector<std::uint16_t> active_pickups(const GameplayRenderSnapshot& snapshot) const
         {
             std::vector<std::uint16_t> states;
-            const auto append = [&](const Json& boxes, std::uint16_t mask) {
+            const auto append = [&](const Json& boxes, std::uint32_t mask) {
                 for (std::size_t bit = 0; bit < boxes.size(); ++bit)
                     if (mask & (1U << bit))
                         states.push_back(boxes[bit].at("entityNumber").get<std::uint16_t>());
@@ -580,11 +686,26 @@ class GameplayRenderer::Impl
             assets_.emplace(assets.map, assets);
     }
 
-    GameplayFrame render(const GameplayRenderSnapshot& snapshot)
+    GameplayFrame render(const GameplayRenderSnapshot& snapshot, GameplayRenderOptions options, bool lower = false)
     {
+        if (snapshot.intermission_after_freeze)
+        {
+            // The outgoing world was painted before the HUD disappeared.
+            // Compare that world separately from the reprojected scanout.
+            auto pose = snapshot;
+            pose.intermission_after_freeze = false;
+            auto panel = render(pose, options);
+            pose.intermission_stats.reset();
+            options.frame_textures = false;
+            options.traffic = nullptr;
+            auto outgoing = render(pose, options);
+            panel.world = std::move(outgoing.world);
+            panel.inspection["viewport"] = outgoing.inspection.at("viewport");
+            return panel;
+        }
         auto& pointer = maps_[snapshot.map];
         if (!pointer)
-            pointer = std::make_unique<Map>(pak_, assets_.at(snapshot.map));
+            pointer = std::make_unique<Map>(pak_, assets_.at(snapshot.map), snapshot.castle_visuals);
         auto& map = *pointer;
         int slipgate_texture = -1;
         if (!map.slipgate_frames.empty())
@@ -605,7 +726,7 @@ class GameplayRenderer::Impl
         {
             const auto mask_count = map.switched_mask_count;
             const auto mask = static_cast<std::uint8_t>(snapshot.switched_lights & (mask_count - 1));
-            map.world.switched_light_mask = mask;
+            map.world.switched_light_mask = mask_count == 2 ? static_cast<std::uint8_t>(mask << 4) : mask;
             for (std::size_t i = 0; i < map.face_colors.size(); ++i)
             {
                 const unsigned page = map.switched_row_bytes == 512 && i >= 2048 ? 256U : 0U;
@@ -618,7 +739,9 @@ class GameplayRenderer::Impl
             fail("baked rendering requires the playable face color table");
         const auto face_colors = baked ? std::span<const std::uint8_t>(map.face_colors)
                                        : std::span<const std::uint8_t>{};
-        const RenderViewportScope viewport(x2 ? RenderScale::X2 : RenderScale::X3, 64, ViewportLayout::Playable);
+        const auto layout = !snapshot.intermission_stats ? ViewportLayout::Playable :
+            (lower ? ViewportLayout::IntermissionTail : ViewportLayout::Intermission);
+        const RenderViewportScope viewport(x2 ? RenderScale::X2 : RenderScale::X3, 64, layout);
         const QuakeTurbulencePhaseScope turbulence(static_cast<std::uint8_t>(snapshot.turbulence_phase_q24 >> 24U));
         RenderMode mode;
         if (snapshot.technique == 2 || baked)
@@ -629,12 +752,21 @@ class GameplayRenderer::Impl
             fail("unsupported gameplay render technique");
         mode.liquid_lighting = Lighting::None;
         mode.liquid_turbulence = LiquidTurbulence::SnesQ4;
+        mode.mipmaps = options.mipmaps && mode.textures && !baked;
+        std::optional<FrameTextureCapture> textures;
+        if (options.frame_textures && mode.textures && !baked && !lower)
+            textures.emplace(map.world.texture_palette, options.stream);
         const auto view = packed_view_transform(map.world, snapshot.native_camera);
-        const auto visibility = map.visibility
-            ? map.visibility->row(packed_gameplay_view_leaf(
-                map.nodes, map.planes, map.visibility->root(), snapshot.native_camera))
-            : std::vector<std::uint8_t>{};
-        const auto packet = gameplay_world_packet(map.world, snapshot.native_camera, map.nodes, map.planes, visibility);
+        auto* traffic = lower ? nullptr : options.traffic;
+        // Only START and E1M2 use the PVS in the reference image. Filter
+        // simulated cartridge work on every map without changing that image.
+        const bool cull = map.visibility && (snapshot.map == "start" || snapshot.map == "e1m2");
+        const auto view_leaf = cull || traffic ? packed_gameplay_view_leaf(
+            map.nodes, map.planes, map.visibility ? map.visibility->root() : 0, snapshot.native_camera) : 0;
+        const auto visibility = map.visibility && (cull || traffic) ?
+            map.visibility->row(view_leaf, traffic && map.traffic_layout.contact(snapshot)) : std::vector<std::uint8_t>{};
+        const auto packet = gameplay_world_packet(map.world, snapshot.native_camera, map.nodes, map.planes,
+                                                  cull ? std::span(visibility) : std::span<const std::uint8_t>{});
         PackedTextureRaster frame;
         if (snapshot.brushes_enabled)
         {
@@ -651,6 +783,8 @@ class GameplayRenderer::Impl
                 entrance.push_back(packed_brush_inline_variant_at_pose(
                     map.brushes, snapshot.exit_rows.at(i), map.exit_entities[i]
                 ));
+            const LiveBrushAnimation animation{
+                (static_cast<double>(snapshot.start_texture_clock) + .5) / 60., snapshot.pressed_buttons};
             frame = render_packed_brush_pipeline(
                 map.world,
                 packet,
@@ -658,7 +792,7 @@ class GameplayRenderer::Impl
                 visual,
                 map.data_dir,
                 map.brushes,
-                TextureRasterMode::projective_block8,
+                projective_raster_mode(mode),
                 snapshot.surface_time,
                 snapshot.entities_enabled,
                 snapshot.brush_row,
@@ -666,7 +800,8 @@ class GameplayRenderer::Impl
                 std::span<const std::uint16_t>(pickups),
                 std::span<const PackedBrushInlineVariant>(entrance),
                 {},
-                face_colors
+                face_colors,
+                snapshot.castle_visuals && mode.textures && !baked ? &animation : nullptr
             );
         }
         else
@@ -674,10 +809,16 @@ class GameplayRenderer::Impl
                 map.world,
                 packet,
                 snapshot.native_camera,
-                TextureRasterMode::projective_block8,
+                projective_raster_mode(mode),
                 snapshot.surface_time,
                 face_colors
             );
+        if (traffic)
+        {
+            traffic->world(map.traffic_layout, snapshot, map.world, frame, view_leaf, visibility);
+            for (const auto& event : options.sounds)
+                traffic->effect(map.traffic_layout, event.name);
+        }
         // Packed planes retain native miss/depth ownership but have no stale color.
         for (std::size_t pixel = 0; pixel < frame.faces.size(); ++pixel)
             if (frame.faces[pixel] == kMissFace)
@@ -696,6 +837,7 @@ class GameplayRenderer::Impl
                 view,
                 snapshot.surface_time,
                 "gameplay-video-tick",
+                frame.displayed_mips,
                 x3_sky_phase
             );
             sky_plane = std::move(sky.indices);
@@ -745,6 +887,18 @@ class GameplayRenderer::Impl
                     mode,
                     &alias_coverage
                 );
+                // ROM reads pixels after screen clipping and before depth tests.
+                if (traffic)
+                    for (const auto& record : alias_coverage.records)
+                    {
+                        const auto& sprite = map.aliases.sprites.at(record.sprite);
+                        const auto entity = record.is_static ? 0 :
+                            map.aliases.row_entity_ids.at(map.gameplay_row).at(record.state);
+                        const bool extra_fog = snapshot.castle_visuals && entity >= 0x5820 && entity < 0x5826;
+                        const bool native_castle = !map.flames.empty() && map.flames.front().sprite_base < map.native_sprites;
+                        if (native_castle || (!sprite.reference_flame && !extra_fog))
+                            traffic->sprite(map.traffic_layout, sprite);
+                    }
             }
         }
         if (snapshot.death_view)
@@ -763,12 +917,10 @@ class GameplayRenderer::Impl
             mirror_x(result.world);
             mirror_x(result.composite);
         }
-        if (snapshot.intermission_stats)
-            draw_intermission(result.composite, map.intermission_qpics, *snapshot.intermission_stats, render_width(), render_height());
         const auto palette = map.weapon.palette(snapshot.weapon_frame & 255);
-        const auto color_word = [&](std::uint8_t index) {
+        const auto color_word = [&](std::uint8_t index, bool ui = false) {
             auto word =
-                mode.textures ? read_u16(palette, 2U * index) : snes_color_word(map.world.untextured_palette.at(index));
+                (mode.textures || ui) ? read_u16(palette, 2U * index) : snes_color_word(map.world.untextured_palette.at(index));
             if (snapshot.pickup_bonus_ticks || snapshot.eye_contents == -3 || snapshot.eye_contents == -4 ||
                 snapshot.eye_contents == -5 ||
                 (!x2 && (snapshot.damage_tint || snapshot.muzzle_tint)))
@@ -792,9 +944,45 @@ class GameplayRenderer::Impl
             std::array<std::uint16_t, 256> colors{};
             for (std::size_t i = 0; i < colors.size(); ++i)
                 colors[i] = color_word(static_cast<std::uint8_t>(i));
-            result.visible_x3_bgr555 = gameplay_x3_visible(result.composite, map.weapon, visible_weapon_frame,
+            result.visible_bgr555 = gameplay_x3_visible(result.composite, map.weapon, visible_weapon_frame,
                 map.first_software_pose, render_height(), colors);
         }
+        if (snapshot.intermission_stats)
+        {
+            if (x2)
+            {
+                result.visible_bgr555.reserve(256 * kIntermissionHeight * 2);
+                for (int y = 0; y < kPlayableWorldHeight; ++y)
+                    for (int x = 0; x < 256; ++x)
+                    {
+                        const auto word = color_word(result.composite[(y / 2) * kLogicalWidth + x / 2]);
+                        result.visible_bgr555.push_back(std::uint8_t(word));
+                        result.visible_bgr555.push_back(std::uint8_t(word >> 8));
+                    }
+            }
+            if (lower)
+                return result;
+
+            // Both passes use one frozen pose, light mask, actors and surface clock.
+            // X3's last gameplay texel already covers scanline 200.
+            const auto tail = render(snapshot, options, true);
+            constexpr int pitch = 256 * 2;
+            const int scale = x2 ? 2 : 3;
+            const int covered = render_height() * scale;
+            const int shift = intermission_shift(active_render_scale) * scale;
+            if (covered > kPlayableWorldHeight)
+            {
+                result.visible_bgr555.resize(covered * pitch);
+                std::copy_n(result.visible_bgr555.begin() + (kPlayableWorldHeight - 1) * pitch, pitch,
+                            result.visible_bgr555.begin() + kPlayableWorldHeight * pitch);
+            }
+            result.visible_bgr555.insert(result.visible_bgr555.end(),
+                tail.visible_bgr555.begin() + (covered - shift) * pitch,
+                tail.visible_bgr555.begin() + (kIntermissionHeight - shift) * pitch);
+            draw_intermission(result.visible_bgr555, map.intermission_qpics, *snapshot.intermission_stats, color_word);
+        }
+        if (textures)
+            result.frame_textures = textures->finish();
         result.pixels.reserve(result.composite.size());
         for (const auto index : result.composite)
         {
@@ -846,6 +1034,13 @@ class GameplayRenderer::Impl
               {"coverage", packed_alias_inspection(snapshot.native_camera, map.aliases, map.gameplay_row, alias_coverage)}}},
             {"surface", std::move(sky_inspection)}
         };
+        if (snapshot.castle_visuals)
+            result.inspection["castleVisuals"] = {{"clock", snapshot.start_texture_clock},
+                                                  {"pressedButtons", snapshot.pressed_buttons}};
+        if (mode.mipmaps)
+            result.inspection["mipmaps"] = true;
+        if (options.mip_demand && snapshot.technique == 4 && !snapshot.intermission_stats)
+            result.inspection["mipDemand"] = inspect_mip_demand(frame, map.world, snapshot.native_camera);
         if (slipgate_texture >= 0)
         {
             std::uint32_t pixel_hash = 2166136261U;
@@ -883,9 +1078,9 @@ impl_(std::make_unique<Impl>(pak, maps))
 {
 }
 GameplayRenderer::~GameplayRenderer() = default;
-GameplayFrame GameplayRenderer::render(const GameplayRenderSnapshot& snapshot)
+GameplayFrame GameplayRenderer::render(const GameplayRenderSnapshot& snapshot, GameplayRenderOptions options)
 {
-    return impl_->render(snapshot);
+    return impl_->render(snapshot, options);
 }
 
 } // namespace quake_bsp_reference

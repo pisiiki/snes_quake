@@ -7,9 +7,9 @@
 GSU_CACHE_KERNEL_BEGIN TextureLoadShadedContourROM
         CopyShadedViewContour
 
-        ; Publish the same continuation state as the per-vertex helper.
+        ; The count is unchanged. Return the accumulated outcode in R7.
 TexturePublishShadedContourROM:
-        PublishShadedViewContour
+        sm      (CONVEX_INDEX_PTR), R10
         move    R12, #$70
         from    R13
         ljmp    R12
@@ -37,17 +37,7 @@ WORLD_RAW_CONTOUR_MARKER = 127
 ; axis. Multiplication by 64 produces base<<8 | residual<<6 modulo 65536.
 ; R5 is the packed X/Y word and R6 the Z/residual word.
 .macro TEX_READ_AFFINE_UV first_shift, second_shift, s_bias, t_bias, table_mode, swapped, short_ret
-        from    R6
-  .repeat first_shift
-        lsr
-  .endrepeat
-        to      R1
-        and     R11
-  .repeat second_shift-first_shift
-        lsr
-  .endrepeat
-        to      R2
-        and     R11
+        ; X/Y/Z residuals were decoded between the view writes in R3/R4/R2.
         from    R5
   .if first_shift = 2
         lob
@@ -55,14 +45,32 @@ WORLD_RAW_CONTOUR_MARKER = 127
         hib
   .endif
         swap
-        add     R1
+  .if first_shift = 2
+        add     R3
+  .else
+        add     R4
+  .endif
   .ifblank table_mode
         iwt     R1, #s_bias
   .else
         lm      R1, (TEXTURE_CUR_S)
   .endif
+  .ifblank swapped
+        add     R1
+        ; Write S now so its 10-cycle RAM store drains during T computation.
+        stw     (R8)
+        inc     R8
+        inc     R8
+  .elseif swapped = 0
+        add     R1
+        ; Write S now so its 10-cycle RAM store drains during T computation.
+        stw     (R8)
+        inc     R8
+        inc     R8
+  .else
         to      R1
         add     R1
+  .endif
   .if second_shift = 4
         from    R5
         hib
@@ -72,71 +80,81 @@ WORLD_RAW_CONTOUR_MARKER = 127
   .endif
         swap
         to      R2
+  .if second_shift = 4
+        add     R4
+  .else
         add     R2
+  .endif
   .ifblank table_mode
         iwt     R0, #t_bias
-        to      R6
         sub     R2
-        move    R5, R1
     .ifnblank short_ret
-        bra     TextureAffineContourWriteCoordinates
-        nop
+        bra     TextureAffineContourWriteAfterT
+        stw     (R8)
     .else
-        GSU_ABSOLUTE_GOTO TextureAffineContourWriteCoordinates
+        GSU_ABSOLUTE_GOTO TextureAffineContourWriteAfterT, shared_delay
+        stw     (R8)
     .endif
   .else
         lm      R0, (TEXTURE_CUR_T)
-    .if swapped
-        to      R5
         sub     R2
-        move    R6, R1
+    .ifblank swapped
+      .ifnblank short_ret
+        bra     TextureDescriptorContourWriteAfterT
+        stw     (R8)
+      .else
+        GSU_ABSOLUTE_GOTO TextureDescriptorContourWriteAfterT, shared_delay
+        stw     (R8)
+      .endif
+    .elseif swapped = 0
+      .ifnblank short_ret
+        bra     TextureDescriptorContourWriteAfterT
+        stw     (R8)
+      .else
+        GSU_ABSOLUTE_GOTO TextureDescriptorContourWriteAfterT, shared_delay
+        stw     (R8)
+      .endif
     .else
-        to      R6
-        sub     R2
-        move    R5, R1
-    .endif
-    .ifnblank short_ret
-        bra     TextureDescriptorContourWriteCoordinates
-        nop
-    .else
-        GSU_ABSOLUTE_GOTO TextureDescriptorContourWriteCoordinates
+        stw     (R8)
+        inc     R8
+        inc     R8
+        move    R0, R1
+        GSU_ABSOLUTE_GOTO TextureDescriptorContourWriteAfterT, shared_delay
+        stw     (R8)
     .endif
   .endif
 .endmacro
 
-.macro TEXTURE_AFFINE_CONTOUR_LOOP vertex_loop, write_coordinates
+.macro TEXTURE_AFFINE_CONTOUR_LOOP vertex_loop, write_after_t
         lm      R10, (CONVEX_INDEX_PTR)
         lm      R9, (CONVEX_FACE_VERTICES)
-        sm      (CONVEX_OUTPUT_COUNT), R9
         iwt     R8, #TEXTURE_VIEW_A
         move    R7, #0
         iwt     R11, #$00C0
 vertex_loop:
-        movew   R3, (R10)
+        ldw     (R10)
+        add     R0
+        to      R3
+        add     R0
         from    R3
         add     R3
-        add     R0
-        move    R3, R0
-        add     R0
         iwt     R4, #PACKET_VIEW_CACHE
         with    R4
         add     R0
-  .repeat 2
-        movew   R0, (R4)
-        movew   (R8), R0
+        ; Batch all six RAM reads (view cache + packed vertex) before writing
+        ; TEXTURE_VIEW_A so no ldw stalls on the RAM write buffer.
+        ldw     (R4)
         inc     R4
         inc     R4
-        inc     R8
-        inc     R8
-  .endrepeat
-        movew   R0, (R4)
+        movew   R1, (R4)
         inc     R4
         inc     R4
         movew   R2, (R4)
-        movew   (R8), R0
+        inc     R4
+        inc     R4
+        movew   R6, (R4)
         with    R7
-        or      R2
-        inc     R8
+        or      R6
         iwt     R4, #VERTICES
         with    R4
         add     R3
@@ -144,20 +162,39 @@ vertex_loop:
         inc     R4
         inc     R4
         movew   R6, (R4)
+        ; Each pair of shifts leaves the next Q2 residue under the $C0 mask.
+        ; The stores and increments preserve R0 between shifts.
+        stw     (R8)
+        from    R6
+        lsr
+        lsr
+        to      R3
+        and     R11
+        inc     R8
+        inc     R8
+        movew   (R8), R1
+        lsr
+        lsr
+        to      R4
+        and     R11
+        inc     R8
+        inc     R8
+        movew   (R8), R2
+        lsr
+        lsr
+        to      R2
+        and     R11
+        inc     R8
         jmp     R12
         inc     R8
-write_coordinates:
-        movew   (R8), R5
-        inc     R8
+write_after_t:
         inc     R8
         inc     R10
         inc     R10
-        movew   (R8), R6
-        inc     R8
         dec     R9
         bne     vertex_loop
         inc     R8
-        PublishShadedViewContour
+        sm      (CONVEX_INDEX_PTR), R10
         move    R12, #$70
         from    R13
         ljmp    R12
@@ -182,22 +219,17 @@ TextureLookupAffineWorldCoordinatesROM:
         romb
         GSU_SET_ROM_BUFFER_ADDRESS R4
         getb
-        swap
-        rol
-        rol
-        rol
   .ifdef PLAYABLE_WORLD_AFFINE_UV_VARIANTS_CODE
-        rol
-  .endif
-  .ifdef PLAYABLE_WORLD_AFFINE_UV_VARIANTS_CODE
-        and     #7
+        umult   #8
+        hib
         lsr
         bcc     :+
         nop
         add     #4
 :
   .else
-        and     #3
+        umult   #4
+        hib
   .endif
         move    R6, R0
         bne     TextureLoadShadedAffineContourROM
@@ -210,8 +242,8 @@ TextureAffineUseCoordinateStream:
         with    R4
         sub     #3
         GSU_SET_ROM_BUFFER_ADDRESS R4
-        BSP_ROM_LOAD_BYTE R1
-        from    R1
+        getb
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
         lsr
         lsr
         lsr
@@ -256,11 +288,10 @@ TextureAffineUseCheckedStream:
   .endif
         ibt     R12, #$70
         iwt     R0, #.loword(TextureBeginCoordinateStream)
-        from    R0
         ljmp    R12
         nop
 
-GSU_CACHE_KERNEL_BEGIN TextureLoadShadedAffineContourROM
+TextureLoadShadedAffineContourROM:
         iwt     R12, #.loword(TextureAffineReadXY)
         dec     R6
         beq     TextureAffineContourSetup
@@ -289,7 +320,10 @@ GSU_CACHE_KERNEL_BEGIN TextureLoadShadedAffineContourROM
         iwt     R12, #.loword(TextureAffineReadVariant4)
   .endif
 TextureAffineContourSetup:
-        TEXTURE_AFFINE_CONTOUR_LOOP TextureLoadShadedAffineVertex, TextureAffineContourWriteCoordinates
+        ; TextureLookupAffineWorldCoordinatesROM entered via LJMP (CBR already covers
+        ; all <= 512B through TextureAffineReadVariant4), so omitting CACHE avoids
+        ; flushing and double-reloading this cache line (+80 ticks) on every affine face.
+        TEXTURE_AFFINE_CONTOUR_LOOP TextureLoadShadedAffineVertex, TextureAffineContourWriteAfterT
 
 TextureAffineReadXY:
         TEX_READ_AFFINE_UV 2, 4, WORLD_AFFINE_UV_S_X, WORLD_AFFINE_UV_T_Y, , , 1
@@ -312,10 +346,10 @@ entry:
         TEX_AFFINE_VARIANT TextureAffineReadVariant3, 3
         TEX_AFFINE_VARIANT TextureAffineReadVariant4, 4
   .endif
-GSU_CACHE_KERNEL_END TextureLoadShadedAffineContourROM
+.assert (* - TextureLookupAffineWorldCoordinatesROM) <= GSU_CACHE_BYTES - GSU_CACHE_LINE_BYTES, error, "Affine contour kernel escaped LJMP cache window"
 
   .ifdef PLAYABLE_WORLD_AFFINE_UV_DESCRIPTOR_CODE
-GSU_CACHE_KERNEL_BEGIN TextureLoadShadedDescriptorContourROM
+TextureLoadShadedDescriptorContourROM:
         with    R6
         sub     #7
         iwt     R12, #.loword(TextureDescriptorReadXY)
@@ -340,7 +374,8 @@ GSU_CACHE_KERNEL_BEGIN TextureLoadShadedDescriptorContourROM
         nop
         iwt     R12, #.loword(TextureDescriptorReadSwappedYZ)
 TextureDescriptorContourSetup:
-        TEXTURE_AFFINE_CONTOUR_LOOP TextureLoadShadedDescriptorVertex, TextureDescriptorContourWriteCoordinates
+        cache
+        TEXTURE_AFFINE_CONTOUR_LOOP TextureLoadShadedDescriptorVertex, TextureDescriptorContourWriteAfterT
 TextureDescriptorReadXY:
         TEX_READ_AFFINE_UV 2, 4, 0, 0, 1, 0, 1
 TextureDescriptorReadXZ:
@@ -353,7 +388,7 @@ TextureDescriptorReadSwappedXZ:
         TEX_READ_AFFINE_UV 2, 6, 0, 0, 1, 1
 TextureDescriptorReadSwappedYZ:
         TEX_READ_AFFINE_UV 4, 6, 0, 0, 1, 1
-GSU_CACHE_KERNEL_END TextureLoadShadedDescriptorContourROM
+.assert (* - TextureDescriptorContourSetup) <= GSU_CACHE_BYTES - GSU_CACHE_LINE_BYTES, error, "Descriptor contour kernel exceeds cache window"
 
   .ifdef WORLD_RAW_CONTOUR_DIRECTORY_BANK
 ; Bucket (face XOR (face >> 6)) & 63. Within that bucket, the upper

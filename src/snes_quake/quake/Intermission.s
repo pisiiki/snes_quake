@@ -91,6 +91,9 @@ IntermissionService:
         lda     #1
         sta     f:walk_pending_yaw_valid
         sta     a:w_pending
+.ifdef PANEL_CHR_SEEK
+        stz     a:.loword(PanelCursor)
+.endif
         lda     #2
         sta     f:intermission_phase
         lda     #2*QC_VIDEO_RATE
@@ -112,7 +115,7 @@ IntermissionService:
         stz     a:w_velocity_y
         stz     a:w_velocity_z
         jsl     GameplayPublishPose
-.if .defined(PLAYABLE_LARGE_DISTANCE_CACHE) || .defined(QC_TERMINAL_EPISODE_EXIT)
+.if .defined(PLAYABLE_LARGE_DISTANCE_CACHE) || .defined(QC_INTERMISSION_SINGLE_CACHE)
   .ifdef PLAYABLE_MAP_ID
         jsl     IntermissionPrepare
   .else

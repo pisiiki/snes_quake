@@ -11,6 +11,13 @@ BRUSH_ENTRANCE_VARIANTS = QC_ENTRANCE_COUNT
 BRUSH_ENTRANCE_VARIANTS = 0
 .endif
 
+.if .defined(BRUSH_SINGLE_BANK_STREAMS) && .defined(PLAYABLE_AXIAL_NODE_RECORDS) && BSP_BRUSH_TEN_BIT_LINKS
+BRUSH_BATCH_FACING = 1
+.endif
+.if PACKET_BATCH_SELECTOR && .defined(BRUSH_SINGLE_BANK_STREAMS)
+BRUSH_SHARED_LINK_CACHE = 1
+.endif
+
 BRUSH_STATE                   = GSU_FACE_PLANES_OFFSET
 BRUSH_BUILD_RETURN            = BRUSH_STATE + $00
 BRUSH_LOAD_RETURN             = BRUSH_STATE + $02
@@ -38,6 +45,7 @@ BRUSH_OVERFLOW                = BRUSH_STATE + $2C
 BRUSH_TRAVERSAL_SP            = BRUSH_STATE + $2E
 BRUSH_CURRENT_NODE            = BRUSH_STATE + $30
 BRUSH_NODE_PLANE              = BRUSH_STATE + $32
+BRUSH_PAINTER_CURSOR          = BRUSH_NODE_PLANE ; Axial nodes never spill their plane.
 BRUSH_NODE_FRONT              = BRUSH_STATE + $34
 BRUSH_NODE_BACK               = BRUSH_STATE + $36
 BRUSH_NODE_FIRST_FACE         = BRUSH_STATE + $38
@@ -79,7 +87,7 @@ BRUSH_EXTERNAL_ACTIVE_HI      = BRUSH_STATE + $88
 ; command links are read, so every retained field is published before use.
 BRUSH_SLOT_TABLE              = BRUSH_STATE + $0100
 BRUSH_SLOT_RECORD_BYTES       = 8
-BRUSH_SLOT_COUNT              = BSP_BRUSH_ENTITY_SLOT_COUNT + BSP_BRUSH_VSTATIC_COUNT + BSP_EXTERNAL_BSP_FLY_EXTRA_SLOT_COUNT
+BRUSH_SLOT_COUNT              = BSP_BRUSH_ENTITY_SLOT_COUNT + BSP_BRUSH_VSTATIC_COUNT + BSP_EXTERNAL_BSP_EXTRA_SLOT_COUNT
 BRUSH_SLOT_ORIGIN_X_Q3        = 0
 BRUSH_SLOT_ORIGIN_Y_Q3        = 2
 BRUSH_SLOT_ORIGIN_Z_Q3        = 4
@@ -124,7 +132,7 @@ BRUSH_OVERFLOW_STATE          = $0008
 .assert BSP_BRUSH_FRAGMENT_BUCKET_RECORD_BYTES = 8, error, "Brush bucket parent-node ABI changed"
 .assert BSP_BRUSH_FRAGMENT_VARIANT_RECORD_BYTES = 24, error, "Brush variant bounds ABI changed"
 .assert BRUSH_BOUNDS_ORIGIN_Z_Q3 + 2 <= BRUSH_SLOT_TABLE, error, "Brush bounds state overlaps slot table"
-.assert BRUSH_EXTERNAL_ACTIVE_HI + 2 <= BRUSH_STATE + $8A, error, "External fly state overlaps arbiter state"
+.assert BRUSH_EXTERNAL_ACTIVE_HI + 2 <= BRUSH_STATE + $8A, error, "External live state overlaps arbiter state"
 
 ; Alias state survives the complete mixed-token replay, so place it after the
 ; brush slot table rather than in the phase-overlaid build/raster words.
@@ -133,132 +141,147 @@ ALIAS_STATE                    = BRUSH_SLOT_TABLE + BRUSH_SLOT_COUNT * BRUSH_SLO
 ; Keep command feature bits in persistent alias state so every projection and
 ; near-clip phase leaves the later mixed-token dispatch unchanged.
 BRUSH_OVERLAY_FLAGS            = ALIAS_STATE + $72
-; Fly aliases follow the complete opaque pass. Its projection cache holds a
+; Live aliases follow the complete opaque pass. Its projection cache holds a
 ; one-bit coverage mask for the current alias; one polygon uses the remainder.
-FLY_MASK_TOKEN                = ALIAS_STATE + $74
+OCCLUSION_MASK_TOKEN                = ALIAS_STATE + $74
+OCCLUSION_MASK_SCALE_X3             = ALIAS_STATE + $76
+OCCLUSION_MASK_BAIL_RETURN          = ALIAS_STATE + $78
 ; Transient mask-rasterization state lives in dead low-RAM (< $0200) clip slots
-; (saved/restored by FlyMaskSaveState/FlyBrushMaskFinish; disjoint from any
-; BRUSH_ARB_* words touched by FlyBrushVisibility / BrushArbiterStoreCurrent).
-FLY_MASK_ROM_RETURN           = CLIP_BY
-FLY_MASK_LINK                 = CLIP_BX
-FLY_MASK_Y                    = CLIP_FACTOR
-FLY_MASK_LAST_Y               = CLIP_BASE_RIGHT
-FLY_MASK_X                    = CLIP_V0_DEPTH
-FLY_MASK_LAST_X               = CLIP_V1_RIGHT
-FLY_MASK_DEPTH                = ALIAS_STATE + $82
-FLY_MASK_FIRST_Y              = ALIAS_STATE + $84
-FLY_MASK_DEPTH_RETURN         = CLIP_DELTA_UP
-FLY_MASK_WORLD_ROW_MODE       = CLIP_BASE_UP ; 0=brush,1=world,3=world behind
-FLY_MASK_WORLD_REMAINING      = CLIP_DELTA_RIGHT
+; (saved/restored by OcclusionMaskSaveState/BrushMaskFinish; disjoint from any
+; BRUSH_ARB_* words touched by BrushVisibility / BrushArbiterStoreCurrent).
+OCCLUSION_MASK_ROM_RETURN           = CLIP_BY
+OCCLUSION_MASK_LINK                 = CLIP_BX
+OCCLUSION_MASK_Y                    = CLIP_FACTOR
+OCCLUSION_MASK_LAST_Y               = CLIP_BASE_RIGHT
+OCCLUSION_MASK_X                    = CLIP_V0_DEPTH
+OCCLUSION_MASK_LAST_X               = CLIP_V1_RIGHT
+OCCLUSION_MASK_DEPTH                = ALIAS_STATE + $82
+OCCLUSION_MASK_FIRST_Y              = ALIAS_STATE + $84
+OCCLUSION_MASK_DEPTH_RETURN         = CLIP_DELTA_UP
+OCCLUSION_MASK_WORLD_ROW_MODE       = CLIP_BASE_UP ; 0=brush,1=world,3=world behind
+OCCLUSION_MASK_WORLD_REMAINING      = CLIP_DELTA_RIGHT
 .ifdef PLAYABLE_MAP_ID
-  .if (BSP_RENDER_SCALE = 2) && .defined(PLAYABLE_EMPTY_COMPOSED) && .defined(PLAYABLE_PAIRED_WORLD_CODE) && ((PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID))
-FLY_MASK_BATCH_WORLD_CLAIMS   = 1
+  .if (BSP_RENDER_SCALE = 2) && .defined(PLAYABLE_EMPTY_COMPOSED) && .defined(PLAYABLE_PAIRED_WORLD_CODE) && ((PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID))
+OCCLUSION_MASK_BATCH_WORLD_CLAIMS   = 1
   .elseif .defined(PLAYABLE_E1M1_MAP_ID) && (BSP_RENDER_SCALE = 3)
-FLY_MASK_BATCH_WORLD_CLAIMS   = .defined(PLAYABLE_PAIRED_WORLD_CODE) && .defined(QC_NAIL_COUNT) && (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID)
+OCCLUSION_MASK_BATCH_WORLD_CLAIMS   = .defined(PLAYABLE_EMPTY_COMPOSED) && .defined(PLAYABLE_PAIRED_WORLD_CODE) && ((PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID))
   .else
-FLY_MASK_BATCH_WORLD_CLAIMS   = .defined(PLAYABLE_PAIRED_WORLD_CODE) && .defined(QC_NAIL_COUNT) && (BSP_RENDER_SCALE = 2)
+OCCLUSION_MASK_BATCH_WORLD_CLAIMS   = .defined(PLAYABLE_PAIRED_WORLD_CODE) && .defined(QC_NAIL_COUNT) && (BSP_RENDER_SCALE = 2)
   .endif
 .else
-FLY_MASK_BATCH_WORLD_CLAIMS   = .defined(PLAYABLE_PAIRED_WORLD_CODE) && .defined(QC_NAIL_COUNT) && (BSP_RENDER_SCALE = 2)
+OCCLUSION_MASK_BATCH_WORLD_CLAIMS   = .defined(PLAYABLE_PAIRED_WORLD_CODE) && .defined(QC_NAIL_COUNT) && (BSP_RENDER_SCALE = 2)
 .endif
-FLY_MASK_CURSOR_SAVED_OFFSET  = ALIAS_STATE + $8C
-FLY_MASK_CURSOR_SAVED_BIT     = ALIAS_STATE + $8E
+OCCLUSION_MASK_CURSOR_SAVED_OFFSET  = ALIAS_STATE + $8C
+OCCLUSION_MASK_CURSOR_SAVED_BIT     = ALIAS_STATE + $8E
 .if BSP_START_LARGE_PACKET
 ; The alias pass follows all opaque brush raster work and can reuse its
-; retired projected polygons. Alias reentry uses its own FLY_MASK_SCREEN.
-FLY_MASK_BITS                 = GSU_BRUSH_ARBITER_SCREEN_OFFSET
+; retired projected polygons. Alias reentry uses its own OCCLUSION_MASK_SCREEN.
+OCCLUSION_MASK_BITS                 = GSU_BRUSH_ARBITER_SCREEN_OFFSET
 .else
-FLY_MASK_BITS                 = GSU_PROJECTION_CACHE_OFFSET
+OCCLUSION_MASK_BITS                 = GSU_PROJECTION_CACHE_OFFSET
 .endif
 .ifdef PLAYABLE_MAP_ID
 ; Billboard bounds clip every mask lookup to the active raster rows.
-; Keep the 128-pixel stride used by FLY_MASK_BIT in both scales.
-FLY_MASK_BYTES                = BSP_LOGICAL_WIDTH * BSP_VIEW_HEIGHT / 8
+; Keep the 128-pixel stride used by OCCLUSION_MASK_BIT in both scales, and keep
+; OCCLUSION_MASK_SCREEN/BOUNDS/RECT at X2's offset so X2 and X3 share Bank-$6F kernels.
+OCCLUSION_MASK_BYTES                = BSP_LOGICAL_WIDTH * BSP_VIEW_HEIGHT / 8
+OCCLUSION_MASK_SCREEN               = OCCLUSION_MASK_BITS + BSP_LOGICAL_WIDTH * 100 / 8
 .else
-FLY_MASK_BYTES                = BSP_LOGICAL_WIDTH * BSP_LOGICAL_HEIGHT / 8
+OCCLUSION_MASK_BYTES                = BSP_LOGICAL_WIDTH * BSP_LOGICAL_HEIGHT / 8
+OCCLUSION_MASK_SCREEN               = OCCLUSION_MASK_BITS + OCCLUSION_MASK_BYTES
 .endif
-FLY_MASK_SCREEN               = FLY_MASK_BITS + FLY_MASK_BYTES
-.if .defined(E1M1_FLY_LARGE_PACKET) .or .defined(PLAYABLE_LARGE_VERTEX_PACKET)
+.if .defined(E1M1_LARGE_PACKET) .or .defined(PLAYABLE_LARGE_VERTEX_PACKET)
 ; The enlarged E1M1 packets leave too little row staging for a state backup.
 ; Packet views end before the retired remap space used during alias draws.
-FLY_MASK_BACKUP               = GSU_VERTEX_REMAP_OFFSET + GSU_VALID_CAPACITY * 8
+OCCLUSION_MASK_BACKUP               = GSU_VERTEX_REMAP_OFFSET + GSU_VALID_CAPACITY * 8
+.elseif .defined(PLAYABLE_BASIC_PACKET_VERTICES) && .defined(QC_OGRE_FIRE)
+; The world ownership plane occupies the retired leaf heads. Reserve the
+; end of the retired admission sidecars for the backup, above the screen bits.
+OCCLUSION_MASK_BACKUP               = GSU_PACKET_SIDECARS_OFFSET + GSU_PACKET_SIDECARS_BYTES - $300
 .elseif .defined(PLAYABLE_BASIC_PACKET_VERTICES)
 ; The wider packet moves the mover variants into the ordinary backup slot.
 ; Keep the backup after both alias masks and the world bounds instead.
-FLY_MASK_BACKUP               = FLY_MASK_WORLD_BITS + FLY_MASK_BYTES
+OCCLUSION_MASK_BACKUP               = OCCLUSION_MASK_WORLD_BITS + OCCLUSION_MASK_BYTES
 .elseif .defined(QC_KNIGHT_ROSTER)
 ; Reserve the final $300 bytes above the staged poses and mover variants.
-FLY_MASK_BACKUP               = GSU_RASTER_SCRATCH_OFFSET - $300
-.assert GSU_ENTRANCE_VARIANTS_OFFSET <= FLY_MASK_BACKUP, error, "Knight poses overlap the fly mask backup"
+OCCLUSION_MASK_BACKUP               = GSU_RASTER_SCRATCH_OFFSET - $300
+.assert GSU_ENTRANCE_VARIANTS_OFFSET <= OCCLUSION_MASK_BACKUP, error, "Knight poses overlap the live mask backup"
 .ifdef GSU_ENTRANCE_VARIANTS_BYTES
-.assert GSU_ENTRANCE_VARIANTS_OFFSET + GSU_ENTRANCE_VARIANTS_BYTES <= FLY_MASK_BACKUP, error, "Mover variants overlap the fly mask backup"
+.assert GSU_ENTRANCE_VARIANTS_OFFSET + GSU_ENTRANCE_VARIANTS_BYTES <= OCCLUSION_MASK_BACKUP, error, "Mover variants overlap the live mask backup"
 .endif
 .elseif BSP_BRUSH_REMAP_SCRATCH
 ; The opaque brush rows have retired before this alias-only geometry/depth
 ; reentry. It never stages materials/rows, so its state backup survives.
-FLY_MASK_BACKUP               = GSU_BRUSH_ROW_STAGE_OFFSET
+OCCLUSION_MASK_BACKUP               = GSU_BRUSH_ROW_STAGE_OFFSET
 .else
-FLY_MASK_BACKUP               = GSU_LIGHTMAP_ROW_STAGE_OFFSET
+OCCLUSION_MASK_BACKUP               = GSU_LIGHTMAP_ROW_STAGE_OFFSET
 .endif
 ; Alias ordering has retired before any billboard sample asks for visibility.
-FLY_MASK_REMAINING            = ALIAS_STATE + $6E
-FLY_MASK_CEILING              = ALIAS_STATE + $70
+OCCLUSION_MASK_REMAINING            = ALIAS_STATE + $6E
+OCCLUSION_MASK_CEILING              = ALIAS_STATE + $70
 ; Per-frame XY bounds reject disjoint polygons. Reverse painter ownership
 ; must still claim covered pixels whose final world depth is behind the alias.
-FLY_MASK_BOUNDS               = FLY_MASK_SCREEN + CONVEX_VERTEX_CAPACITY * TEXTURE_SHADE_SCREEN_RECORD_BYTES
-FLY_MASK_BOUNDS_BYTES         = GSU_PACKET_FACE_CAPACITY * 4
-FLY_MASK_RECT_FIRST_X         = FLY_MASK_BOUNDS + FLY_MASK_BOUNDS_BYTES
-FLY_MASK_RECT_LAST_X          = FLY_MASK_RECT_FIRST_X + 2
-FLY_MASK_RECT_LAST_Y          = FLY_MASK_RECT_LAST_X + 2
-.assert FLY_MASK_RECT_LAST_Y + 2 <= GSU_PROJECTION_CACHE_GUARD_OFFSET, error, "Fly world bounds exceed retired projection cache"
+OCCLUSION_MASK_BOUNDS               = OCCLUSION_MASK_SCREEN + CONVEX_VERTEX_CAPACITY * TEXTURE_SHADE_SCREEN_RECORD_BYTES
+OCCLUSION_MASK_BOUNDS_BYTES         = GSU_PACKET_FACE_CAPACITY * 4
+OCCLUSION_MASK_RECT_FIRST_X         = OCCLUSION_MASK_BOUNDS + OCCLUSION_MASK_BOUNDS_BYTES
+OCCLUSION_MASK_RECT_LAST_X          = OCCLUSION_MASK_RECT_FIRST_X + 2
+OCCLUSION_MASK_RECT_LAST_Y          = OCCLUSION_MASK_RECT_LAST_X + 2
+.assert OCCLUSION_MASK_RECT_LAST_Y + 2 <= GSU_PROJECTION_CACHE_GUARD_OFFSET, error, "Live world bounds exceed retired projection cache"
 .if .defined(PLAYABLE_PAIRED_EXPANDED_GRID) && !BSP_START_LARGE_PACKET && (GSU_LIGHTMAP_ROW_STAGE_BYTES < GSU_LIGHTMAP_TALL_CHUNK_ROWS * 16 + GSU_LIGHTMAP_CACHE_BYTES)
-.assert FLY_MASK_RECT_LAST_Y + 2 <= GSU_PROJECTION_CACHE_GUARD_OFFSET - GSU_LIGHTMAP_CACHE_BYTES, error, "Fly world bounds overlap extended paired grid"
+.assert OCCLUSION_MASK_RECT_LAST_Y + 2 <= GSU_PROJECTION_CACHE_GUARD_OFFSET - GSU_LIGHTMAP_CACHE_BYTES, error, "Live world bounds overlap extended paired grid"
 .endif
-.if .defined(E1M1_FLY_LARGE_PACKET) || .defined(QC_DOG_FIRST)
+.if .defined(E1M1_LARGE_PACKET) || .defined(QC_DOG_FIRST) || .defined(QC_OGRE_FIRE)
 ; Alias drawing can reuse the leaf heads after mixed-token construction.
-FLY_MASK_WORLD_BITS           = GSU_BRUSH_LEAF_HEADS_OFFSET
-.assert FLY_MASK_WORLD_BITS + FLY_MASK_BYTES <= GSU_BRUSH_LEAF_HEADS_END, error, "Fly ownership plane exceeds retired leaf heads"
+OCCLUSION_MASK_WORLD_BITS           = GSU_BRUSH_LEAF_HEADS_OFFSET
+.assert OCCLUSION_MASK_WORLD_BITS + OCCLUSION_MASK_BYTES <= GSU_BRUSH_LEAF_HEADS_END, error, "Live ownership plane exceeds retired leaf heads"
 .else
-FLY_MASK_WORLD_BITS           = FLY_MASK_RECT_LAST_Y + 2
-.assert FLY_MASK_WORLD_BITS + FLY_MASK_BYTES <= GSU_PROJECTION_CACHE_GUARD_OFFSET, error, "World ownership plane exceeds retired projection cache"
+OCCLUSION_MASK_WORLD_BITS           = OCCLUSION_MASK_RECT_LAST_Y + 2
+.assert OCCLUSION_MASK_WORLD_BITS + OCCLUSION_MASK_BYTES <= GSU_PROJECTION_CACHE_GUARD_OFFSET, error, "World ownership plane exceeds retired projection cache"
 .endif
 .if BSP_BRUSH_REMAP_SCRATCH
 ; The material pool moved below persistent alias state. Screen storage now
 ; occupies its former upper boundary; both active ranges remain disjoint.
 .assert BRUSH_ARB_POOL_LIMIT <= ALIAS_STATE, error, "Cold material pool overlaps persistent alias state"
-.assert FLY_MASK_CURSOR_SAVED_BIT + 2 <= GSU_BRUSH_ARBITER_SCREEN_OFFSET, error, "Persistent fly mask state overlaps brush screen storage"
+.assert OCCLUSION_MASK_CURSOR_SAVED_BIT + 2 <= GSU_BRUSH_ARBITER_SCREEN_OFFSET, error, "Persistent live mask state overlaps brush screen storage"
 .else
-.assert FLY_MASK_WORLD_ROW_MODE + 2 <= BRUSH_ARB_POOL_BASE, error, "World row mode overlaps material pool"
-.assert FLY_MASK_WORLD_REMAINING + 2 <= BRUSH_ARB_POOL_BASE, error, "World claim count overlaps material pool"
-.assert FLY_MASK_CURSOR_SAVED_BIT + 2 <= BRUSH_ARB_POOL_BASE, error, "Mask cursor backup overlaps material pool"
+.assert OCCLUSION_MASK_WORLD_ROW_MODE + 2 <= BRUSH_ARB_POOL_BASE, error, "World row mode overlaps material pool"
+.assert OCCLUSION_MASK_WORLD_REMAINING + 2 <= BRUSH_ARB_POOL_BASE, error, "World claim count overlaps material pool"
+.assert OCCLUSION_MASK_CURSOR_SAVED_BIT + 2 <= BRUSH_ARB_POOL_BASE, error, "Mask cursor backup overlaps material pool"
 .endif
-.assert BSP_LOGICAL_WIDTH = 128, error, "Fly mask bit addressing requires 16-byte rows"
-.assert FLY_MASK_SCREEN + CONVEX_VERTEX_CAPACITY * TEXTURE_SHADE_SCREEN_RECORD_BYTES <= GSU_PROJECTION_CACHE_GUARD_OFFSET, error, "Fly mask and polygon escape the retired projection cache"
-.if .defined(E1M1_FLY_LARGE_PACKET) .or .defined(PLAYABLE_LARGE_VERTEX_PACKET)
-.assert !BSP_BRUSH_REMAP_SCRATCH, error, "Fly mask backup overlaps brush scratch"
-.assert !.defined(PLAYABLE_PACKET_SCREEN_REUSE_CODE), error, "Fly mask backup overlaps packet screen cache"
-.assert FLY_MASK_BACKUP + $300 <= GSU_BRUSH_LEAF_HEADS_OFFSET, error, "Fly mask backup overlaps ownership plane"
+.assert BSP_LOGICAL_WIDTH = 128, error, "Live mask bit addressing requires 16-byte rows"
+.assert OCCLUSION_MASK_SCREEN + CONVEX_VERTEX_CAPACITY * TEXTURE_SHADE_SCREEN_RECORD_BYTES <= GSU_PROJECTION_CACHE_GUARD_OFFSET, error, "Live mask and polygon escape the retired projection cache"
+.if .defined(E1M1_LARGE_PACKET) .or .defined(PLAYABLE_LARGE_VERTEX_PACKET)
+.assert !BSP_BRUSH_REMAP_SCRATCH, error, "Live mask backup overlaps brush scratch"
+.assert !.defined(PLAYABLE_PACKET_SCREEN_REUSE_CODE), error, "Live mask backup overlaps packet screen cache"
+.assert OCCLUSION_MASK_BACKUP + $300 <= GSU_BRUSH_LEAF_HEADS_OFFSET, error, "Live mask backup overlaps ownership plane"
+.elseif .defined(PLAYABLE_BASIC_PACKET_VERTICES) && .defined(QC_OGRE_FIRE)
+.assert GSU_PACKET_SCREEN_FACE_BITS + GSU_PACKET_SCREEN_FACE_BITS_BYTES <= OCCLUSION_MASK_BACKUP, error, "Packet screen bits overlap the live mask backup"
+.if GSU_REUSE_PAINTER_FACES
+.assert GSU_PAINTER_FACES_END <= OCCLUSION_MASK_BACKUP, error, "Painter list overlaps the live mask backup"
+.endif
 .elseif .defined(PLAYABLE_BASIC_PACKET_VERTICES)
-.assert FLY_MASK_BACKUP + $300 <= GSU_PROJECTION_CACHE_GUARD_OFFSET, error, "Fly mask backup exceeds the retired projection cache"
+.assert OCCLUSION_MASK_BACKUP + $300 <= GSU_PROJECTION_CACHE_GUARD_OFFSET, error, "Live mask backup exceeds the retired projection cache"
 .elseif .defined(QC_KNIGHT_ROSTER)
-.assert FLY_MASK_BACKUP + $300 <= GSU_RASTER_SCRATCH_OFFSET, error, "Fly mask backup overlaps raster scratch"
+.assert OCCLUSION_MASK_BACKUP + $300 <= GSU_RASTER_SCRATCH_OFFSET, error, "Live mask backup overlaps raster scratch"
 .elseif BSP_ALIAS_ENTITY_SUPPORTED .and BSP_BRUSH_REMAP_SCRATCH
-.assert FLY_MASK_BACKUP + $300 <= GSU_BRUSH_ROW_STAGE_OFFSET + GSU_BRUSH_ROW_STAGE_BYTES, error, "Fly mask backup escapes retired brush row staging"
+.assert OCCLUSION_MASK_BACKUP + $300 <= GSU_BRUSH_ROW_STAGE_OFFSET + GSU_BRUSH_ROW_STAGE_BYTES, error, "Live mask backup escapes retired brush row staging"
 .elseif BSP_ALIAS_ENTITY_SUPPORTED
-.assert FLY_MASK_BACKUP + $300 <= GSU_LIGHTMAP_ROW_STAGE_OFFSET + GSU_LIGHTMAP_ROW_STAGE_BYTES, error, "Fly mask backup escapes retired row staging"
+.assert OCCLUSION_MASK_BACKUP + $300 <= GSU_LIGHTMAP_ROW_STAGE_OFFSET + GSU_LIGHTMAP_ROW_STAGE_BYTES, error, "Live mask backup escapes retired row staging"
 .endif
-.assert GSU_RENDER_STATE_OFFSET + GSU_RENDER_STATE_BYTES <= $200, error, "Fly mask backup omits live renderer state"
+.assert GSU_RENDER_STATE_OFFSET + GSU_RENDER_STATE_BYTES <= $200, error, "Live mask backup omits live renderer state"
 .if !BSP_BRUSH_REMAP_SCRATCH
-.assert FLY_MASK_DEPTH_RETURN + 2 <= BRUSH_ARB_POOL_BASE, error, "Fly mask state overlaps the opaque lightmap pool"
+.assert OCCLUSION_MASK_DEPTH_RETURN + 2 <= BRUSH_ARB_POOL_BASE, error, "Live mask state overlaps the opaque lightmap pool"
 .endif
 
-; Return mask address in R10 (unless no_ptr is set), byte offset in R0, bit in R1,
-; and x>>3 in R2, for logical R2=x and R0=y.
-.macro FLY_MASK_BIT base, no_ptr
-  .repeat 4
+; Return mask address in R10 (unless no_ptr is set), byte offset in R0
+; (or dest_reg when given with no_ptr), bit in R1, and x>>3 in R2, for
+; logical R2=x and R0=y.
+.macro OCCLUSION_MASK_BIT base, no_ptr, dest_reg
+  .repeat 3
         add     R0
   .endrepeat
-        move    R3, R0
+        to      R3
+        add     R0
         from    R2
         and     #7
         iwt     R10, #GSU_PACKET_BIT_MASK_OFFSET
@@ -270,10 +293,13 @@ FLY_MASK_WORLD_BITS           = FLY_MASK_RECT_LAST_Y + 2
         lsr
   .endrepeat
         move    R2, R0
+  .ifnblank dest_reg
+        to      dest_reg
+  .endif
         add     R3
   .ifblank no_ptr
     .ifblank base
-        iwt     R10, #FLY_MASK_BITS
+        iwt     R10, #OCCLUSION_MASK_BITS
     .else
         iwt     R10, #base
     .endif
@@ -370,7 +396,7 @@ BrushClearLeafHeads:
         bne     BrushBuildPublish
         nop
         lm      R0, (BRUSH_OVERLAY_FLAGS)
-        and     #BSP_OVERLAY_FLY_STATICS
+        and     #BSP_OVERLAY_STATIC_BRUSHES
         beq     BrushBuildReplayReady
         nop
         jal     BrushBuildStaticLinks
@@ -418,9 +444,10 @@ BrushLoadVisualState:
         moves   R0, R0
         bne     BrushVisualStatePresent
         nop
-        iwt     R0, #BRUSH_OVERFLOW_STATE
+        move    R0, #BRUSH_OVERFLOW_STATE
         sm      (BRUSH_OVERFLOW), R0
-        GSU_ABSOLUTE_GOTO BrushLoadVisualStateDone
+        bra     BrushLoadVisualStateDone
+        nop
 BrushVisualStatePresent:
         dec     R0
         add     R0
@@ -436,7 +463,8 @@ BrushVisualStatePresent:
         sm      (BRUSH_FIRST_TRANSFORM), R0
         BSP_ROM_LOAD_WORD R0
         sm      (BRUSH_FIRST_TEXTURE), R0
-        BSP_ROM_LOAD_WORD R0            ; Reserved by QBSA v1.
+        with    R14                     ; gsu-lint: allow-r14-rom-buffer
+        add     #2                      ; Skip reserved QBSA v1 word.
         BSP_ROM_LOAD_BYTE R0
         sm      (BRUSH_TRANSFORM_COUNT), R0
         BSP_ROM_LOAD_BYTE R0
@@ -444,16 +472,15 @@ BrushVisualStatePresent:
 BrushLoadVisualStateDone:
         lm      R11, (BRUSH_LOAD_RETURN)
         ret
-        nop
 
 BrushBuildActiveLinks:
         sm      (BRUSH_LINK_RETURN), R11
-        move    R0, #0
+        sub     R0
         sm      (BRUSH_TRANSFORM_CURSOR), R0
-BrushTransformLoop:
 .if PACKET_BATCH_SELECTOR
         cache
 .endif
+BrushTransformLoop:
         lm      R0, (BRUSH_TRANSFORM_CURSOR)
         lm      R1, (BRUSH_TRANSFORM_COUNT)
         cmp     R1
@@ -542,7 +569,7 @@ BrushTransformInlineEnabled:
         GSU_ABSOLUTE_GOTO BrushTransformAdvance
 BrushTransformExternalCheck:
         lm      R0, (BRUSH_OVERLAY_FLAGS)
-        and     #BSP_OVERLAY_FLY_STATICS
+        and     #BSP_OVERLAY_STATIC_BRUSHES
         beq     BrushTransformExternalDemo
         nop
         GSU_ABSOLUTE_GOTO BrushTransformAdvance
@@ -567,9 +594,7 @@ BrushTransformFeatureReady:
         BSP_ROM_LOAD_WORD R0
         sm      (BRUSH_CURRENT_GEOMETRY_VARIANT), R0
 
-BrushReplayGeometryCall:
         jal     BrushBuildGeometryLinks
-.assert * - BrushReplayGeometryCall = 5, error, "Fly PVS JAL operand contract changed"
         nop
         GSU_ABSOLUTE_GOTO BrushTransformAdvance
 
@@ -759,10 +784,7 @@ BrushGeometryVisible:
 
         ; Publish the active geometry/origin under its entity slot.
         lm      R0, (BRUSH_CURRENT_SLOT)
-  .repeat 3
-        add     R0
-  .endrepeat
-                                        ; 8s.
+        umult   #8                      ; 8s (BRUSH_SLOT_COUNT <= 128).
         iwt     R10, #BRUSH_SLOT_TABLE
         with    R10
         add     R0
@@ -775,8 +797,25 @@ BrushGeometryVisible:
         movew   (R10), R7
         inc     R10
         inc     R10
+.if .defined(QC_E1M2_MOTION) && .defined(BRUSH_SINGLE_BANK_STREAMS)
+        .assert BSP_BRUSH_ENTITY_ID_MAX < $8000, error, "Brush entity IDs overlap slot moving flag"
+        ; Flag non-zero slot displacement in bit 15 so fragment consumers skip
+        ; re-reading all three origin axes per polygon.
+        lm      R1, (BRUSH_CURRENT_ENTITY)
+        from    R5
+        or      R6
+        or      R7
+        beq     @SlotOriginZero
+        nop
+        iwt     R0, #$8000
+        to      R1
+        or      R1
+@SlotOriginZero:
+        movew   (R10), R1
+.else
         lm      R0, (BRUSH_CURRENT_ENTITY)
         movew   (R10), R0
+.endif
 
         sub     R0
         sm      (BRUSH_CURRENT_BUCKET_CURSOR), R0
@@ -809,9 +848,7 @@ BrushBucketPresent:
         moves   R2, R2
         bne     BrushBucketAdvance        ; Static world owns solid leaves.
         nop
-BrushBucketPainterCall:
         jal     BrushMarkPainterAncestorsKeepCache
-.assert * - BrushBucketPainterCall = 5, error, "Fly PVS JAL operand contract changed"
 BrushFragmentLoop:
 .if .defined(PLAYABLE_MAP_ID) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_E1M1_X3_WORLD_CLIP))
         jal     BrushAppendActiveLink
@@ -869,12 +906,9 @@ BrushBuildActiveLinksDone:
         ret
         nop
 
-; R3 names a node. Return its painter-mask byte in R0, bit in R2, and byte
-; address in R10. Both the marker and traversal use this exact lookup.
+; R3 names a node. Return its painter-mask byte in R0, bit in R2, addr in R10.
 BrushPainterNodeBit:
-        ; The masked ordinal selects one of eight entries in a two-byte
-        ; doubling chain. R10 is dead until the final painter-mask address;
-        ; R11 can retain the caller link because this helper has no calls.
+        ; Masked ordinal selects one of 8 entries in a 2B doubling chain.
         move    R0, R3
         and     #7
         add     R0
@@ -942,34 +976,198 @@ BrushGeometryOutsideFrustumFromClip:
 BrushGeometryOutsideFrustumCached:
         cache
         sm      (BRUSH_BOUNDS_RETURN), R11
+        lm      R0, (YAW_COS)
+        jal     BrushBoundsAbs
+        move    R12, R0                 ; R12 = |yc|
+        lm      R0, (YAW_SIN)
+        jal     BrushBoundsAbs
+        move    R13, R0                 ; R13 = |ys|
+        lm      R5, (BRUSH_FLUSH_CURSOR)
+        sm      (BRUSH_TRAVERSAL_SP), R5
+        lm      R1, (BRUSH_FLUSH_REMAINING)
+        lm      R0, (PITCH_SIN)
+        moves   R0, R0
+        bne     @MarkPitched
+        nop
+        lm      R0, (PITCH_COS)
+        ibt     R2, #64
+        cmp     R2
+        beq     BrushFlushCullCachedLoop
+        nop
+@MarkPitched:
+        iwt     R0, #$8000
+        to      R1
+        or      R1                      ; Bit 15 = pitched flag; bits 0..14 = remaining
 BrushFlushCullCachedLoop:
-        lm      R10, (BRUSH_FLUSH_CURSOR)
-        movew   R0, (R10)
-        inc     R10
-        inc     R10
-        sm      (CLIP_RIGHT), R0
-        movew   R0, (R10)
-        inc     R10
-        inc     R10
-        sm      (CLIP_UP), R0
-        movew   R0, (R10)
-        inc     R10
-        inc     R10
-        sm      (CLIP_DEPTH), R0
-        movew   R0, (R10)
-        inc     R10
-        inc     R10
-        sm      (BRUSH_BOUNDS_EXTENT_X_Q2), R0
-        movew   R0, (R10)
-        inc     R10
-        inc     R10
-        sm      (BRUSH_BOUNDS_EXTENT_Y_Q2), R0
-        movew   R0, (R10)
-        inc     R10
-        inc     R10
-        sm      (BRUSH_BOUNDS_EXTENT_Z_Q2), R0
-        sm      (BRUSH_FLUSH_CURSOR), R10
+        ; Read extents directly from staged record (+6..+10); spill only if visible.
+        from    R5
+        to      R4
+        add     #6
+        movew   R2, (R4)                ; ex
+        inc     R4
+        inc     R4
+        movew   R3, (R4)                ; ey
+        inc     R4
+        inc     R4
+        movew   R10, (R4)               ; ez
+
+        move    R6, R12                 ; |yc|
+        move    R0, R2
+        jal     BrushBoundsMulCeilQ2
+        move    R7, R0                  ; ex*|yc|/4
+        move    R0, R3
+        jal     BrushBoundsMulCeilQ2
+        move    R8, R0                  ; ey*|yc|/4
+
+        move    R6, R13                 ; |ys|
+        move    R0, R3
+        jal     BrushBoundsMulCeilQ2
+        add     R7
+        move    R9, R0                  ; Forward = ex*|yc|/4 + ey*|ys|/4
+        move    R0, R2
+        jal     BrushBoundsMulCeilQ2
+        add     R8
+        move    R8, R0                  ; Right = ey*|yc|/4 + ex*|ys|/4
+
+        moves   R1, R1
+        bmi     BrushGeometryOutsidePitched
+        nop
+        from    R10
+        add     R10
+        add     R0
+        add     R0
+        add     R0
+        move    R10, R0                 ; Up = ez*64/4 = ez<<4
+        move    R0, R9                  ; Depth = forward*64/64 = forward
+        bra     BrushGeometryOutsideDepthReady
+        nop
+BrushGeometryOutsidePitched:
+        sm      (BRUSH_FLUSH_REMAINING), R1
+        move    R2, R10                 ; Preserve ez across BrushBoundsMulCeilQ2/Q6.
+        lm      R0, (PITCH_COS)
+        jal     BrushBoundsAbs
+        move    R6, R0
+        move    R0, R2
+        jal     BrushBoundsMulCeilQ2
+        move    R10, R0                 ; ez*|pc|/4
+        move    R0, R9
+        jal     BrushBoundsMulCeilQ6
+        move    R7, R0                  ; forward*|pc|/64
+
+        lm      R0, (PITCH_SIN)
+        jal     BrushBoundsAbs
+        move    R6, R0
+        move    R0, R9
+        jal     BrushBoundsMulCeilQ6
+        add     R10
+        move    R10, R0                 ; Up = ez*|pc|/4 + forward*|ps|/64
+        move    R0, R2
+        jal     BrushBoundsMulCeilQ2
+        add     R7                      ; Depth = forward*|pc|/64 + ez*|ps|/4
+        lm      R1, (BRUSH_FLUSH_REMAINING)
+BrushGeometryOutsideDepthReady:
+        move    R6, R0                  ; Keep raw depth Q6 for visible alias depth proof.
+
+        inc     R0
+        lsr
+        move    R7, R0
+        move    R0, R8
+        inc     R0
+        lsr
+        add     R7
+        move    R2, R0
+        move    R0, R10
+        inc     R0
+        lsr
+        add     R7
+        move    R3, R0
+
+        movew   R9, (R5)                ; CLIP_RIGHT (+0)
+        with    R9
+        asr
+        inc     R5
+        inc     R5
+        movew   R10, (R5)               ; CLIP_UP (+2)
+        with    R10
+        asr
+        inc     R5
+        inc     R5
+        movew   R4, (R5)                ; Raw CLIP_DEPTH (+4) kept in R4 for visible proof.
+        from    R4
+        to      R8
+        asr
+
+        move    R0, R8
+        add     R9
+        bpl     BrushBoundsPlane1
+        nop
+        add     R2
+        bmi     BrushGeometryOutside
+        nop
+BrushBoundsPlane1:
+        move    R0, R8
+        sub     R9
+        bpl     BrushBoundsPlane2
+        nop
+        add     R2
+        bmi     BrushGeometryOutside
+        nop
+BrushBoundsPlane2:
+        move    R0, R8
+        sub     R10
+        bpl     BrushBoundsPlane3
+        nop
+        add     R3
+        bmi     BrushGeometryOutside
+        nop
+BrushBoundsPlane3:
+        move    R0, R8
+        add     R10
+        bpl     BrushGeometryInside
+        nop
+        add     R3
+        bmi     BrushGeometryOutside
+        nop
+BrushGeometryInside:
+.if BRUSH_ALIAS_DEPTH_PROOF
+        sm      (BRUSH_FLUSH_REMAINING), R1
 .endif
+        from    R5
+        to      R7
+        add     #8                      ; +4 -> +12 (variant_addr, slot, entity)
+        lm      R10, (BRUSH_TRAVERSAL_SP)
+  .repeat 3
+        ldw     (R7)
+        stw     (R10)
+        inc     R7
+        inc     R7
+        inc     R10
+        inc     R10
+  .endrepeat
+        sm      (BRUSH_TRAVERSAL_SP), R10
+.if BRUSH_ALIAS_DEPTH_PROOF
+        sm      (BRUSH_BOUNDS_DEPTH_Q6), R6
+        sm      (CLIP_DEPTH), R4
+        GSU_ABSOLUTE_GOTO BrushAliasAccumulateDepth
+BrushGeometryAfterInside:
+        lm      R1, (BRUSH_FLUSH_REMAINING)
+.endif
+BrushGeometryOutside:
+        with    R5
+        add     #14                     ; +4 -> +18 (next staged brush record)
+        dec     R1
+        from    R1
+        add     R1                      ; Zero iff (R1 & $7FFF) == 0.
+        beq     @BrushBatchDone
+        nop
+        GSU_ABSOLUTE_GOTO BrushFlushCullCachedLoop
+@BrushBatchDone:
+        move    R0, #1
+BrushGeometryBoundsDone:
+        lm      R11, (BRUSH_BOUNDS_RETURN)
+        ret
+.endif
+.if !PACKET_BATCH_SELECTOR
 
         ; Group products by trig factor so |yc|, |ys|, |pc|, |ps| stay in R6.
         lm      R0, (YAW_COS)
@@ -1095,22 +1293,11 @@ BrushBoundsPlane3:
 BrushGeometryInside:
         BRUSH_ALIAS_GEOMETRY_INSIDE
 BrushGeometryOutside:
-.if PACKET_BATCH_SELECTOR
-        lm      R0, (BRUSH_FLUSH_CURSOR)
-        add     #6
-        sm      (BRUSH_FLUSH_CURSOR), R0
-        lm      R0, (BRUSH_FLUSH_REMAINING)
-        dec     R0
-        sm      (BRUSH_FLUSH_REMAINING), R0
-        beq     @BrushBatchDone
-        nop
-        GSU_ABSOLUTE_GOTO BrushFlushCullCachedLoop
-@BrushBatchDone:
-.endif
         move    R0, #1
 BrushGeometryBoundsDone:
         lm      R11, (BRUSH_BOUNDS_RETURN)
         ret
+.endif
 
 BrushBoundsAbs:
         moves   R0, R0
@@ -1148,9 +1335,14 @@ BrushBoundsMulCeilQ6:
         move    R0, R4
         ret
 
-; Merge the active brush leaf's owning node and ancestors into the packet
-; painter mask inside BrushGeometryOutsideFrustumCached's 512-byte cache window.
-; Brush callers enter BrushMarkPainterAncestorsKeepCache without evicting CBR.
+; Merge active brush leaf node/ancestors into painter mask in 512B cache window.
+.ifdef BRUSH_SHARED_LINK_CACHE
+; Emit visible buckets, mark ancestors and append links in the same cache.
+; The cold external loop fits the former ancestor slot in GSUCODE.
+.include "quake/BrushBuildExternalLinks.i"
+.pushseg
+.segment "GSU_BRUSH_CODE"
+.endif
 BrushMarkPainterAncestors:
         cache
 BrushMarkPainterAncestorsKeepCache:
@@ -1212,8 +1404,14 @@ BrushMarkPainterShiftEnd:
         nop
 BrushMarkPainterDone:
         ret
+.ifdef BRUSH_SHARED_LINK_CACHE
+        .res 3, $01
+.include "quake/BrushAppendActiveLink.i"
+        .assert .loword(*) <= (.loword(BrushGeometryVisibleEntry) & $FFF0) + GSU_CACHE_BYTES, lderror, "Brush link batch exceeds cache window"
+.popseg
+.endif
 .ifdef PLAYABLE_MAP_ID
-        .assert * - BrushGeometryOutsideFrustumCached <= GSU_CACHE_BYTES, error, "BrushGeometryOutsideFrustumCached + BrushMarkPainterAncestors exceeds one cache window"
+        .assert * - BrushGeometryOutsideFrustumCached <= GSU_CACHE_BYTES, error, "Brush frustum cache overflow"
 .endif
 .if (!.defined(PLAYABLE_MAP_ID)) && .defined(PLAYABLE_E1M1_X3_WORLD_CLIP)
         ; Reserve source-stage GSUCODE space for relocated FlatMixedWorldFace.
@@ -1224,45 +1422,21 @@ BrushMarkPainterDone:
 
 .segment "GSU_BRUSH_CODE"
 
-; Fly retains the exact QER1 active set at the transition row. External BSP
-; entities use their immutable signon poses, but picked-up entities have clear
-; bits and therefore cannot be resurrected by free-camera augmentation.
-BrushBuildExternalStaticLinks:
-        sm      (BRUSH_EXTERNAL_RETURN), R11
-        iwt     R8, #.loword(BrushLoadExternalActiveROM)
-        jal     BrushCallExternalROM
-        nop
-        moves   R0, R0
-        beq     BrushBuildExternalStaticDone
-        nop
-        move    R0, #0
-        sm      (BRUSH_TRANSFORM_CURSOR), R0
-BrushExternalStaticLoop:
-        iwt     R8, #.loword(BrushFindExternalStaticROM)
-        jal     BrushCallExternalROM
-        nop
-        moves   R0, R0
-        beq     BrushBuildExternalStaticDone
-        nop
-BrushExternalGeometryCall:
-        jal     BrushBuildGeometryLinks
-.assert * - BrushExternalGeometryCall = 5, error, "Fly PVS JAL operand contract changed"
-        nop
-        lm      R0, (BRUSH_OVERFLOW)
-        moves   R0, R0
-        bne     BrushBuildExternalStaticDone
-        nop
-        GSU_ABSOLUTE_GOTO BrushExternalStaticLoop
-BrushBuildExternalStaticDone:
-        lm      R11, (BRUSH_EXTERNAL_RETURN)
-        ret
-        nop
+.ifndef BRUSH_SHARED_LINK_CACHE
+.include "quake/BrushBuildExternalLinks.i"
+        .res 3, $01
+.endif
 
-; Resolve the sampled QBA1 row and stage its compact leaf groups in cartridge
-; RAM. Group payloads never cross a halfbank; the generated parent node lets
-; the existing painter mask reach leaves that contain only alias entities.
+; Resolve sampled QBA1 row and stage compact leaf groups in cartridge RAM.
 AliasBuildRowTables:
         sm      (ALIAS_BUILD_RETURN), R11
+AliasPackedRowGate:
+.if BSP_ALIAS_LIVE_POSES
+        ; Live animation IDs do not address the packed QBA1 row directory.
+        bra     AliasRowValid
+        nop
+        .res $10 - (* - AliasPackedRowGate), $01
+.else
         ; The S-CPU pins this renderer's row before starting the GSU job; the
         ; shared command may already name the following ordered sample.
         lm      R0, (ALIAS_VISIBILITY_SOURCE_ROW)
@@ -1271,6 +1445,8 @@ AliasBuildRowTables:
         bcc     AliasRowValid
         nop
         GSU_ABSOLUTE_GOTO AliasBuildRowDone
+.endif
+.assert * - AliasPackedRowGate = $10, error, "Alias row dispatch changed the live helper layout"
 AliasRowValid:
 .if BSP_ALIAS_LIVE_POSES
 .ifdef QC_CAMPAIGN_ITEMS
@@ -1282,7 +1458,7 @@ AliasRowValid:
 .endif
         sm      (ALIAS_TOKEN_COUNT), R0
         GSU_ABSOLUTE_GOTO AliasBuildRowDone
-  .if .defined(PLAYABLE_RESIDENT_WORLD) && (BSP_RENDER_SCALE = 2)
+  .if .defined(PLAYABLE_RESIDENT_WORLD) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_RESIDENT_WORLD_X3)) && (!.defined(QC_SECRET_DOOR_COUNT))
         .include "BrushLiveResidentWorld.sgs"
   .endif
 .ifdef QC_NAIL_COUNT
@@ -1332,7 +1508,7 @@ AliasBuildGroupsPresent:
   .endif
   .ifdef QC_E1M2_GROUP_COUNT
         ; The single pickup alias is drawn after the opaque traversal.
-        ; Its BSP occlusion still uses the same Fly visibility test.
+        ; Its BSP occlusion still uses the same Live visibility test.
         move    R0, #0
         iwt     R10, #GSU_ALIAS_TOKENS_OFFSET
         moveb   (R10), R0
@@ -1498,18 +1674,23 @@ AliasMarkLeafHead:
 AliasMarkLeafHeadDone:
         ret
         nop
-        .include "quake/FlyBrushMaskLoadFacing.sgs"
+        .include "quake/BrushMaskLoadFacing.sgs"
         .res $43 - (* - AliasMarkLeafHead), $01
 AliasMarkLeafHeadEnd:
         .assert .loword(AliasMarkLeafHeadEnd) = $3853, lderror, "Alias marker footprint changed"
 
 .segment "GSU_BRUSH_CODE"
 
+.ifdef BRUSH_SHARED_LINK_CACHE
+        .align  GSU_CACHE_LINE_BYTES, $01
+        nop                             ; Preserve the old end of the append loop.
+.else
 .include "quake/BrushAppendActiveLink.i"
+.endif
 .if PACKET_BATCH_SELECTOR
 .include "quake/BrushBatchFlush.i"
 .endif
-.if .defined(PLAYABLE_E1M1_SHADED_PROJECTOR) && .defined(BSP_WORLD_LIGHTMAP_CLOSED_GRID_PROVEN)
+.if .defined(PLAYABLE_E1M1_SHADED_PROJECTOR) && .defined(BRUSH_SINGLE_BANK_STREAMS) && .defined(BSP_WORLD_LIGHTMAP_CLOSED_GRID_PROVEN)
   .if BSP_WORLD_LIGHTMAP_CLOSED_GRID_PROVEN
 ; Fast bank-$70 RAM world-endpoint proof (part 1/3): gate world lightmap
 ; faces and validate S width in RAM before falling back to ROM endpoint scan.
@@ -1541,19 +1722,10 @@ TextureEndpointValidateWorldFastRAM:
 @Slow:  GSU_ABSOLUTE_GOTO TextureEndpointValidateWorldSlowROM
   .endif
 .endif
-        .res $9183 - GSU_BRUSH_CODE_OFFSET - (* - DynamicBrushOverlayStart), $01
+        .res $9180 - GSU_BRUSH_CODE_OFFSET - (* - DynamicBrushOverlayStart), $01
 
-; One fixed traversal window retains node loading, side selection, and
-; child pushes. Mostly-empty leaf handling and final aliases stay cold.
-BrushMergePainterTokens:
-        .assert .loword(BrushMergePainterTokens) = $9183, lderror, "Painter traversal cache target moved"
-        sm      (BRUSH_MERGE_RETURN), R11
-        iwt     R10, #BRUSH_TRAVERSAL_STACK
-        move    R0, #BSP_WORLD_ROOT_NODE
-        movew   (R10), R0
-        inc     R10
-        inc     R10
-        sm      (BRUSH_TRAVERSAL_SP), R10
+; One fixed traversal window ($9180..$9380) retains node loading, axial &
+; ordinary side selection, child pushes, and leaf fragment linking.
 .include "quake/BrushPainterTraversal.i"
 ; R0 supplies one world source-face ID or one bit15-tagged link index.
 ; Leaf helper: preserves R11 directly without spilling BRUSH_LOAD_RETURN.
@@ -1587,6 +1759,7 @@ BrushTokenCapacityReady:
 BrushAppendMixedTokenDone:
         ret
         nop
+.ifndef PLAYABLE_AXIAL_NODE_RECORDS
 BrushTraversalLeafCold:
         ; Quake child encoding is -1-leaf, exactly bitwise complement.
         not
@@ -1597,35 +1770,90 @@ BrushTraversalLeafCold:
         add     R0
         movew   R3, (R4)
         moves   R3, R3
-.ifdef PLAYABLE_AXIAL_NODE_RECORDS
-        beq     BrushTraversalLeafEmpty
-        nop
-        sm      (BRUSH_TRAVERSAL_SP), R10
-.else
         beq     BrushTraversalLeafDone
         nop
+.else
+  .ifdef PLAYABLE_MAP_ID
+    .if (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID)
+; Hot ordinary BSP node plane-side test inside BrushTraversal's $9180..$9380
+; cache window (eliminates uncached PlayableCameraOrdinaryNode fetches in BrushPainterTraversal).
+BrushPlayableCameraOrdinaryNode:
+        move    R0, #WORLD_PLANES_ROM_BANK
+        romb
+        from    R4
+        add     R4
+        add     R0
+        add     R4
+        iwt     R2, #WORLD_PLANES_ROM_ADDRESS
+        to      R14                     ; gsu-lint: allow-r14-rom-buffer
+        add     R2
+        lm      R0, (WORLD_CAMERA_X)
+        to      R3
+        getbs
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        to      R2
+        mult    R3
+        lm      R0, (WORLD_CAMERA_Y)
+        to      R4
+        getbs
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        mult    R4
+        with    R2
+        add     R0
+        to      R9
+        getbs
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        lm      R0, (WORLD_CAMERA_Z)
+        mult    R9
+        with    R2
+        add     R0
+        getb
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        iwt     R1, #167
+        to      R10
+        getbh
+        with    R2
+        sub     R10
+        ibt     R0, #83
+        add     R2
+        cmp     R1
+        bcs     @SideReady
+        nop
+        GSU_ABSOLUTE_GOTO PlayableCameraPlaneFineResidual
+@SideReady:
+        moves   R0, R2
+        ret
+        nop
+    .endif
+  .endif
+BrushTraversalLeafNonEmpty:
+        sm      (BRUSH_TRAVERSAL_SP), R10
 .endif
-        iwt     R1, #BRUSH_LINK_INDEX_MASK
-        with    R3
-        and     R1
         ; Explicit group markers prevent two adjacent nonempty leaves from
         ; collapsing when neither has an intervening selected world face.
-        move    R0, R5
-        move    R5, R3
         iwt     R2, #BRUSH_TOKEN_LEAF_TAG
+        from    R5
         or      R2
+        iwt     R1, #BRUSH_LINK_INDEX_MASK
+        from    R3
+        to      R5
+        and     R1
         jal     BrushAppendMixedToken
         move    R3, R5
+.ifdef BRUSH_BATCH_FACING
+        iwt     R8, #$01FF
+.endif
 BrushTraversalLeafLink:
+.ifdef BRUSH_BATCH_FACING
+        .include "quake/BrushEmitFacingLinks.i"
+.else
         moves   R3, R3
-        bne     BrushTraversalLeafLinkPresent
+        beq     BrushTraversalLeafDone
         nop
-BrushTraversalLeafDone:
-        GSU_ABSOLUTE_GOTO BrushTraversalNext
 BrushTraversalLeafLinkPresent:
         dec     R3
-        move    R0, R3
         iwt     R1, #BRUSH_TOKEN_FRAGMENT_TAG
+        from    R3
         or      R1
         jal     BrushAppendMixedToken
         lm      R0, (BRUSH_OVERFLOW)
@@ -1669,10 +1897,9 @@ BrushTraversalLeafContinue:
 .endif
         bra     BrushTraversalLeafLink
         nop
+.endif
 .ifdef PLAYABLE_AXIAL_NODE_RECORDS
 .assert .loword(*) <= $9380, lderror, "BrushTraversalLeafContinue left the $9180 cache window"
-BrushTraversalLeafEmpty:
-        GSU_ABSOLUTE_GOTO BrushTraversalNextR10
 .if BSP_BRUSH_TEN_BIT_LINKS
 BrushTraversalLeafHighBitCold:
         iwt     R1, #$0200
@@ -1683,6 +1910,31 @@ BrushTraversalLeafHighBitCold:
 .endif
 BrushTraversalLeafOverflowCold:
         GSU_ABSOLUTE_GOTO BrushMergePainterDone
+.endif
+BrushTraversalLeafDone:
+        GSU_ABSOLUTE_GOTO BrushTraversalNext
+BrushMergePainterTokens:
+        sm      (BRUSH_MERGE_RETURN), R11
+BrushMergeWithSavedReturn:
+.if GSU_REUSE_PAINTER_FACES
+        iwt     R0, #PACKET_SIDECARS
+        sm      (BRUSH_PAINTER_CURSOR), R0
+.endif
+        iwt     R10, #BRUSH_TRAVERSAL_STACK
+        move    R0, #BSP_WORLD_ROOT_NODE
+        movew   (R10), R0
+        inc     R10
+        inc     R10
+.ifdef PLAYABLE_AXIAL_NODE_RECORDS
+        GSU_ABSOLUTE_GOTO BrushTraversalNextR10, shared_delay
+        cache                           ; Target R15 ($9184) selects CBR $9180.
+.else
+        sm      (BRUSH_TRAVERSAL_SP), R10
+        GSU_ABSOLUTE_GOTO BrushTraversalNext, shared_delay
+        cache                           ; Target R15 ($9180) selects CBR $9180.
+.endif
+.ifdef PLAYABLE_AXIAL_NODE_RECORDS
+  .ifndef BrushPlayableCameraOrdinaryNode
 BrushPushPainterOverflowCold:
         sm      (BRUSH_TRAVERSAL_SP), R10
         lm      R0, (BRUSH_OVERFLOW)
@@ -1694,8 +1946,10 @@ BrushAppendMixedTokenOverflowCold:
         or      #BRUSH_OVERFLOW_TOKENS
         sm      (BRUSH_OVERFLOW), R0
         GSU_ABSOLUTE_GOTO BrushAppendMixedTokenDone
+  .endif
 .endif
 
+.ifndef BrushPlayableCameraOrdinaryNode
 BrushMergePainterAppendAliases:
         ; Fully BSP-occluded demo tokens were removed offline. Append each
         ; conservative survivor after opaque geometry so a visible model keeps
@@ -1721,6 +1975,7 @@ BrushAppendAliasLoop:
         sm      (ALIAS_CURRENT_CURSOR), R0
         bra     BrushAppendAliasLoop
         nop
+.endif
 BrushMergePainterDone:
         lm      R11, (BRUSH_MERGE_RETURN)
         ret
@@ -1728,8 +1983,58 @@ BrushMergePainterDone:
 .if PACKET_BATCH_SELECTOR
 .include "quake/BrushBatchFlushCull.i"
 .endif
+.if .defined(PLAYABLE_FLAT_BRUSH_PROJECTIVE_EDGE) && .defined(PLAYABLE_MAP_ID)
+  .if (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID)
+FlatBrushContestedGate:
+        lm      R0, (TEXTURE_RENDER_MODE)
+        dec     R0
+        bne     :+
+        nop
+        GSU_ABSOLUTE_GOTO BrushArbiterStageContestedSort
+:       iwt     R10, #GSU_BRUSH_ROW_STAGE_OFFSET
+        lm      R12, (BRUSH_ARB_STAGE_COUNT)
+        GSU_ABSOLUTE_GOTO FlatBrushFillContestedDepths
+  .endif
+.endif
+.if .defined(PLAYABLE_EMPTY_COMPOSED) && .defined(PLAYABLE_PAIRED_WORLD_CODE) && ((BSP_RENDER_SCALE = 2) || ((BSP_RENDER_SCALE = 3) && .defined(PLAYABLE_E1M1_SHADED_PROJECTOR))) && .defined(PLAYABLE_PAIRED_CACHED_SHORT_SPANS) && .defined(PLAYABLE_PAIRED_TEXEL_REUSE) && (BSP_COMPOSED_CACHE_SELECTED_FACE_COUNT = 0) && .defined(PLAYABLE_SHORT_LIGHTMAP_CARRY) && .defined(PLAYABLE_PAIRED_FAST_INTERPOLATION) && .defined(BSP_WORLD_LIGHTMAP_CLOSED_GRID_PROVEN) && (BSP_WORLD_LIGHTMAP_CLOSED_GRID_PROVEN <> 0)
+; Buffered T4 ordinary-row loop for WorldPairedPrepareROM-rejected faces.
+T4ReplayOrdinaryEnter:
+        iwt     R0, #T4ReplayOrdinaryNext
+        sm      (TEXTURE_SPAN_RETURN), R0
+T4ReplayOrdinaryScan:
+        movew   R1, (R10)
+        inc     R10
+        inc     R10
+        movew   R3, (R10)
+        inc     R10
+        from    R3
+        to      R6
+        sub     R1
+        bmi     T4ReplayOrdinaryEmpty
+        inc     R10
+        iwt     R5, #GSU_TEXTURE_COORD_MAP_OFFSET
+        with    R5
+        add     R2
+        moveb   R0, (R5)
+        sm      (CONVEX_FORWARD_PTR), R10
+        sm      (CONVEX_RASTER_Y), R2
+        sm      (TEXTURE_LIGHTMAP_FAST_ROUTINE), R4
+        sm      (TEXTURE_SPAN_X), R1
+        sm      (TEXTURE_SPAN_END_X), R3
+        sm      (TEXTURE_PLOT_Y), R0
+        GSU_ABSOLUTE_GOTO TextureOrdinaryBufferedFast
+T4ReplayOrdinaryNext:
+        lm      R2, (CONVEX_RASTER_Y)
+        lm      R10, (CONVEX_FORWARD_PTR)
+        lm      R4, (TEXTURE_LIGHTMAP_FAST_ROUTINE)
+T4ReplayOrdinaryEmpty:
+        dec     R4
+        bne     T4ReplayOrdinaryScan
+        inc     R2
+        GSU_ABSOLUTE_GOTO T4ReplayBufferedExit
+.endif
 
 ; Preserve all subsequent brush-overlay addresses.
-.assert * - BrushMergePainterTokens <= $02C3, error, "Packed painter traversal exceeds its fixed slot"
-        .res $02C3 - (* - BrushMergePainterTokens), $01
+.assert * - BrushTraversalNext <= $02C6, error, "Packed painter traversal exceeds its fixed slot"
+        .res $02C6 - (* - BrushTraversalNext), $01
 .include "quake/AliasDepthSort.i"

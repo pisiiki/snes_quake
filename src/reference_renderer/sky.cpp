@@ -90,7 +90,7 @@ const MipTexture* quake_sky_texture_for_face(const SourceWorld& world, std::uint
 }
 } // namespace
 
-QuakeSkyTile make_quake_sky_tile(const MipTexture& texture, const QuakeSkyClock& clock)
+QuakeSkyTile make_quake_sky_tile(const MipTexture& texture, const QuakeSkyClock& clock, unsigned mip_level)
 {
     require_quake_sky_texture(texture);
     QuakeSkyTile tile;
@@ -100,9 +100,9 @@ QuakeSkyTile make_quake_sky_tile(const MipTexture& texture, const QuakeSkyClock&
         for (int x = 0; x < kQuakeSkySize; ++x)
         {
             const int foreground_x = (x + clock.composite_shift) & (kQuakeSkySize - 1);
-            const auto foreground =
-                texture.level_zero[row_major_index(foreground_x, foreground_y, kQuakeSkySourceWidth)];
-            const auto background = texture.level_zero[row_major_index(kQuakeSkySize + x, y, kQuakeSkySourceWidth)];
+            // Shift in full-size texels so both layers keep their speed and phase across upgrades.
+            const auto foreground = texture.sample(foreground_x, foreground_y, mip_level);
+            const auto background = texture.sample(kQuakeSkySize + x, y, mip_level);
             const auto row = row_major_index(0, y, kQuakeSkyRowBytes);
             tile.indices[row + static_cast<std::size_t>(x)] = foreground != 0 ? foreground : background;
             tile.indices[row + kQuakeSkySize + static_cast<std::size_t>(x)] = background;
@@ -252,10 +252,12 @@ QuakeSkyPresentation render_quake_sky_presentation(
     const ViewTransform& view,
     double surface_time,
     std::string_view time_source,
+    std::span<const std::int8_t> displayed_mips,
     std::optional<std::uint32_t> snes_x3_phase_q16
 )
 {
-    if (base_indices.size() != kLogicalPixels || faces.size() != kLogicalPixels || entities.size() != kLogicalPixels)
+    if (base_indices.size() != kLogicalPixels || faces.size() != kLogicalPixels || entities.size() != kLogicalPixels ||
+        (!displayed_mips.empty() && displayed_mips.size() != kLogicalPixels))
     {
         fail("Quake sky presentation requires complete color/owner planes");
     }
@@ -267,7 +269,8 @@ QuakeSkyPresentation render_quake_sky_presentation(
     }
     QuakeSkyPresentation result;
     result.indices.assign(base_indices.begin(), base_indices.end());
-    std::map<const MipTexture*, QuakeSkyTile> tiles;
+    const auto mip_at = [&](std::size_t p) { return displayed_mips.empty() ? 0 : displayed_mips[p]; };
+    std::map<std::pair<const MipTexture*, int>, QuakeSkyTile> tiles;
     std::set<std::uint16_t> sky_faces;
     Json sky_runs = Json::array();
     int sky_pixels = 0;
@@ -280,7 +283,8 @@ QuakeSkyPresentation render_quake_sky_presentation(
         {
             const auto pixel = logical_pixel_index(x, y);
             const auto face = faces[pixel];
-            const auto* texture = entities[pixel] == 0 ? quake_sky_texture_for_face(world, face) : nullptr;
+            const int mip = mip_at(pixel);
+            const auto* texture = entities[pixel] == 0 && mip >= 0 ? quake_sky_texture_for_face(world, face) : nullptr;
             if (texture == nullptr)
             {
                 ++x;
@@ -290,15 +294,15 @@ QuakeSkyPresentation render_quake_sky_presentation(
             while (++x < render_width())
             {
                 const auto next = logical_pixel_index(x, y);
-                if (entities[next] != 0 || faces[next] != face)
+                if (entities[next] != 0 || faces[next] != face || mip_at(next) != mip)
                 {
                     break;
                 }
             }
-            auto [position, inserted] = tiles.try_emplace(texture);
+            auto [position, inserted] = tiles.try_emplace(std::pair{texture, mip});
             if (inserted)
             {
-                position->second = make_quake_sky_tile(*texture, clock);
+                position->second = make_quake_sky_tile(*texture, clock, static_cast<unsigned>(mip));
             }
             draw_quake_sky_span(result.indices, position->second, view, clock, y, first_x, x - 1, snes_x3_phase_q16);
             for (int changed_x = first_x; changed_x < x; ++changed_x)

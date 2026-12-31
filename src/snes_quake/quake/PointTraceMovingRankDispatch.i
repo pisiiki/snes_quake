@@ -19,7 +19,12 @@
         sty     z:w_limit
         tay
         lda     a:point_moving_ranks - ($c100 + axis * 128),y
-    .if axis = 4
+    .if WALK_Z_CUTS .and (axis = 4)
+        cmp     z:w_z_high
+        bcs     @MovingRankFastFront
+        cmp     z:w_z_low
+        bcc     @MovingRankFastBack
+    .elseif axis = 4
         ; Ranked Z selects front ~61% of the time; test w_biased_to_fast first.
         cmp     w_biased_to_fast+axis
         bcs     @MovingRankFastFront
@@ -74,33 +79,42 @@
   .ifdef WALK_TRACE_MOVER_TAIL_GUARD
         .assert WALK_TRACE_EXIT_GUARD >= $c300, error, "Point exit tail must pass the ranked Z dispatch"
         .assert WALK_TRACE_MOVER_TAIL_GUARD < WALK_TRACE_EXIT_GUARD, error, "Ranked Z guard order changed"
+    .if WALK_SHOT_STATIC_FIRST
+        cmp     #WALK_TRACE_MOVER_TAIL_GUARD
+        beq     @MovingRankZGuard
+    .else
         cmp     #WALK_TRACE_MOVER_TAIL_GUARD
         bcs     @MovingRankZGuard
+    .endif
   .endif
 @MovingRankZOrdinary:
         SHOT_MOVING_RANK_SIDE 4
 @MovingRankY:
         SHOT_MOVING_RANK_SIDE 2
 @MovingRankX:
-        ; The unranked sentinel shares the lower tag range with ranked X.
-        cmp     #$c000
-        beq     @MovingRankFallbackLong
+        ; All live cache slots precede the first ranked X tag.
+        cmp     #$c100
+        bcc     @MovingRankFallbackLong
         SHOT_MOVING_RANK_SIDE 0
   .ifdef WALK_TRACE_MOVER_TAIL_GUARD
 @MovingRankZGuard:
+    .if WALK_SHOT_STATIC_FIRST
+        jml     @CertifiedMoverTail
+    .else
         bne     :+
         jml     @CertifiedMoverTail
 :       cmp     #WALK_TRACE_EXIT_GUARD
         bne     @MovingRankZOrdinary
         SHOT_MOVING_RANK_JUMP @ExitTail
+    .endif
   .endif
 .else
         ; Ranked X (~45%) falls through; Y (~19%) and Z (~36%) branch once.
         cmp     #$c200
         bcs     @MovingRankYZ
-        ; The unranked sentinel shares the lower tag range with ranked X.
-        cmp     #$c000
-        beq     @MovingRankFallbackLong
+        ; All live cache slots precede the first ranked X tag.
+        cmp     #$c100
+        bcc     @MovingRankFallbackLong
         SHOT_MOVING_RANK_SIDE 0
 @MovingRankYZ:
         cmp     #$c300
@@ -110,18 +124,24 @@
   .ifdef WALK_TRACE_MOVER_TAIL_GUARD
         .assert WALK_TRACE_EXIT_GUARD >= $c300, error, "Point exit tail must pass the ranked Z dispatch"
         .assert WALK_TRACE_MOVER_TAIL_GUARD < WALK_TRACE_EXIT_GUARD, error, "Ranked Z guard order changed"
+    .if WALK_SHOT_STATIC_FIRST
+        cmp     #WALK_TRACE_MOVER_TAIL_GUARD
+        bne     @MovingRankZOrdinary
+        jml     @CertifiedMoverTail
+    .else
         cmp     #WALK_TRACE_MOVER_TAIL_GUARD
         bcc     @MovingRankZOrdinary
-    .if WALK_LATE_PACKED_PLANE
+      .if WALK_LATE_PACKED_PLANE
         bne     :+
         jml     @CertifiedMoverTail
 :
-    .else
+      .else
         beq     @CertifiedMoverTail
-    .endif
+      .endif
         cmp     #WALK_TRACE_EXIT_GUARD
         bne     @MovingRankZOrdinary
         SHOT_MOVING_RANK_JUMP @ExitTail
+    .endif
 @MovingRankZOrdinary:
   .endif
         SHOT_MOVING_RANK_SIDE 4

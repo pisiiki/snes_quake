@@ -16,6 +16,9 @@ weapon_obj_menu_pending: .res 2
 weapon_obj_presented_mask: .res 2
 weapon_obj_slot_mask: .res 4
 weapon_obj_short_upload: .res 2
+.if .defined(PLAYABLE_MAP_ID) && .defined(BSP_X3_SPARSE_ROW_BYTES)
+weapon_obj_fourth_bytes: .res 2
+.endif
 weapon_obj_menu_shadow_dirty: .res 1
 weapon_obj_tint_effect: .res 1
 weapon_obj_palette_key: .res 1
@@ -109,8 +112,13 @@ WeaponObjBootPresent:
 WeaponObjPrepareWorld:
         RW_assume a16i16
         stz     weapon_obj_frozen
-.if !.defined(QC_HUB_WARNING_COUNT) .or .defined(QC_E1M1_HINTS)
+.if !.defined(QC_HUB_WARNING_COUNT) .or .defined(QC_HINT_REPEAT_Q6)
 .ifdef PLAYABLE_MAP_ID
+  .ifdef PANEL_CHR_SEEK
+        lda     f:intermission_phase
+        cmp     #2
+        beq     @Publish
+  .endif
         lda     render_death_view
         bne     @Publish
 .endif
@@ -122,8 +130,10 @@ WeaponObjPrepareWorld:
         sbc     #RUNTIME_MENU_TECHNIQUE_FACE_COLORS
         cmp     #2
         bcs     @Publish
+.if RENDERER_TELEMETRY
         lda     render_coverage_mode
         bne     @Publish
+.endif
         lda     f:axe_selected
         bne     @Publish
 .if .defined(QC_NAIL_COUNT) || .defined(QC_CAMPAIGN_ITEMS)
@@ -142,21 +152,52 @@ WeaponObjMaskReady:
         beq     @Done
         ; Unwritten world pixels persist in FX3 RAM. Clear the old image
         ; once when the conservative shotgun rectangle is exposed.
-.if .defined(PLAYABLE_RESIDENT_WORLD) && (BSP_RENDER_SCALE = 2)
+.if .defined(PLAYABLE_MAP_ID) && BSP_QUAKEC_GAMEPLAY && (BSP_RENDER_SCALE = 2)
+        inc     gsu_clear_output_pending
+.else
+  .if .defined(PLAYABLE_RESIDENT_WORLD) && (BSP_RENDER_SCALE = 2)
         lda     #0
         sta     f:GSU_DATA_BASE+GSU_RESIDENT_WORLD_STATUS
-.endif
+  .endif
         RW      a8
         lda     #0
         sta     f:GSU_OUTPUT
         BSP_STATIC_COPY GSU_OUTPUT+1, GSU_OUTPUT, BSP_VIEW_STAGE_BYTES-1
         RW      a16
+.endif
 @Done:
         stz     weapon_obj_masked
         rts
 @Armed:
         sta     weapon_obj_masked
         rts
+
+.if .defined(PLAYABLE_MAP_ID) && BSP_QUAKEC_GAMEPLAY && (BSP_RENDER_SCALE = 2)
+ArmGsuClearOutputX2:
+        RW_assume a8i16
+        lda     gsu_clear_output_pending
+        beq     @Done
+        stz     gsu_clear_output_pending
+        stx     FX3_R9
+        ldx     #.loword(ClearFreshX2World)
+@Done:
+        rts
+QuakeCX3PickupClearNeeded:
+        RW_assume a16i16
+        .assert RUNTIME_MENU_TECHNIQUE_FACE_COLORS = 3, error, "Flat technique changed"
+        .assert BSP_TECHNIQUE_TEXTURED_LIGHTMAP = 4, error, "Full technique changed"
+        lda     render_camera+10
+        and     #$00FF
+        dec
+        dec
+        dec
+        cmp     #2
+        rts
+MarkGsuClearOutputPending:
+        RW_assume a16i16
+        inc     gsu_clear_output_pending
+        rts
+.endif
 
 ; Read the pose asset base for the requested inactive or resident allocation.
 ; A16: one-based pose. Y16: byte offset of the page pointer within its pair.
@@ -194,14 +235,18 @@ WeaponObjUploadChunk:
         beq     @Done
         cmp     weapon_obj_alternate
         beq     @Done
-        pha
         ldy     #0
-        lda     weapon_obj_page
+        ldx     weapon_obj_page
         bne     :+
         ldy     #WEAPON_OBJ_POINTER_BYTES
 :
-        pla
         jsr     WeaponObjSelect
+.if .defined(PLAYABLE_MAP_ID) && .defined(BSP_X3_SPARSE_ROW_BYTES)
+        ; The inactive placement is fixed for the duration of this upload.
+        ldy     #3*WEAPON_OBJ_CHR_DESC+4
+        lda     [weapon_obj_pointer],y
+        sta     weapon_obj_fourth_bytes
+.endif
         lda     upload_chunk
         and     #$00ff
         asl
@@ -294,6 +339,31 @@ WeaponObjPresent:
         beq     @Empty
         lda     weapon_obj_oam_word
         and     #$ff00
+        ; A shifted menu restore still owns this VBlank, even on direct DMA.
+        xba
+        RW      a8
+        sta     weapon_obj_shifted_oam
+        RW      a16
+        xba
+        ldx     weapon_obj_resident
+.ifdef BSP_WEAPON_SSG_IDLE
+        cpx     #BSP_WEAPON_SSG_IDLE
+        beq     @Idle
+.endif
+        dex
+        bne     @OtherPose
+@Idle:
+        ; Both idle shotguns have seven OAM images at a 256-byte stride. Bias
+        ; the signed bob into [0,6] without changing the resident CHR ID.
+        .assert BSP_WEAPON_BOB_LIMIT = 3, error, "Idle OBJ image count"
+        clc
+        adc     #$0300
+        clc
+        adc     weapon_obj_pointer
+        sta     weapon_obj_pointer
+        bra     @Unshifted
+@OtherPose:
+        cmp     #0
         bne     @Bobbing
 @Unshifted:
         lda     weapon_obj_pointer
@@ -319,48 +389,59 @@ WeaponObjPresent:
         bpl     :+
         dec                             ; Seed negative additions with carry set.
 :       sta     weapon_obj_bob_shift
-        ldy     weapon_obj_pointer
-        ldx     #0
-        ; DBR addresses the template's ROM bank. The CPU copy leaves the
-        ; WRAM data port untouched across interrupted foreground DMA.
+        ; Build low OAM backwards with word pushes. At boot or inside NMI
+        ; no interrupt may use S here. Save the DMA length and high table
+        ; on the regular stack before borrowing the menu shadow.
+        .assert WeaponObjOam + 512 <= $2000, lderror, "OAM stack must fit low WRAM"
+        lda     z:weapon_obj_bob_groups
+        .repeat 5
+        asl
+        .endrepeat
+        pha
+        clc
+        adc     z:weapon_obj_pointer
+        pha
+        sec
+        sbc     #32
+        tay
         phb
         RW      a8
         lda     weapon_obj_pointer+2
         pha
         plb
         RW      a16
+        tsx
+        lda     #.loword(WeaponObjOam+511)
+        tcs
 @Shift:
-        ; All source Y coordinates, including padding, stay in range for
-        ; either shift direction. ADC therefore preserves carry across a group.
+        ; Padding and live Y coordinates remain in range. Each addition
+        ; preserves the sign carry seeded at the start of the group.
         lda     z:weapon_obj_bob_shift
         asl
         .repeat 8, sprite
-        lda     a:sprite*4,y
+        lda     a:30-sprite*4,y
+        pha
+        lda     a:28-sprite*4,y
         adc     z:weapon_obj_bob_shift
-        sta     f:WeaponObjOam+sprite*4,x
-        lda     a:sprite*4+2,y
-        sta     f:WeaponObjOam+sprite*4+2,x
+        pha
         .endrepeat
-        txa
-        clc
-        adc     #32
-        tax
         tya
-        clc
-        adc     #32
+        sec
+        sbc     #32
         tay
-        dec     weapon_obj_bob_groups
-        beq     :+
-        jmp     @Shift
-:
+        dec     z:weapon_obj_bob_groups
+        bne     @Shift
+        tsc
+        inc                             ; First byte in the right-aligned buffer.
+        txs
         plb
-        stx     DAS7L
-        lda     #.loword(WeaponObjOam)
+        ply
+        plx
         sta     A1T7L
+        stx     DAS7L
         RW      a8
         lda     #1
         sta     weapon_obj_menu_shadow_dirty
-        sta     weapon_obj_shifted_oam
         lda     #^WeaponObjOam
         jsr     WeaponObjDmaGo
 @PadAndHigh:
@@ -425,27 +506,39 @@ WeaponObjDmaGo:
 .endif
 WeaponObjPageCanPublish:
         RW_assume a8i16
-        ldx     #253                    ; Nine scanlines for palette, page and HUD.
+        ldx     #257                    ; Five scanlines for page, HUD and digit OAM.
         RW      a16
         lda     upload_slot
         asl
         tay
         lda     slot_weapon_frame,y
         cmp     weapon_obj_oam_word
-        beq     @SameWeapon
-        and     #$ff00
+        beq     @Palette
+        bit     #$ff00
+        beq     @Direct
+        and     #$00ff
+.ifdef BSP_WEAPON_SSG_IDLE
+        cmp     #BSP_WEAPON_SSG_IDLE
+        beq     @Direct
+.endif
+        dec                             ; Both idle poses use DMA at every bob.
         bne     @ShiftedWeapon
+@Direct:
+.ifdef QC_PICKUP_NOTICES
+        ldx     #249                    ; Also rearm the pickup text and scroll channels.
+.else
         ldx     #251                    ; Eleven scanlines for OAM DMA, page and HUD.
+.endif
         ; X3 must also rearm its scroll/window HDMA when the weapon changes.
         ; Keep the palette, HUD update and final brightness write in VBlank.
         lda     upload_format
         cmp     #BSP_UPLOAD_FORMAT_TEXTURE_X3
-        bne     @ChangedWeapon
+        bne     @Palette
         ldx     #245
-        bra     @ChangedWeapon
+        bra     @Palette
 @ShiftedWeapon:
-        ldx     #240                    ; Allow a fresh mouse-polled VBlank retry and the 8x-unrolled shifted copy.
-@ChangedWeapon:
+        ldx     #233                    ; Reserve 29 lines for the largest shifted pose and HUD.
+@Palette:
         RW      a8
         lda     weapon_obj_palette_key
         and     #$03
@@ -456,16 +549,9 @@ WeaponObjPageCanPublish:
         dex
         dex
         dex
-        bra     @Check
-@SameWeapon:
-        RW_forced a8i16
-        lda     weapon_obj_palette_key
-        and     #$03
-        cmp     upload_palette_mode
-        bne     @Check
-        ldx     #257                    ; Five scanlines for page, HUD and digit OAM.
 @Check:
-.ifdef PLAYABLE_MAP_ID
+; Only START needs to spill the scanline test out of the walk bank.
+.if .defined(PLAYABLE_MAP_ID) && .defined(QC_START_LAVA_ROOT)
         jml     WeaponObjCheckScanline
 .popseg
 .endif
@@ -497,6 +583,10 @@ WeaponObjCheckScanline:
         rtl
 .else
         rts
+.endif
+
+.if .defined(PLAYABLE_MAP_ID) && !.defined(QC_START_LAVA_ROOT)
+.popseg
 .endif
 
 ; A visible world page owns the scene palette. The independent VBlank tint

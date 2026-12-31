@@ -75,9 +75,16 @@ def alias_payloads_for_map(bundle, manifest):
     gameplay = json.loads(outputs[Path("QuakeBSPQuakeCGameplay.json")])
     # Compiler metadata has integer callback keys; JSON manifests encode them
     # as strings. Compare the serialized input domain, not Python key types.
-    if gameplay != json.loads(json.dumps(manifest["metadata"]["gameplay"])):
+    live = json.loads(json.dumps(manifest["metadata"]["gameplay"]))
+    if gameplay != live:
+        detail = ""
+        if isinstance(gameplay, dict) and isinstance(live, dict):
+            changed = sorted(key for key in gameplay.keys() | live.keys()
+                             if key not in live or key not in gameplay or live[key] != gameplay[key])
+            detail = " (" + ", ".join(changed[:5]) + (", ..." if len(changed) > 5 else "") + ")"
         raise ValueError(
-            "production alias roster/gameplay metadata differs from the live map"
+            f"production alias roster/gameplay metadata differs from the live map {name}{detail}. "
+            "Rebuild the playable package without --reuse-assets and recover its aliases again."
         )
     packed = row.get("packedWorld", {})
     if packed.get("schema") != "quake-gameplay-production-world-v1" or not packed.get(
@@ -139,6 +146,7 @@ def alias_payloads_for_map(bundle, manifest):
         **({"singleViewModels": row["singleViewModels"]} if "singleViewModels" in row else {}),
         mdlWorldUnitsPerTexel=density,
         packedWorld=packed,
+        **({"msuTraffic": row["msuTraffic"]} if "msuTraffic" in row else {}),
         cameraPositionUnits=row.get("cameraPositionUnits", 16),
         **({"allWeaponsObj": True} if row.get("allWeaponsObj") is True else {}),
         aliasMetadata=identity(outputs[Path("QuakeBSPAliasAssets.json")]),

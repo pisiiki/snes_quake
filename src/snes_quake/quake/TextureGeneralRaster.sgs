@@ -63,7 +63,7 @@ TextureGeneralFinalizeArbiter:
         ; The tracker's monotone fast path does not publish Y_STATE, so use
         ; this explicit continuation instead of re-reading clipping scratch.
         lm      R1, (BRUSH_ARB_PROJECT_RETURN)
-        iwt     R2, #FlyWorldMaskCurrentProjected
+        iwt     R2, #WorldMaskCurrentProjected
         with    R1
         cmp     R2
         bne     TextureGeneralFinalizeReturn
@@ -89,17 +89,20 @@ TextureGeneralMaskRasterROM:
         sm      (GSU_TEXTURE_ENDPOINT_READ_PTR_OFFSET), R0
         sm      (GSU_TEXTURE_ENDPOINT_WORLD_PROOF_OFFSET), R0
         sm      (T4_LIGHTMAP_CHUNK_ACTIVE), R0
+.ifdef BRUSH_ARB_CANDIDATE_CURSOR
+        sm      (BRUSH_ARB_CANDIDATE_CURSOR), R0
+.endif
         ; This resident geometric helper always publishes Q6 depth in RAM.
         ; Technique 4 replaces the shaded helper with a register-output ABI.
         iwt     R1, #TextureIntersectActiveEdgeProjective
         sm      (GENERAL_EDGE_FN), R1
-        iwt     R0, #FlyBrushMaskSpanPresent
+        iwt     R0, #BrushMaskSpanPresent
         sm      (GENERAL_SPAN_FN), R0
 TextureGeneralMaskCallbacksReady:
         move    R0, #2
         sm      (GENERAL_SKY), R0
         lm      R0, (CONVEX_RASTER_Y)
-        lm      R1, (FLY_MASK_FIRST_Y)
+        lm      R1, (OCCLUSION_MASK_FIRST_Y)
         cmp     R1
         bcs     TextureGeneralMaskFirstReady
         nop
@@ -107,7 +110,7 @@ TextureGeneralMaskCallbacksReady:
 TextureGeneralMaskFirstReady:
         sm      (CONVEX_RASTER_Y), R0
         lm      R0, (CONVEX_TOP_PTR)
-        lm      R1, (FLY_MASK_RECT_LAST_Y)
+        lm      R1, (OCCLUSION_MASK_RECT_LAST_Y)
         cmp     R1
         bcc     TextureGeneralMaskLastReady
         nop
@@ -320,10 +323,10 @@ TextureGeneralPairPresent:
         lm      R0, (GENERAL_NEW_LAST)
         sm      (TEXTURE_SPAN_END_X), R0
         lm      R0, (CONVEX_RASTER_Y)
-        sm      (FLY_MASK_Y), R0
-        sm      (FLY_MASK_LAST_Y), R0
+        sm      (OCCLUSION_MASK_Y), R0
+        sm      (OCCLUSION_MASK_LAST_Y), R0
         lm      R0, (GENERAL_BRIDGE)
-        sm      (FLY_VIS_RASTER_RETURN), R0
+        sm      (ALIAS_VIS_RASTER_RETURN), R0
 TextureGeneralDrawPair:
 .endif
         lm      R1, (GENERAL_NEW_FIRST)
@@ -478,7 +481,7 @@ TextureGeneralInsertWrite:
         nop
 
 TextureGeneralLoadPair:
-        ; FlyBrushMaskSpanReady consumes the sorted Q7 endpoints in R6/R7
+        ; BrushMaskSpanReady consumes the sorted Q7 endpoints in R6/R7
         ; as well as the clipped pixel bounds in R1/R3. Preserve the pair
         ; across rounding, independent of the last edge callback's scratch.
         lm      R10, (GENERAL_PAIR_CURSOR)

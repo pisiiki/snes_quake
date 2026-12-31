@@ -7,13 +7,23 @@ QuakeCHubTick:
 .endif
 .if QC_HUB_ENABLED .or .defined(QC_EPISODE_EXIT_ENABLED)
   .if QC_HUB_SKILL_COUNT = 0
-  .ifdef QC_E1M1_HINTS
+  .ifdef QC_HINT_REPEAT_Q6
         lda     a:shot_player+QC_FIELD_HEALTH
         beq     @ExitIdle
         bmi     @ExitIdle
         jsr     QuakeCHubAdvanceWarning
     .ifdef QC_E1M1_TELEPORT
         jsr     QuakeCEpisodeTeleportClock
+    .elseif .defined(QC_E1M2_HINTS)
+        lda     f:hub_teleport_cooldown
+        beq     @Gates
+        dec
+        sta     f:hub_teleport_cooldown
+    .ifdef QC_CASTLE_FLAME_BASE
+        cmp     #32
+        bne     @Gates
+        jsl     CastlePlayerCue
+    .endif
     .endif
         bra     @Gates
   .else
@@ -173,6 +183,9 @@ QuakeCHubTick:
         sta     a:w_pending_xyz+4
         lda     f:QuakeCHubData+18,x
         sta     f:walk_pending_yaw
+.ifdef QC_CASTLE_FLAME_BASE
+        jsl     CastlePlayerFogSetup
+.endif
 .ifdef QC_QUEUED_INPUT
     .ifdef QC_E1M1_TELEPORT
         lda     #300*16/20              ; t6 launches east at 300 Quake units/s.
@@ -180,7 +193,16 @@ QuakeCHubTick:
     .else
         stz     a:w_velocity_x
     .endif
+    .ifdef QC_E1M2_HINTS
+        lda     f:QuakeCHubData+18,x
+        cmp     #192
+        lda     #300*16/20
+        bcc     :+
+        lda     #.loword(-300*16/20)
+:       sta     a:w_velocity_y
+    .else
         stz     a:w_velocity_y
+    .endif
 .endif
         stz     a:w_velocity_z
         stz     a:w_grounded
@@ -206,8 +228,10 @@ QuakeCHubTick:
 .ifdef QC_SECRET_COUNT
         jsr     QuakeCHubSecrets
 .endif
-.ifdef QC_E1M1_HINTS
+.ifdef QC_HINT_REPEAT_Q6
         jsr     QuakeCHubTouchWarning
+.endif
+.ifdef QC_E1M1_HINTS
         ; The trigger_once records kill the linked hint before SUB_UseTargets
         ; can call it. An already published centerprint expires normally.
         lda     f:quake_skill_active
@@ -229,6 +253,8 @@ QuakeCHubTick:
         lda     f:QuakeCHubData+12,x
       .ifdef QC_INTERMISSION_COUNT
         jsl     IntermissionTouch
+      .elseif PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID
+        jsl     CampaignRequestMap
       .else
         jsl     PlayableRequestMapLong
       .endif
@@ -258,6 +284,8 @@ QuakeCHubTick:
   .else
     .ifdef QC_E1M1_TELEPORT
 .assert QC_HUB_TELEPORT_COUNT = 1, error, "E1M1 must retain t6"
+    .elseif .defined(QC_E1M2_HINTS)
+.assert QC_HUB_TELEPORT_COUNT = 3, error, "Castle requires three player warps"
     .else
 .assert QC_HUB_TELEPORT_COUNT = 0, error, "Unexpected episode teleport"
     .endif
@@ -341,7 +369,7 @@ TeleportStage:
         lda     #3
         sta     a:gr_sum_lo
 @Depart:
-        cpx     #(GSU_ALIAS_LIVE_COUNT*GSU_GRUNT_POSE_BYTES)
+        cpx     #(GSU_ALIAS_TRANSIENT_COUNT*GSU_GRUNT_POSE_BYTES)
         bcs     @Done
         lda     a:gr_trial
         sta     f:GSU_LIVE_POSE_ADDRESS,x
@@ -358,7 +386,7 @@ TeleportStage:
         lda     #3
         sta     a:gr_sum_lo
 @Arrive:
-        cpx     #(GSU_ALIAS_LIVE_COUNT*GSU_GRUNT_POSE_BYTES)
+        cpx     #(GSU_ALIAS_TRANSIENT_COUNT*GSU_GRUNT_POSE_BYTES)
         bcs     @Done
         lda     a:gr_trial
         sta     f:GSU_LIVE_POSE_ADDRESS,x
@@ -406,7 +434,7 @@ QuakeCEpisodeTeleportClock:
         lsr
         .endrepeat
         clc
-        adc     #16
+        adc     #GAMEPLAY_PCM_TELEPORT_FIRST
         jsl     GameplayPlayTrackLong
 @Done:  rts
 .endif
@@ -449,7 +477,7 @@ QuakeCHubContains:
         rts
 
 .ifdef QC_HUB_WARNING_COUNT
-.assert (QC_HUB_WARNING_COUNT = 3 .or QC_HUB_WARNING_COUNT = 7 .or QC_HUB_WARNING_COUNT = 9) && QC_HUB_WARNING_RECORD_BYTES = 16, error, "START centerprint table changed"
+.assert (QC_HUB_WARNING_COUNT = 1 .or QC_HUB_WARNING_COUNT = 3 .or QC_HUB_WARNING_COUNT = 7 .or QC_HUB_WARNING_COUNT = 9) && QC_HUB_WARNING_RECORD_BYTES = 16, error, "START centerprint table changed"
 
 ; Hub ticks run at the shared 64-unit gameplay clock.
 QuakeCHubAdvanceWarning:
@@ -469,7 +497,7 @@ QuakeCHubAdvanceWarning:
         .repeat QC_HUB_WARNING_COUNT, gate
         lda     a:.loword(hub_warning_cooldowns)+gate*2
         beq     :+
-.ifdef QC_E1M1_HINTS
+.ifdef QC_HINT_REPEAT_Q6
         bmi     :+                       ; A killed trigger stays gone until restart.
 .endif
         dec     a:.loword(hub_warning_cooldowns)+gate*2
@@ -510,7 +538,14 @@ QuakeCHubTouchWarning:
         bcc     @Gate
         rts
 @Warn:
-.ifdef QC_E1M1_HINTS
+        ; VBlank treats a nonzero timer as permission to index gate - 1.
+        ; Publish a valid gate before arming any centerprint timer.
+        tya
+        lsr
+        inc
+        sta     a:.loword(hub_warning_gate)
+        inc     a:.loword(hub_warning_events)
+.ifdef QC_HINT_REPEAT_Q6
         lda     #QC_HINT_REPEAT_Q6
         sta     a:.loword(hub_warning_cooldowns),y
         lda     #QC_HUB_WARNING_Q6
@@ -519,11 +554,6 @@ QuakeCHubTouchWarning:
         sta     a:.loword(hub_warning_cooldowns),y
 .endif
         sta     a:.loword(hub_warning_ticks)
-        tya
-        lsr
-        inc
-        sta     a:.loword(hub_warning_gate)
-        inc     a:.loword(hub_warning_events)
         inc     a:.loword(quakec_sounds)
         lda     #10                     ; Stock misc/talk.wav, shared SPC slot.
         jmp     GameplayPlaySound
@@ -558,11 +588,11 @@ QuakeCHubSecrets:
         lda     f:QuakeCHubData+12,x
         tsb     a:.loword(qc_secret_mask)
         inc     a:.loword(quakec_found_secrets)
-        lda     #QC_HUB_WARNING_Q6
-        sta     a:.loword(hub_warning_ticks)
         lda     #QC_SECRET_GATE
         sta     a:.loword(hub_warning_gate)
         inc     a:.loword(hub_warning_events)
+        lda     #QC_HUB_WARNING_Q6
+        sta     a:.loword(hub_warning_ticks)
         inc     a:.loword(quakec_sounds)
         lda     #GAMEPLAY_AUX_SECRET
         jsl     GameplayPlayAuxSound
@@ -585,11 +615,11 @@ QuakeCHubShootClue:
         bne     @Done
         lda     #QC_HUB_CLUE_REARM_Q6
         sta     a:.loword(hub_clue_cooldown)
-        lda     #QC_HUB_WARNING_Q6
-        sta     a:.loword(hub_warning_ticks)
         lda     #QC_HUB_CLUE_GATE
         sta     a:.loword(hub_warning_gate)
         inc     a:.loword(hub_warning_events)
+        lda     #QC_HUB_WARNING_Q6
+        sta     a:.loword(hub_warning_ticks)
         inc     a:.loword(quakec_sounds)
         lda     #GAMEPLAY_AUX_SECRET
         jsl     GameplayPlayAuxSound
@@ -603,6 +633,9 @@ QuakeCHubShootClue:
 QCHubTouchSlabs:
         .incbin "Data/PlayableHubSlabs.bin"
         .assert *-QCHubTouchSlabs = 16*4, error, "Hub broad phase needs 16 slab bounds"
+  .ifdef QC_E1M2_HINTS
+        .segment "BSP_QUAKEC"
+  .endif
 .endif
 .if .defined(PLAYABLE_REGISTER_WALK_TRACE) .and QC_HUB_ENABLED
         .segment "BSP_QUAKEC_BYTECODE"
@@ -616,7 +649,7 @@ QuakeCHubData:
 .ifdef QC_HUB_SWIM_OFFSET
         .incbin HUB_GAMEPLAY_PAYLOAD, 0, QC_HUB_SWIM_OFFSET
 .assert *-QuakeCHubData = QC_HUB_SWIM_OFFSET, error, "Hub prompt tables must precede the pool table"
-.elseif .defined(QC_E1M1_HINTS) .and .defined(PLAYABLE_WEAPON_OBJ)
+.elseif .defined(QC_HINT_REPEAT_Q6) .and .defined(PLAYABLE_WEAPON_OBJ)
         ; The cartridge draws text with BG2. Only the software-weapon preview
         ; needs the large OAM text arrays that follow the touch records.
         .incbin HUB_GAMEPLAY_PAYLOAD, 0, QC_HUB_WARNING_OAM_TABLE_OFFSET

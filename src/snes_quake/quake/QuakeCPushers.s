@@ -133,8 +133,8 @@ QCButtonTranslations:
 .ifdef PLAYABLE_MAP_ID
   .if PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID
         PLAYABLE_E1M1_X3_REFILL = 1
-  .elseif PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID
-        PLAYABLE_START_SHARED_REFILL = 1
+  .elseif PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID || PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID
+        PLAYABLE_BOTH_SCALE_REFILL = 1
   .endif
 .endif
 QuakeCServiceFX3:
@@ -144,22 +144,14 @@ QuakeCServiceFX3:
         lda     f:QC_INPUT_TICK
         cmp     f:quakec_last_tick
         beq     @Done
-.ifdef PICKUP_BLEND
-        ; A palette build may outlast the painter. Leave the tick due when
-        ; the join or a refill can run immediately after preparation.
-        jsr     QuakeCPrepareServicePalette
-        lda     f:FX3_R15
-        beq     @Done
-.endif
-        lda     f:quakec_fx3_ticks
-        inc
-        sta     f:quakec_fx3_ticks
 .ifdef PLAYABLE_COORDINATE_COOP
-  .ifdef PLAYABLE_START_SHARED_REFILL
-        ; Both START painters use the same mailboxes and continuation PCs.
+  .ifdef PLAYABLE_BOTH_SCALE_REFILL
+        ; Both scales share the contour and lightmap mailboxes and resume PCs.
         ; Only live Flat and Full frames own the stopped renderer registers.
+.if RENDERER_TELEMETRY
         lda     f:render_coverage_mode
         bne     @Service
+.endif
         lda     f:render_camera+10
         dec
         and     #$00FE
@@ -178,28 +170,55 @@ QuakeCServiceFX3:
         lda     #1
   .ifdef PLAYABLE_COORDINATE_YIELD_DP
         sta     z:SpriteStreamCoordinateYield
-        jsl     QuakeCServicePrepared
-        stz     z:SpriteStreamCoordinateYield
   .else
         sta     f:SpriteStreamCoordinateYield
-        jsl     QuakeCServicePrepared
-        lda     #0
-        sta     f:SpriteStreamCoordinateYield
   .endif
-  .if .defined(PLAYABLE_E1M1_PREFETCH_GAMEPLAY_CODE) && .defined(PLAYABLE_FX3_PLANE_DISTANCE)
-        jsl     FinishCooperativeCollision
-  .endif
-        rtl
   .ifdef PLAYABLE_E1M1_X3_REFILL
+        bra     @Service
 @CheckX3:
         jsl     QuakeCCheckX3Refill
         beq     @Yield
   .endif
 @Service:
 .endif
-        bra     QuakeCServicePrepared
+        lda     f:quakec_fx3_ticks
+        inc
+        sta     f:quakec_fx3_ticks
+.ifdef PLAYABLE_COORDINATE_COOP
+        jsl     QuakeCServicePrepared
+  .ifdef PICKUP_BLEND
+        ; Prepare any fading pickup palette after the due gameplay step completes
+        ; so palette work never delays QuakeCSimulationBegin or aborts the step.
+        ; Skip if the step built a peak palette (C=1): pickup_palette_wanted
+        ; still holds the pre-step NMI key until the next VBlank.
+        bcs     @Finish
+        lda     f:FX3_R15
+        beq     @Finish
+        jsr     QuakeCPrepareServicePalette
+  .endif
+@Finish:
+  .ifdef PLAYABLE_COORDINATE_YIELD_DP
+        stz     z:SpriteStreamCoordinateYield
+  .else
+        lda     #0
+        sta     f:SpriteStreamCoordinateYield
+  .endif
+  .if .defined(PLAYABLE_E1M1_PREFETCH_GAMEPLAY_CODE) && .defined(PLAYABLE_FX3_PLANE_DISTANCE)
+        jsl     FinishCooperativeCollision
+  .endif
 @Done:
         rtl
+.else
+  .ifdef PICKUP_BLEND
+        jsr     QuakeCPrepareServicePalette
+        lda     f:FX3_R15
+        beq     @Done
+  .endif
+        bra     QuakeCServicePrepared
+@Finish:
+@Done:
+        rtl
+.endif
 
 .if .defined(PLAYABLE_E1M1_X3_REFILL) && .defined(PLAYABLE_COORDINATE_COOP)
         .pushseg
@@ -210,8 +229,10 @@ QuakeCCheckX3Refill:
         RW_assume a16i16
         cmp     #3
         bne     @Return
+.if RENDERER_TELEMETRY
         lda     f:render_coverage_mode
         bne     @Return
+.endif
         lda     f:render_camera+10
         .assert RUNTIME_MENU_TECHNIQUE_FACE_COLORS = 3, error, "Flat technique changed"
         .assert BSP_TECHNIQUE_TEXTURED_LIGHTMAP = 4, error, "Full technique changed"
@@ -226,24 +247,37 @@ QuakeCCheckX3Refill:
 QuakeCService:
         RW_assume a16i16
 .ifdef PICKUP_BLEND
+        jsl     QuakeCServicePrepared
+        bcs     @ServiceDone
         jsr     QuakeCPrepareServicePalette
+@ServiceDone:
+        rtl
 .endif
 QuakeCServicePrepared:
 .ifdef QC_QUEUED_INPUT
   .ifdef PLAYABLE_MAP_ID
         lda     f:playable_switch_pending
-        bne     QuakeCServiceDone
+        beq     :+
+        sec
+        rtl
+:
   .else
         .res    6, $EA
   .endif
 .endif
         lda     f:quake_restart_pending
-        bne     QuakeCServiceDone
-        lda     f:quakec_fault
-        bne     QuakeCServiceDone
+        ora     f:quakec_fault
+        bne     @EarlySkip
         lda     f:QC_INPUT_TICK
         cmp     f:quakec_last_tick
-        beq     QuakeCServiceDone
+        bne     :+
+@EarlyDone:
+        clc
+        rtl
+@EarlySkip:
+        sec
+        rtl
+:
         lda     f:quakec_last_tick
         inc
         sta     f:quakec_last_tick
@@ -253,6 +287,11 @@ QuakeCServicePrepared:
         plb
 .ifdef QC_E1M2_DEFER_UPLOAD
         inc     z:QCE1M2SimulationActive
+.endif
+.if .defined(PLAYABLE_MAP_ID) && (QC_GRUNT_COUNT > 0)
+  .if (.defined(PLAYABLE_E1M1_WALK_RESUME_BYTES) .and .defined(PLAYABLE_E1M1_TRACE_LAYOUT)) .or (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID)
+        stz     a:gr_pose_staged_valid
+  .endif
 .endif
 QuakeCSimulationBegin:
 .ifdef QC_QUEUED_INPUT
@@ -266,6 +305,11 @@ QuakeCSimulationBegin:
 .endif
 .if BSP_PLAYER_WALK
         jsr     WalkService
+.ifdef PLAYABLE_E1M1_PREFETCH_GAMEPLAY_CODE
+        ; Walk scratch is dead. Resume a stopped painter before processing
+        ; touches and pickups, while the simulation still owns the player.
+        QC_YIELD_COORDINATE_STREAM
+.endif
         lda     f:QC_INPUT_MENU_OPEN
         ora     f:QC_INPUT_RELEASE_GATE
         bne     :+
@@ -300,18 +344,32 @@ QuakeCSimulationCleanup:
 .ifdef QC_E1M2_DEFER_UPLOAD
         stz     z:QCE1M2SimulationActive
 .endif
+.ifdef walk_eye_palette_pending
+        ; Keep the old tint while a VBlank can still see the previous pose.
+        ; DB is $7F through the end of the simulation transaction.
+        lda     a:.loword(walk_eye_palette_pending)
+        sta     a:.loword(walk_eye_palette)
+.endif
 QuakeCSimulationEnd:
         plb
 .ifdef PICKUP_BLEND
         ; Finish the simulation transaction before preparing presentation data.
         lda     f:pickup_peak_pending
-        beq     QuakeCServiceDone
+        beq     QuakeCServiceNoPeak
         lda     #0
         sta     f:pickup_peak_pending
         jsl     PickupPalettePeak
-.endif
 QuakeCServiceDone:
+        sec
         rtl
+QuakeCServiceNoPeak:
+        clc
+        rtl
+.else
+QuakeCServiceDone:
+        clc
+        rtl
+.endif
 
 .ifdef PICKUP_BLEND
 QuakeCPrepareServicePalette:
@@ -324,7 +382,7 @@ QuakeCPrepareServicePalette:
 .endif
 
 ; E1M2 movers read the effective eye without moving it during Q6 substeps.
-.if .defined(QC_QUEUED_INPUT) .and .defined(QC_E1M2_GROUP_COUNT) .and (!.defined(QC_E1M3_GOLD_KEY)) .and (!.defined(QC_E1M4_LIFTS))
+.if .defined(QC_QUEUED_INPUT) .and .defined(QC_E1M2_GROUP_COUNT) .and (!.defined(QC_E1M3_GOLD_KEY)) .and (!.defined(QC_E1M4_LIFTS)) .and (QC_HUB_TELEPORT_COUNT = 0)
 .assert .defined(QC_BASIC_GAMEPLAY) && QC_HUB_TELEPORT_COUNT = 0, error, "Mover eye requires stationary substeps"
 QC_E1M2_SNAPSHOT_EYE = 1
 .endif
@@ -349,6 +407,10 @@ QuakeCStep:
         jsl     QCE1M2SampleEye
   .endif
 @MoveStep:
+  .if .defined(PLAYABLE_E1M1_PREFETCH_GAMEPLAY_CODE) && !QC_HUB_ENABLED
+        ; The hub already polls once per substep in QuakeCHubTick.
+        QC_YIELD_COORDINATE_STREAM
+  .endif
 .endif
 .if !.defined(QC_BASIC_GAMEPLAY)
         lda     f:quakec_contact

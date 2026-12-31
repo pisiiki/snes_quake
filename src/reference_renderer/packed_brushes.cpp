@@ -1,4 +1,5 @@
 #include "packed_brushes.hpp"
+#include "brushes.hpp"
 #include "world.hpp"
 #include "geometry.hpp"
 #include "textured_live.hpp"
@@ -122,7 +123,17 @@ PackedVertex decode_brush_q2_vertex(std::span<const std::uint8_t> bytes, std::si
 }
 } // namespace
 
-PackedBrushAssets load_packed_brush_assets(const fs::path& data_dir)
+void PackedBrushAssets::bind_previews(std::span<const MipTexture> textures)
+{
+    for (const auto& texture : textures)
+        if (texture.lower_levels && std::ranges::any_of(texture_names, [&](const auto& entry) {
+                return entry.second == texture.name;
+            }))
+            preview_sources.emplace(texture.name, texture);
+}
+
+PackedBrushAssets load_packed_brush_assets(const fs::path& data_dir, const BspData* bsp,
+                                            std::span<const std::uint8_t> pak)
 {
     PackedBrushAssets assets;
     assets.sections = load_brush_runtime_sections(data_dir);
@@ -277,11 +288,26 @@ PackedBrushAssets load_packed_brush_assets(const fs::path& data_dir)
     const auto metadata_bytes = read_file(data_dir / "QuakeBSPBrushAssets.json");
     const auto metadata =
         Json::parse(std::string(reinterpret_cast<const char*>(metadata_bytes.data()), metadata_bytes.size()));
+    if (metadata.contains("textures") && metadata.at("textures").contains("textures"))
+        for (const auto& texture : metadata.at("textures").at("textures"))
+            assets.texture_names.emplace(texture.at("packedId").get<std::size_t>(), texture.at("name").get<std::string>());
+    if (bsp)
+    {
+        assets.bind_previews(bsp->textures);
+        const Json::json_pointer models("/source/externalBsp/models/models");
+        if (metadata.contains(models))
+            for (const auto& model : metadata.at(models))
+            {
+                const auto bytes = extract_pak_entry(pak, model.at("name").get<std::string>());
+                const auto external = parse_bsp(bytes, bsp->source_palette, bsp->texture_colormap);
+                assets.bind_previews(external.textures);
+            }
+    }
     const auto& visual_states = metadata.at("visualStates");
     const bool external_supported =
         visual_states.contains("externalBsp") && visual_states.at("externalBsp").at("supported").get<bool>();
-    std::size_t external_fly_static_count = 0;
-    std::size_t external_fly_extra_slot_count = 0;
+    std::size_t external_static_count = 0;
+    std::size_t external_extra_slot_count = 0;
     if (external_supported)
     {
         const auto& external = visual_states.at("externalBsp");
@@ -293,8 +319,8 @@ PackedBrushAssets load_packed_brush_assets(const fs::path& data_dir)
         }
         assets.external_entity_slot_first = first;
         assets.external_active_row_bytes = external.at("activeRowBytes").get<std::size_t>();
-        external_fly_static_count = external.at("flyStaticCount").get<std::size_t>();
-        external_fly_extra_slot_count = external.at("flyExtraSlotCount").get<std::size_t>();
+        external_static_count = external.at("flyStaticCount").get<std::size_t>();
+        external_extra_slot_count = external.at("flyExtraSlotCount").get<std::size_t>();
     }
     const auto& static_variants = packed_brush_section(assets, "VSTATIC");
     if (static_variants.record_bytes != 4 ||
@@ -316,13 +342,13 @@ PackedBrushAssets load_packed_brush_assets(const fs::path& data_dir)
     if (external_supported)
     {
         const auto& external_static = packed_brush_section(assets, "XSTATIC");
-        if (external_static.record_bytes != 5 || external_static.record_count != external_fly_static_count ||
+        if (external_static.record_bytes != 5 || external_static.record_count != external_static_count ||
             external_static.bytes.size() != static_cast<std::size_t>(external_static.record_count) * 5)
         {
             fail("QBSA XSTATIC directory is inconsistent");
         }
-        const auto fly_extra_slot_first = assets.entities.size() + assets.static_variants.size();
-        const auto fly_extra_slot_limit = fly_extra_slot_first + external_fly_extra_slot_count;
+        const auto extra_slot_first = assets.entities.size() + assets.static_variants.size();
+        const auto extra_slot_limit = extra_slot_first + external_extra_slot_count;
         assets.external_static_variants.reserve(external_static.record_count);
         for (std::size_t index = 0; index < external_static.record_count; ++index)
         {
@@ -333,8 +359,8 @@ PackedBrushAssets load_packed_brush_assets(const fs::path& data_dir)
             const bool compact_slot =
                 slot >= assets.external_entity_slot_first && slot < assets.entities.size() &&
                 assets.entities[slot].entity == entity;
-            const bool fly_extra_slot = slot >= fly_extra_slot_first && slot < fly_extra_slot_limit;
-            if (geometry >= assets.variants.size() || (!compact_slot && !fly_extra_slot))
+            const bool extra_slot = slot >= extra_slot_first && slot < extra_slot_limit;
+            if (geometry >= assets.variants.size() || (!compact_slot && !extra_slot))
             {
                 fail("QBSA XSTATIC escapes the external replay suffix");
             }
@@ -428,11 +454,15 @@ packed_brush_inline_variant_at_pose(const PackedBrushAssets& assets, std::size_t
     const auto platform = std::ranges::find(assets.sections, "PLATPOSE", &PackedBrushSection::name);
     if (platform != assets.sections.end())
     {
-        require_range(platform->bytes, 0, 2, "platform pose slots");
-        for (std::size_t lane = 0; lane < 2; ++lane)
+        const auto rows = packed_brush_section(assets, "ROWSTATE").record_count;
+        const auto lanes = platform->bytes.size() / (1U + rows);
+        if (!lanes || lanes > assets.entities.size() || lanes * (1U + rows) != platform->bytes.size() ||
+            pose >= rows)
+            fail("invalid independent mover pose directory");
+        for (std::size_t lane = 0; lane < lanes; ++lane)
             if (platform->bytes[lane] == slot)
             {
-                const auto address = 2 + pose * 2 + lane;
+                const auto address = (pose + 1) * lanes + lane;
                 require_range(platform->bytes, address, 1, "platform pose row");
                 const auto variant = platform->bytes[address];
                 if (variant >= descriptor->variant_count)
@@ -456,7 +486,7 @@ bool packed_external_static_active(const PackedBrushAssets& assets, std::size_t 
         rows.bytes.size() != row_count * assets.external_active_row_bytes || pose >= row_count ||
         static_index >= assets.external_static_variants.size() || static_index >= assets.external_active_row_bytes * 8)
     {
-        fail("QBSA XACTIVE cannot resolve the requested fly state");
+        fail("QBSA XACTIVE cannot resolve the requested complete state");
     }
     const auto byte = pose * assets.external_active_row_bytes + static_index / 8;
     return (rows.bytes[byte] & (1U << (static_index & 7))) != 0;
@@ -681,7 +711,9 @@ void append_packed_brush_textures(SourceWorld& world, const PackedBrushAssets& a
         const auto linear = static_cast<std::size_t>(bank - first_bank) * kBrushRomBankBytes + (address - 0x8000);
         require_range(pixels, linear, pixel_count, "packed brush texture");
         MipTexture texture;
-        texture.name = "packed-brush-" + std::to_string(world.packed_textures.size());
+        const auto id = world.packed_textures.size();
+        const auto name = assets.texture_names.find(id);
+        texture.name = name != assets.texture_names.end() ? name->second : "packed-brush-" + std::to_string(id);
         texture.width = width;
         texture.height = height;
         texture.level_zero.assign(
@@ -690,6 +722,18 @@ void append_packed_brush_textures(SourceWorld& world, const PackedBrushAssets& a
         );
         texture.present = true;
         texture.turbulent = (flags & kPackedTextureFlagTurbulent) != 0;
+        // A pickup can come from its own BSP. Names alone are ambiguous
+        // across models, so require the exact packed base before borrowing mips.
+        const auto [first, end] = assets.preview_sources.equal_range(texture.name);
+        for (auto it = first; it != end; ++it)
+        {
+            const auto& original = it->second;
+            if (original.width == width && original.height == height && original.level_zero == texture.level_zero)
+            {
+                texture.lower_levels = original.lower_levels;
+                break;
+            }
+        }
         world.packed_textures.push_back(std::move(texture));
     }
 }
@@ -936,6 +980,7 @@ PackedTextureRaster make_packed_brush_raster()
     result.absolute_t_q4.resize(kLogicalPixels);
     result.depth_q6.assign(kLogicalPixels, std::numeric_limits<std::int16_t>::max());
     result.turbulent_pixels.resize(kLogicalPixels);
+    result.displayed_mips.resize(kLogicalPixels);
     result.arbitration_groups.resize(kLogicalPixels, 0xffff);
     result.arbitration_depth_q6.resize(kLogicalPixels);
     return result;
@@ -979,7 +1024,7 @@ void raster_packed_brush_world_face(
              coordinates[index].t_q4}
         );
     }
-    raster_packed_texture_polygon(result, world, polygon, world.packed_textures.at(texture_id), face, mode, true);
+    raster_packed_texture_polygon(result, world, polygon, texture_id, face, mode, true);
 }
 } // namespace
 
@@ -1030,10 +1075,11 @@ void raster_packed_brush_fragment(
         {
             if (model == 255)
             {
-                if (variant.origin_x_q3 % 32 || variant.origin_y_q3 % 32)
-                    fail("horizontal QBSF corner requires an integral Q2 displacement");
+                if (variant.origin_x_q3 % 32 || variant.origin_y_q3 % 32 || variant.origin_z_q3 % 32)
+                    fail("local QBSF corner requires an integral Q2 displacement");
                 vertex.x = static_cast<std::int16_t>(vertex.x + variant.origin_x_q3 / 32);
                 vertex.y = static_cast<std::int16_t>(vertex.y + variant.origin_y_q3 / 32);
+                vertex.z = static_cast<std::int16_t>(vertex.z + variant.origin_z_q3 / 32);
             }
             else
             {
@@ -1068,7 +1114,7 @@ void raster_packed_brush_fragment(
         result,
         world,
         polygon,
-        world.packed_textures.at(texture_id),
+        texture_id,
         static_cast<std::uint16_t>(lightmap_face_base + fragment.packed_face),
         mode,
         false
@@ -1378,6 +1424,31 @@ packed_brush_ordering_analysis(const PackedTextureRaster& raster, const PackedBr
     return analysis;
 }
 
+namespace {
+void animate_brush_textures(SourceWorld& world, PackedBrushAssets& assets, PackedBrushVisualState& visual,
+                            const LiveBrushAnimation& clock)
+{
+    // The base and subsequent frames can be split across the world and
+    // brush banks. Resolve only after joining them, on this frame's copies.
+    const auto animations = build_brush_texture_animations(world.packed_textures);
+    auto resolve = [&](std::uint16_t texture, std::uint8_t model) {
+        if (texture == 0xff)
+            return std::uint8_t{0xff};
+        const bool pressed = std::ranges::find(clock.pressed_buttons, model) != clock.pressed_buttons.end();
+        const auto id = resolve_brush_texture(animations, texture, pressed ? 1 : 0, clock.seconds);
+        if (id < 0 || id >= 0xff)
+            fail("animated brush texture exceeds the packed texture directory");
+        return static_cast<std::uint8_t>(id);
+    };
+    for (auto& texture : world.face_texture_ids)
+        texture = resolve(texture, 0);
+    for (auto& face : assets.faces)
+        face.base_texture = resolve(face.base_texture, face.inline_model);
+    for (auto& entry : visual.textures)
+        entry[2] = resolve(entry[2], assets.entities.at(entry[0]).inline_model);
+}
+} // namespace
+
 PackedTextureRaster render_packed_brush_pipeline(
     SourceWorld world,
     const PacketSelection& packet,
@@ -1388,12 +1459,13 @@ PackedTextureRaster render_packed_brush_pipeline(
     TextureRasterMode mode,
     double surface_time,
     bool external_bsp_enabled,
-    std::optional<std::size_t> fly_source_pose,
-    bool fly_static_brushes,
+    std::optional<std::size_t> camera_source_pose,
+    bool include_static_brushes,
     std::optional<std::span<const std::uint16_t>> live_external_entities,
     std::span<const PackedBrushInlineVariant> live_inline_variants,
     std::span<const std::uint8_t> authored_visibility,
-    std::span<const std::uint8_t> face_colors
+    std::span<const std::uint8_t> face_colors,
+    const LiveBrushAnimation* animation
 )
 {
     if (!face_colors.empty() && mode != TextureRasterMode::projective_block8)
@@ -1417,25 +1489,25 @@ PackedTextureRaster render_packed_brush_pipeline(
             fail("live inline override is absent from the base visual state");
         transform->second = override.local_variant;
     }
-    std::vector<PackedBrushActiveGeometry> fly_geometry;
-    if (fly_source_pose.has_value())
+    std::vector<PackedBrushActiveGeometry> static_geometry;
+    if (camera_source_pose.has_value())
     {
-        if (fly_static_brushes)
+        if (include_static_brushes)
         {
             std::erase_if(visual.transforms, [&](const auto& transform) {
                 return transform.first >= assets.external_entity_slot_first;
             });
-            fly_geometry.reserve(assets.static_variants.size() + assets.external_static_variants.size());
+            static_geometry.reserve(assets.static_variants.size() + assets.external_static_variants.size());
             for (const auto& record : assets.static_variants)
             {
                 if (assets.entities.size() >= 256)
                 {
-                    fail("QBSA fly static slots exceed uint8 capacity");
+                    fail("QBSA static slots exceed uint8 capacity");
                 }
                 const auto slot = static_cast<std::uint8_t>(assets.entities.size());
                 const auto inline_model = assets.variants.at(record.geometry_variant).inline_model;
                 assets.entities.push_back({record.entity, inline_model, 0, 0});
-                fly_geometry.push_back({slot, record.geometry_variant});
+                static_geometry.push_back({slot, record.geometry_variant});
             }
             if (external_bsp_enabled)
             {
@@ -1447,7 +1519,7 @@ PackedTextureRaster render_packed_brush_pipeline(
                     }
                     if (record.slot != assets.entities.size() || assets.entities.size() >= 256)
                     {
-                        fail("QBSA fly external slots are not contiguous");
+                        fail("QBSA external slots are not contiguous");
                     }
                     const auto inline_model = assets.variants.at(record.geometry_variant).inline_model;
                     assets.entities.push_back({record.entity, inline_model, 0, 0});
@@ -1458,12 +1530,12 @@ PackedTextureRaster render_packed_brush_pipeline(
                     const bool active =
                         live_external_entities.has_value()
                             ? std::ranges::find(*live_external_entities, record.entity) != live_external_entities->end()
-                            : packed_external_static_active(assets, *fly_source_pose, index);
+                            : packed_external_static_active(assets, *camera_source_pose, index);
                     if (!active)
                     {
                         continue;
                     }
-                    fly_geometry.push_back({record.slot, record.geometry_variant});
+                    static_geometry.push_back({record.slot, record.geometry_variant});
                 }
             }
         }
@@ -1487,8 +1559,10 @@ PackedTextureRaster render_packed_brush_pipeline(
         });
     }
     append_packed_brush_textures(world, assets, data_dir);
+    if (animation)
+        animate_brush_textures(world, assets, visual, *animation);
     const auto lightmap_face_base = append_packed_brush_lightmaps(world, assets);
-    build_packed_brush_tokens(assets, packet, camera, visual, data_dir, fly_geometry);
+    build_packed_brush_tokens(assets, packet, camera, visual, data_dir, static_geometry);
 
     auto result = make_packed_brush_raster();
     result.authored_visibility = authored_visibility;

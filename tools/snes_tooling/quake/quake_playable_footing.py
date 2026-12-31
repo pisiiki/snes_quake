@@ -11,8 +11,8 @@ from sys import version_info
 from tempfile import TemporaryDirectory
 
 from snes_tooling.quake.quake_capture_cache import CaptureCache, code_identity
-from snes_tooling.quake.quake_playable_relocation import integer_definitions
-from snes_tooling.quake.quake_walk_hull import (
+from snes_tooling.quake.quake_include_scalars import integer_definitions
+from snes_tooling.quake.quake_hull_format import (
     E1M1_EXIT_MOVER_SWEEPS, PLANE_OFFSET_MASK, SECRET_MODELS, SECRET_SELECTOR_BASE,
     secret_axis_translation_bounds,
 )
@@ -327,26 +327,26 @@ def _row_run_rectangles(rows):
             for top, bottom in _runs(vertical_rows)]
 
 
-def build_e1m1_footing(data, payload, meta):
-    """Return exact coverage rectangles and constants for the native lookup."""
-    constants = integer_definitions((data / "QuakeBSPBrushAssets.i").read_text(encoding="ascii"))
-    gameplay = json.loads((data / "QuakeBSPQuakeCGameplay.json").read_bytes())
-    if (meta["positionFractionBits"] != 3 or meta["roots"][0] != 0
-            or sha256(payload).hexdigest() != meta["sha256"]):
-        raise ValueError("footing certificate requires the verified raw E1M1 point hull")
-    nodes = tuple(iter_unpack("<3H", payload[:meta["nodes"] * 6]))
-    planes = _plane_bounds(payload, nodes, meta, constants, gameplay)
-    roster = tuple(_roster_cells(data, constants))
+COARSE_LOCAL = (9, 2)
+COARSE_WIDE = (36, 12)
 
-    def neighborhood(horizontal, vertical):
-        offsets = tuple(product(range(-horizontal, horizontal + 1), range(-horizontal, horizontal + 1),
-                                range(-vertical, vertical + 1)))
-        return {(x + dx, y + dy, z + dz, radius) for x, y, z, radius in roster for dx, dy, dz in offsets}
 
-    candidates = neighborhood(9, 2)
+def _coarse_neighborhood(roster, horizontal, vertical, *, layer=None):
+    if layer is not None:
+        offsets = tuple(product(range(-horizontal, horizontal + 1), repeat=2))
+        return {(x + dx, y + dy, layer, radius)
+                for x, y, z, radius in roster if abs(z - layer) <= vertical
+                for dx, dy in offsets}
+    offsets = tuple(product(range(-horizontal, horizontal + 1), range(-horizontal, horizontal + 1),
+                            range(-vertical, vertical + 1)))
+    return {(x + dx, y + dy, z + dz, radius) for x, y, z, radius in roster for dx, dy, dz in offsets}
+
+
+def _coarse_prover(geometry):
+    nodes, planes, stack_limit = geometry
     @cache
     def ray(x, y, z):
-        return _vertical_ray_certificate(nodes, planes, x, y, z, meta["stackEntries"])
+        return _vertical_ray_certificate(nodes, planes, x, y, z, stack_limit)
 
     @cache
     def feet_may_be_empty(x, y, z):
@@ -362,25 +362,94 @@ def build_e1m1_footing(data, payload, meta):
             return None
         return tuple(map(max, zip(center, *corners, strict=True)))
 
+    relative_support = _relative_support(nodes, planes, stack_limit)
+
+    def prove(cell, *, allow_relative):
+        x, y, z, radius = cell
+        px, py, feet = x * CELL, y * CELL, z * CELL
+        if not feet_may_be_empty(px, py, feet):
+            return None
+        limits = midpoint_support(px, py, feet, radius)
+        if limits is not None:
+            return limits, True
+        if allow_relative:
+            limits = relative_support(px, py, feet, radius)
+            if limits is not None:
+                return limits, False
+        return None
+
+    return prove
+
+
+def _prove_coarse_height(geometry, roster, layer):
+    # The midpoint keys use z*CELL and the relative keys add at most CELL//2.
+    # Keep both radii and both neighborhoods together to retain memo reuse.
+    prove = _coarse_prover(geometry)
+    local = _coarse_neighborhood(roster, *COARSE_LOCAL, layer=layer)
+    wide = _coarse_neighborhood(roster, *COARSE_WIDE, layer=layer) - local
+    local_proofs = {cell: proof for cell in local if (proof := prove(cell, allow_relative=True))}
+    wide_proofs = {cell: proof[0] for cell in wide if (proof := prove(cell, allow_relative=False))}
+    return layer, local_proofs, wide_proofs
+
+
+def _parallel_coarse_proofs(geometry, roster, candidates, submit):
+    horizontal, vertical = COARSE_WIDE
+    heights = Counter(z + dz for _, _, z, _ in roster for dz in range(-vertical, vertical + 1))
+    order = sorted(heights, key=lambda z: (-heights[z], z))
+    seen = set()
+    local, wide = {}, {}
+    for layer, local_proofs, wide_proofs in submit(geometry, roster, order):
+        if layer not in heights or layer in seen:
+            raise ValueError("unexpected or repeated coarse-support height")
+        if any(cell[2] != layer or cell not in candidates for cell in local_proofs):
+            raise ValueError("coarse-support proof returned a cell outside its local layer")
+        for cell in wide_proofs:
+            x, y, z, radius = cell
+            if (z != layer or cell in candidates
+                    or not any(radius == r and abs(x - rx) <= horizontal and abs(y - ry) <= horizontal
+                               and abs(z - rz) <= vertical for rx, ry, rz, r in roster)):
+                raise ValueError("coarse-support proof returned a cell outside its wide layer")
+        seen.add(layer)
+        local.update(local_proofs)
+        wide.update(wide_proofs)
+    if seen != heights.keys():
+        raise ValueError("coarse-support proof omitted a height")
+    return local, wide
+
+
+def build_e1m1_footing(data, payload, meta, *, submit_coarse=None):
+    """Return exact coverage rectangles and constants for the native lookup."""
+    constants = integer_definitions((data / "QuakeBSPBrushAssets.i").read_text(encoding="ascii"))
+    gameplay = json.loads((data / "QuakeBSPQuakeCGameplay.json").read_bytes())
+    if (meta["positionFractionBits"] != 3 or meta["roots"][0] != 0
+            or sha256(payload).hexdigest() != meta["sha256"]):
+        raise ValueError("footing certificate requires the verified raw E1M1 point hull")
+    nodes = tuple(iter_unpack("<3H", payload[:meta["nodes"] * 6]))
+    planes = _plane_bounds(payload, nodes, meta, constants, gameplay)
+    roster = tuple(_roster_cells(data, constants))
+    return _build_coarse_support((nodes, planes, meta["stackEntries"]), roster, submit_coarse)
+
+
+def _build_coarse_support(geometry, roster, submit_coarse=None):
     rows = defaultdict(list)
     bounds = {}
     midpoint_cells = set()
-    relative_support = _relative_support(nodes, planes, meta["stackEntries"])
-    for x, y, z, radius in candidates:
-        px, py, feet = x * CELL, y * CELL, z * CELL
-        # Spend the lookup budget on cells where an actor can stand above ground.
-        # Other cells keep the ordinary five probes, including fully embedded footprints.
-        if not feet_may_be_empty(px, py, feet):
-            continue
-        limits = midpoint_support(px, py, feet, radius)
-        if limits is not None:
-            rows[z, radius, y].append(x)
-            bounds[x, y, z, radius] = limits
-            midpoint_cells.add((x, y, z, radius))
-            continue
-        limits = relative_support(px, py, feet, radius)
-        if limits is not None:
-            bounds[x, y, z, radius] = limits
+    candidates = _coarse_neighborhood(roster, *COARSE_LOCAL)
+    if submit_coarse is None:
+        prove = _coarse_prover(geometry)
+        locals_iter = ((cell, prove(cell, allow_relative=True)) for cell in candidates)
+    else:
+        local_proofs, wide_proofs = _parallel_coarse_proofs(geometry, roster, candidates, submit_coarse)
+        # Match the serial local insertion order before selecting its rectangles.
+        locals_iter = ((cell, local_proofs.get(cell)) for cell in candidates)
+    for cell, proof in locals_iter:
+        if proof is not None:
+            limits, midpoint = proof
+            bounds[cell] = limits
+            if midpoint:
+                x, y, z, radius = cell
+                rows[z, radius, y].append(x)
+                midpoint_cells.add(cell)
 
     boxes = _row_run_rectangles(rows)
     boxes.sort(key=lambda box: (-(box[3] - box[2] + 1) * (box[5] - box[4] + 1), box))
@@ -388,13 +457,15 @@ def build_e1m1_footing(data, payload, meta):
     local_boxes = _coverage_rectangles(bounds, original)
     # The larger area uses the cheaper midpoint proof. Its selection and
     # the local center-relative selection depend only on static map inputs.
-    for x, y, z, radius in neighborhood(36, 12) - candidates:
-        px, py, feet = x * CELL, y * CELL, z * CELL
-        if feet_may_be_empty(px, py, feet):
-            limits = midpoint_support(px, py, feet, radius)
-            if limits is not None:
-                midpoint_cells.add((x, y, z, radius))
-                bounds[x, y, z, radius] = limits
+    if submit_coarse is None:
+        for cell in _coarse_neighborhood(roster, *COARSE_WIDE) - candidates:
+            proof = prove(cell, allow_relative=False)
+            if proof is not None:
+                midpoint_cells.add(cell)
+                bounds[cell] = proof[0]
+    else:
+        midpoint_cells.update(wide_proofs)
+        bounds.update(wide_proofs)
     wide_boxes = _coverage_rectangles(midpoint_cells, original, WIDE_ROWS)
     constituents = local_boxes + wide_boxes
     union = set().union(*map(_rectangle_cells, constituents))
@@ -563,10 +634,38 @@ def build_e1m1_fine_support(data, support_constants):
 
 def _build_e1m1_fine_support(data, support_constants):
     """Certify four horizontal child cells at each coarse fringe coordinate."""
-    nodes, planes, stack_limit = _load_footing_proof(data)
+    from snes_tooling.quake.quake_mdl_schedule import client_fine_stripes, fine_support_parallel
+
+    geometry = _load_footing_proof(data)
     coarse = _unpack_support_cells((data / "PlayableShotSupport.bin").read_bytes(), support_constants)
     offsets = tuple(product(range(-1, 2), repeat=2))
     fringe = {(x + dx, y + dy, z, radius) for x, y, z, radius in coarse for dx, dy in offsets} - coarse
+    if fine_support_parallel():
+        masks, limits = _parallel_fine_masks(geometry, fringe, client_fine_stripes)
+    else:
+        masks, limits = _prove_fine_cells(geometry, fringe)
+    return _encode_fine_support(masks, limits)
+
+
+def _parallel_fine_masks(geometry, fringe, submit):
+    layers = defaultdict(list)
+    for cell in fringe:
+        layers[cell[2]].append(cell)
+    # Keep both radii together. Midpoint/relative memo keys can only use
+    # z*CELL or z*CELL + CELL//2, so no existing memoization crosses a layer.
+    order = sorted(layers, key=lambda z: (-len(layers[z]), z))
+    batches = [sorted(layers[z]) for z in order]
+    masks, limits = {}, (0, 0)
+    for batch, (layer_masks, layer_limits) in zip(batches, submit(geometry, batches), strict=True):
+        if not layer_masks.keys() <= set(batch):
+            raise ValueError("fine-support proof returned a cell outside its layer")
+        masks.update(layer_masks)
+        limits = tuple(map(max, zip(limits, layer_limits, strict=True)))
+    return masks, limits
+
+
+def _prove_fine_cells(geometry, cells):
+    nodes, planes, stack_limit = geometry
     width = CELL // 2
     limits = [0, 0]
     masks = {}
@@ -576,7 +675,7 @@ def _build_e1m1_fine_support(data, support_constants):
     def midpoint_ray(x, y, feet):
         return _vertical_ray_certificate(nodes, planes, x, y, feet, stack_limit, width)
 
-    for x, y, z, radius in fringe:
+    for x, y, z, radius in cells:
         mask = 0
         for sy, sx in product(range(2), repeat=2):
             px, py, feet = x * CELL + sx * width, y * CELL + sy * width, z * CELL
@@ -592,6 +691,10 @@ def _build_e1m1_fine_support(data, support_constants):
         if mask:
             masks[x, y, z, radius] = mask
 
+    return masks, tuple(limits)
+
+
+def _encode_fine_support(masks, limits):
     if not masks:
         raise ValueError("no E1M1 fine footing cells admitted")
     origins = tuple(min(cell[index] for cell in masks) for index in range(3))

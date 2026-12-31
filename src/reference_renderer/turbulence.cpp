@@ -26,7 +26,9 @@ const std::array<std::uint8_t, kQuakeTurbulenceCycle>& source_quake_turbulence_t
     return table;
 }
 
-std::uint8_t sample_source_turbulent_texture(const MipTexture& texture, double s, double t, double surface_time)
+std::uint8_t sample_source_turbulent_texture(
+    const MipTexture& texture, double s, double t, double surface_time, unsigned mip_level
+)
 {
     const auto q4 = [](double coordinate) {
         if (!std::isfinite(coordinate))
@@ -42,7 +44,8 @@ std::uint8_t sample_source_turbulent_texture(const MipTexture& texture, double s
         q4(s),
         q4(t),
         quake_turbulence_phase(surface_time),
-        source_quake_turbulence_table()
+        source_quake_turbulence_table(),
+        mip_level
     );
 }
 
@@ -77,7 +80,8 @@ std::uint8_t sample_quake_turbulent_texture(
     int s_q4,
     int t_q4,
     std::uint8_t phase,
-    const std::array<std::uint8_t, kQuakeTurbulenceCycle>& table
+    const std::array<std::uint8_t, kQuakeTurbulenceCycle>& table,
+    unsigned mip_level
 )
 {
     if (!texture.turbulent || texture.width != kQuakeTurbulenceTextureSize ||
@@ -89,7 +93,8 @@ std::uint8_t sample_quake_turbulent_texture(
         fail("Quake turbulent sampler requires a flagged 64x64 level zero");
     }
     const auto [s, t] = quake_turbulent_texel_coordinates(s_q4, t_q4, phase, table);
-    return texture.level_zero.at(row_major_index(s, t, kQuakeTurbulenceTextureSize));
+    // Keep the 128-texel wave and 64-texel wrap independent of the image size.
+    return texture.sample(s, t, mip_level);
 }
 
 Json quake_turbulence_inspection(const PackedTextureRaster& raster)

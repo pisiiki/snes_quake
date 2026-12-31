@@ -1,6 +1,81 @@
 # SNES Quake release notes
 
-[v0.1.2 Windows build update](#v012-windows-build-update) · [v0.1.1 performance update](#v011-performance-update) · [v0.1.0 playable preview](#v010-playable-preview) · [v0.0.3 renderer demo](#v003-renderer-demo)
+[v0.2.0 E1M2](#v020-e1m2) · [v0.1.2 Windows build update](#v012-windows-build-update) · [v0.1.1 performance update](#v011-performance-update) · [v0.1.0 playable preview](#v010-playable-preview) · [v0.0.3 renderer demo](#v003-renderer-demo)
+
+## v0.2.0 E1M2
+
+Play E1M2 from the opening drop to the slipgate into E1M3 on
+Easy, Normal, Hard or Nightmare. The game starts on Easy. Pick a difficulty
+in START or use **Skill** in the [level menu](../README.md#controls).
+
+- **Monsters.** Grunts, Ogres, Fiends and Scrags join the Knights. Enemies
+  patrol E1M2, respond to triggers and teleport into ambushes. Watch
+  for bouncing Ogre grenades and collect backpacks from fallen enemies.
+- **Machinery and secrets.** Shoot switches, raise the bridge and use the
+  silver key to reach the exit. Doors, trains and the lift move as you play.
+  The spike trap and a passage change on Hard and Nightmare. Each of the
+  three secrets counts once, even if you return.
+- **Pickups.** Find health, armor, shells, nails, the Super Shotgun and Quad
+  Damage. To use the nails, bring a Nailgun from E1M1. A direct start in
+  E1M2 gives you a fresh loadout.
+- **Scenery and sound.** Torches flicker, switches and health boxes animate,
+  and teleporters produce fog and an arrival sound. Doors, lifts and monsters
+  have positional sounds.
+- **Campaign.** After E1M1 and E1M2, the results screen shows your time,
+  kills and secrets. Wait two seconds, then press **L** (jump) or **R**
+  (attack) to start the next map. Either SNES mouse button also works.
+  You keep your weapons, armor and ammunition. If you have fewer than
+  25 shells, you start with 25. Health below 50 rises to 50 and health
+  above 100 drops to 100. Keys, active Quad Damage and secret counts reset.
+
+[Build the game](../README.md#build-from-source) and keep the ROM, matching
+MSU file and all generated PCM tracks together. The track numbers have gaps.
+
+### E1M1 performance in v0.2.0
+
+On the Normal E1M1 route, Full X2 improved from 3.44 to 5.47 FPS.
+Flat X2 improved from 5.05 to 9.14 FPS.
+
+We replayed the same 3,411 ticks of controller input on
+[**v0.1.2**](https://github.com/pisiiki/snes_quake/releases/tag/v0.1.2)
+and **v0.2.0**. Both builds entered E1M2 in all four configurations shown
+below. We used the same instrumented MesenCE build with native defaults
+and the GSU fixed at **100%**.
+Render FPS counts new frames displayed per emulated second. Simulation Hz
+counts completed gameplay steps per emulated second. Percentage changes use
+the unrounded rates.
+
+| Mode | v0.1.2 render FPS | v0.2.0 render FPS | Render change | v0.1.2 simulation Hz | v0.2.0 simulation Hz | Simulation change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Full X2 | 3.438 | 5.468 | +59.07% | 10.564 | 15.201 | +43.90% |
+| Flat X2 | 5.047 | 9.143 | +81.16% | 10.491 | 14.642 | +39.57% |
+| Full X3 | 4.027 | 6.859 | +70.35% | 10.573 | 15.202 | +43.78% |
+| Flat X3 | 5.502 | 9.260 | +68.32% | 10.639 | 15.063 | +41.59% |
+
+### E1M2 performance in v0.2.0
+
+The longer E1M2 run establishes a new baseline. On Normal
+with Always Run enabled, it covers 14,157 input ticks and 4,719 gameplay
+steps at **100% GSU**. The longest frame measures elapsed emulated time
+from the start of rendering to the completed composite image.
+
+| Mode | Render FPS | Simulation Hz | Longest frame |
+| --- | ---: | ---: | ---: |
+| Full X2 | 6.242 | 19.003 | 373.9 ms |
+| Flat X2 | 12.160 | 19.166 | 287.3 ms |
+| Full X3 | 8.808 | 19.279 | 282.0 ms |
+| Flat X3 | 17.802 | 19.189 | 209.4 ms |
+
+### Known limitations in v0.2.0
+
+- E1M3 has no active monsters. Knights are the only active enemies in E1M4.
+  Neither map has health packs. Inventory resets when you enter E1M4.
+- E1M4 can slow down substantially at the default GSU speed.
+- The preview ends at the E1M4 results screen. E1M5 and the other episodes
+  are unavailable.
+- FXPak Pro / Mk. III compatibility is unverified. For emulation, use a
+  [MesenCE development build](https://github.com/nesdev-org/MesenCE#development-builds)
+  with FX3 and MSU-1 support.
 
 ## v0.1.2 Windows build update
 
@@ -41,20 +116,38 @@ Both builds completed the same Normal E1M1 input recording and entered E1M2. We 
 
 ## v0.1.0 playable preview
 
-SNES Quake moves from the E1M3 renderer demo to an early playable port. Choose a skill in START and enter E1M1 through the Episode 1 portal. The five included maps are START and E1M1–E1M4. Proper gameplay is currently available in START and E1M1.
+SNES Quake moves from the E1M3 renderer demo to an early playable port. Choose a
+skill in START and enter E1M1 through the Episode 1 portal. The five included
+maps are START and E1M1–E1M4. Proper gameplay is currently available in START
+and E1M1.
 
-- **Gameplay.** Supported QuakeC routines drive monsters, pickups, doors, and lifts. Play with the SNES controller and optional SNES Mouse. The ROM now runs live gameplay in place of the prerecorded `.dem` scheduler.
-- **Rendering.** Choose Textures + Lightmaps, Flat, or Lightmaps at X2 (128×100) or X3 (85×67). The HUD stays at full resolution, and hardware sprites draw the first-person weapon. The playable renderer retires X3 WARP.
-- **Streaming and audio.** MSU-1 streams code and assets and plays selected sounds in stereo alongside the SNES sound engine.
-- **Reference engine.** The optional C++ desktop application can run gameplay, record and replay tapes, and help compare state and rendered frames with the ROM. Its local asset tools use the same PAK and generated cartridge package. [Reference renderer build guide](../src/reference_renderer/README.md)
+- **Gameplay.** Supported QuakeC routines drive monsters, pickups, doors, and
+  lifts. Play with the SNES controller and optional SNES Mouse. The ROM now
+  runs live gameplay in place of the prerecorded `.dem` scheduler.
+- **Rendering.** Choose Textures + Lightmaps, Flat, or Lightmaps at X2
+  (128×100) or X3 (85×67). The HUD stays at full resolution, and hardware
+  sprites draw the first-person weapon. The playable renderer retires X3 WARP.
+- **Streaming and audio.** MSU-1 streams code and assets and plays selected
+  sounds in stereo alongside the SNES sound engine.
+- **Reference engine.** The optional C++ desktop application can run gameplay,
+  record and replay tapes, and help compare state and rendered frames with the
+  ROM. Its local asset tools use the same PAK and generated cartridge package.
+  [Reference renderer build guide](../src/reference_renderer/README.md)
 
-Follow the [build instructions](../README.md#build-from-source) to install the pinned dependencies and run `python build.py`. The build verifies and extracts the original bundled Quake 1.06 shareware ZIP. Keep the generated `snes_quake.sfc`, `snes_quake.msu`, and all 24 PCM tracks together. See the [third-party notices](THIRD_PARTY.md) for game data and dependency terms.
+Follow the [build instructions](../README.md#build-from-source) to install the
+pinned dependencies and run `python build.py`. The build verifies and extracts
+the original bundled Quake 1.06 shareware ZIP. Keep the generated
+`snes_quake.sfc`, `snes_quake.msu`, and all 24 PCM tracks together. See the
+[third-party notices](THIRD_PARTY.md) for game data and dependency terms.
 
-Fresh Windows and Ubuntu builds both produced cartridges that booted to START in stock MesenCE. The gameplay and renderer-feature videos use a 300% emulator GSU clock. FXPak Pro / Mk. III compatibility is still unverified.
+Fresh Windows and Ubuntu builds both produced cartridges that booted to START
+in stock MesenCE. The gameplay and renderer-feature videos use a 300% emulator
+GSU clock. FXPak Pro / Mk. III compatibility is still unverified.
 
 ## v0.0.3 renderer demo
 
-These historical notes cover the E1M3 renderer demo. The original notes are available from the [v0.0.3 tag](https://github.com/pisiiki/snes_quake/blob/v0.0.3/docs/RELEASE_NOTES.md).
+These historical notes cover the E1M3 renderer demo. The original notes are
+available from the [v0.0.3 tag](https://github.com/pisiiki/snes_quake/blob/v0.0.3/docs/RELEASE_NOTES.md).
 
 ### Changes since v0.0.2
 
@@ -74,11 +167,27 @@ These historical notes cover the E1M3 renderer demo. The original notes are avai
 
 ### Qualified performance
 
-**Default realtime demo playback: 2.832 fresh FPS.** Across the full E1M3 demo, the current ROM produces 210 new images over 4,456 emulated NTSC display frames, with textures, lighting, moving level objects, monsters, items and sound enabled. Playback stays on time: it skips scene updates when rendering cannot keep up, with 0 ticks of measured playhead drift.
+**Default realtime demo playback: 2.832 fresh FPS.**
+Across the full E1M3 demo, the current ROM produces 210 new
+images over 4,456 emulated NTSC display frames, with
+textures, lighting, moving level objects, monsters, items and sound enabled.
+Playback stays on time: it skips scene updates when rendering cannot keep up,
+with 0 ticks of measured playhead drift.
 
-The separate ordered benchmark completes 223 fresh presentations in 5,069 emulated NTSC display frames across the full step-by-step playback test: **2.644 cold-run fresh FPS** with the same rendering features enabled. After the first presentation, the remaining 222 transitions complete in 5,002 frames, or **2.667 sustained fresh FPS**.
+The separate ordered benchmark completes 223 fresh
+presentations in 5,069 emulated NTSC display frames across the full
+step-by-step playback test: **2.644 cold-run fresh FPS** with
+the same rendering features enabled. After the first presentation, the remaining
+222 transitions complete in 5,002
+frames, or **2.667 sustained fresh FPS**.
 
-Fresh FPS counts newly completed framebuffers per emulated SNES second; repeated display frames do not count. Emulator fast-forward changes wall-clock test time, not these emulated results. Demo camera and entity data are sampled at 30 Hz, and warp transforms update at 30 Hz; NTSC display refresh is about 60 Hz. These rates do not measure newly completed framebuffers. The 3 Hz selection schedule chooses camera poses and is not the renderer frame rate.
+Fresh FPS counts newly completed framebuffers per emulated SNES second;
+repeated display frames do not count. Emulator fast-forward changes wall-clock
+test time, not these emulated results. Demo camera and entity data are sampled
+at 30 Hz, and warp transforms update at 30 Hz; NTSC display refresh is about
+60 Hz. These rates do not measure newly completed framebuffers.
+The 3 Hz selection schedule chooses
+camera poses and is not the renderer frame rate.
 
 ### Known limitations
 

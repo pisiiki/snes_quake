@@ -26,19 +26,25 @@ QUAKE_MONSTER_AUDIO_BYTES = QC_KNIGHT_AUDIO_BYTES
 .assert *-QuakeMonsterAudio = QUAKE_MONSTER_AUDIO_BYTES, error, "Monster sample size changed"
 .endif
 .assert QuakeMapAudio+QUAKE_MONSTER_AUDIO_BYTES <= $FFC0, lderror, "Warm map audio overlaps the SPC IPL ROM"
+.popseg
+.endif
 .ifdef QC_SSG_SOUND
+.ifndef PLAYABLE_WEAPON_SOUND_SEEK
+.pushseg
 .segment "BSP_CPU_WEAPON_SOUND"
 QuakeWeaponAudio:
 .ifdef QC_DOG_FIRST
         .incbin "Data/QuakeBSPDogAudio.brr", 0, QC_WEAPON_AUDIO_BYTES
-.else
+.elseif .defined(QC_KNIGHT_ROSTER)
         .incbin "Data/QuakeBSPKnightAudio.brr", 0, QC_WEAPON_AUDIO_BYTES
+.else
+        .incbin "Data/QuakeBSPWeaponAudio.brr"
 .endif
 SuperShotgunSample:
         .incbin "Data/QuakeBSPSuperShotgun.brr"
 .assert *-SuperShotgunSample = QC_WEAPON_SLOT_BYTES, error, "Weapon voice transfer length changed"
-.endif
 .popseg
+.endif
 .endif
 
 .ifdef BSP_START_ZOMBIE_COUNT
@@ -85,6 +91,36 @@ QUAKE_MONSTER_AUDIO_BYTES = *-QuakeMonsterAudio
 .endmacro
 .endif
 
+.ifdef PLAYABLE_SMPCODE_SEEK
+.macro SmpExecFromArchive Dest, RelOffset, Count
+        RW_assume a8i16
+        RW      a16
+        lda     #.loword(PLAYABLE_SMPCODE_SEEK + 2 * (RelOffset))
+        sta     playable_archive_seek
+        lda     #.hiword(PLAYABLE_SMPCODE_SEEK + 2 * (RelOffset))
+        sta     playable_archive_seek+2
+        RW      a8
+        ldy     #(Dest)
+        ldx     #(Count)
+        jsr     SmpExecArchiveHelper
+.endmacro
+.endif
+
+.ifdef PLAYABLE_WEAPON_SOUND_SEEK
+.macro SmpExecWeaponFromArchive Dest, Count
+        RW_assume a8i16
+        RW      a16
+        lda     #.loword(PLAYABLE_WEAPON_SOUND_SEEK)
+        sta     playable_archive_seek
+        lda     #.hiword(PLAYABLE_WEAPON_SOUND_SEEK)
+        sta     playable_archive_seek+2
+        RW      a8
+        ldy     #(Dest)
+        ldx     #(Count)
+        jsr     SmpExecArchiveHelper
+.endmacro
+.endif
+
 .pushseg
 .segment "BSP_CPU_WALK_RUN"
 ShotgunSoundInit:
@@ -107,14 +143,22 @@ ShotgunSoundInit:
         and     #$7f
         sta     NMITIMEN
         SMP_ready
+.ifdef PLAYABLE_SMPCODE_SEEK
+        SmpExecFromArchive __SMPCODE_RUN__, 0, __SMPCODE_SIZE__
+.else
         SMP_exec __SMPCODE_RUN__, BSP_CPU_CODE_ADDRESS(__SMPCODE_LOAD__), __SMPCODE_SIZE__, ShotgunSoundDriver
+.endif
 @Ready:
         lda     SMPIO0
         cmp     #$a5
         bne     @Ready
 .if .defined(QUAKE_MONSTER_AUDIO_BYTES) || .defined(PLAYABLE_MAP_ID)
+  ; ca65 evaluates logical negation after AND. Test each absent payload
+  ; separately so a cold E1M2 boot replaces START's resident samples.
   .ifndef QUAKE_MONSTER_AUDIO_BYTES
+    .ifndef QC_SSG_SOUND
         bra     @Resume
+    .endif
   .endif
 @UploadMapAudio:
         ; Reenter IPL for the one level-specific sample range. Common
@@ -127,11 +171,19 @@ ShotgunSoundInit:
         SMP_ready
   .ifdef QUAKE_MONSTER_AUDIO_BYTES
     .ifdef QC_SSG_SOUND
+      .ifdef PLAYABLE_WEAPON_SOUND_SEEK
+        SmpExecWeaponFromArchive ShotgunBrr, QC_WEAPON_AUDIO_BYTES
+      .else
         SMP_exec ShotgunBrr, BSP_CPU_CODE_ADDRESS(QuakeWeaponAudio), QC_WEAPON_AUDIO_BYTES, ShotgunSoundDriver
+      .endif
     .else
         ; Restore the full-bandwidth shotgun when switching from E1M1. Its
         ; ROM bytes belong to the common cold image, shared by every map.
+.ifdef PLAYABLE_SMPCODE_SEEK
+        SmpExecFromArchive ShotgunBrr, ShotgunBrr-__SMPCODE_RUN__, QC_STOCK_SHOT_BYTES
+.else
         SMP_exec ShotgunBrr, BSP_CPU_CODE_ADDRESS(__SMPCODE_LOAD__)+(ShotgunBrr-__SMPCODE_RUN__), QC_STOCK_SHOT_BYTES, ShotgunSoundDriver
+.endif
     .endif
 :       lda     SMPIO0
         cmp     #$a5
@@ -149,8 +201,18 @@ ShotgunSoundInit:
         SMP_ready
         SMP_exec QuakeMapAudio, BSP_CPU_CODE_ADDRESS(QuakeMonsterAudio), QUAKE_MONSTER_AUDIO_BYTES, ShotgunSoundDriver
 .endif
+  .elseif .defined(QC_SSG_SOUND)
+    .ifdef PLAYABLE_WEAPON_SOUND_SEEK
+        SmpExecWeaponFromArchive ShotgunBrr, QC_WEAPON_AUDIO_BYTES
+    .else
+        SMP_exec ShotgunBrr, BSP_CPU_CODE_ADDRESS(QuakeWeaponAudio), QC_WEAPON_AUDIO_BYTES, ShotgunSoundDriver
+    .endif
   .else
+.ifdef PLAYABLE_SMPCODE_SEEK
+        SmpExecFromArchive ShotgunBrr, ShotgunBrr-__SMPCODE_RUN__, QC_WEAPON_AUDIO_BYTES+QC_ARRIVAL_AUDIO_BYTES
+.else
         SMP_exec ShotgunBrr, BSP_CPU_CODE_ADDRESS(__SMPCODE_LOAD__)+(ShotgunBrr-__SMPCODE_RUN__), QC_WEAPON_AUDIO_BYTES+QC_ARRIVAL_AUDIO_BYTES, ShotgunSoundDriver
+.endif
   .endif
 @MapAudioReady:
         lda     SMPIO0
@@ -197,6 +259,51 @@ StageMapAudioFromArchive:
         lda     #3
         jml     PlayableArchiveFatal
 :
+        stz     playable_archive_busy
+        rts
+.endif
+
+.ifdef PLAYABLE_SMPCODE_SEEK
+; Stream X bytes from playable_archive_seek (paired MSU-1 archive) directly
+; into SMP RAM at Y via the IPL boot protocol, then jump to ShotgunSoundDriver.
+SmpExecArchiveHelper:
+        RW_assume a8i16
+        phx
+        phy
+        RW      a16
+        jsl     PlayableSeekExclusiveLong
+        RW      a8
+        ply
+        sty     SMPIO2
+        ldy     #$bbaa
+:       cpy     SMPIO0
+        bne     :-
+        lda     #$cc
+        sta     SMPIO1
+        sta     SMPIO0
+:       cmp     SMPIO0
+        bne     :-
+        plx
+        ldy     #$0000
+@Byte:  lda     f:$002001
+        sta     SMPIO1
+        lda     f:$002001               ; Discard paired archive byte.
+        tya
+        sta     SMPIO0
+:       cmp     SMPIO0
+        bne     :-
+        iny
+        dex
+        bne     @Byte
+        ldy     #ShotgunSoundDriver
+        sty     SMPIO2
+        stz     SMPIO1
+        lda     SMPIO0
+        inc     a
+        inc     a
+        sta     SMPIO0
+:       cmp     SMPIO0
+        bne     :-
         stz     playable_archive_busy
         rts
 .endif
@@ -339,11 +446,13 @@ ShotgunClearFlashColor:
         lda     #WEAPON_OBJ_QUAD_TINT
         sta     weapon_obj_tint_effect
         rts
+.if QC_POWERUP_COUNT > 1
 :       bit     #QC_POWERUP_1_ITEM_HIGH
         beq     :+
         lda     #WEAPON_OBJ_SUIT_TINT
         sta     weapon_obj_tint_effect
         rts
+.endif
 :
 .endif
         stz     weapon_obj_tint_effect

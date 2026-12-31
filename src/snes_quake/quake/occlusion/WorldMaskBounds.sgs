@@ -1,0 +1,177 @@
+; Bounds are cached only for the current frame. They reject disjoint polygons;
+; the shared clipped Q7 spans remain the authority for every occluding pixel.
+.macro WORLD_BOUNDS_ADDRESS
+        lm      R0, (OCCLUSION_MASK_LINK)
+        ; Scaling by four also discards the world tag in bit 15.
+  .repeat 2
+        add     R0
+  .endrepeat
+        iwt     R10, #OCCLUSION_MASK_BOUNDS
+        with    R10
+        add     R0
+.endmacro
+
+; Register-hoisted world bounds scan. Align WorldMaskScan to a 16-byte line
+; so both WorldMaskScan and WorldMaskScanReload share the same CBR,
+; making repeated reload entries 1-cycle/byte cache hits instead of uncached.
+        .align  GSU_CACHE_LINE_BYTES, $01
+WorldMaskCheckBoundsR0:
+WorldMaskScan:
+        cache
+        lm      R0, (OCCLUSION_MASK_WORLD_REMAINING)
+        moves   R0, R0
+        beq     WorldMaskScanExhausted
+        nop
+WorldMaskScanReload:
+        .assert (.loword(WorldMaskScanReload) & $FFF0) = (.loword(WorldMaskScan) & $FFF0), lderror, "WorldMaskScanReload crossed cache line from WorldMaskScan"
+        cache
+        lm      R0, (OCCLUSION_MASK_LINK)
+        iwt     R1, #$7FFF
+        cmp     R1
+        beq     WorldMaskScanExhausted
+        nop
+        and     R1
+        move    R12, R0
+        inc     R12
+        add     R0
+        add     R0
+        iwt     R10, #OCCLUSION_MASK_BOUNDS
+        with    R10
+        add     R0
+        lm      R2, (OCCLUSION_MASK_RECT_LAST_X)
+        lm      R3, (OCCLUSION_MASK_RECT_FIRST_X)
+        lm      R4, (OCCLUSION_MASK_RECT_LAST_Y)
+        lm      R5, (OCCLUSION_MASK_FIRST_Y)
+        ; A packed min/max word is below (first << 8) precisely when
+        ; its high byte is below first. Rectangle starts are clipped.
+        with    R3
+        swap
+        with    R5
+        swap
+        iwt     R13, #WorldBoundsLoop
+WorldBoundsLoop:
+        ; $FFFF cannot miss left. Check for it in the branch delay slot
+        ; and restore the packed X word before reading its low byte.
+        ldw     (R10)
+        cmp     R3
+        bcc     WorldBoundsMiss
+        inc     R0
+        beq     WorldBoundsUncached
+        dec     R0
+        lob
+        from    R2
+        sub     R0
+        bmi     WorldBoundsMiss
+        nop
+        inc     R10
+        inc     R10
+        ldw     (R10)
+        cmp     R5
+        bcc     WorldBoundsMissY
+        lob
+        from    R4
+        sub     R0
+        bpl     WorldBoundsOverlap
+        nop
+WorldBoundsMissY:
+        with    R10
+        sub     #6
+        loop
+        nop
+        bra     WorldBoundsDone
+        nop
+WorldBoundsMiss:
+        with    R10
+        sub     #4
+        loop
+        nop
+WorldBoundsDone:
+.ifdef PLAYABLE_WORLD_SCREEN_CACHE_FLAT_ONLY
+        sm      (OCCLUSION_MASK_LINK), R1
+.else
+        iwt     R0, #$7FFF
+        sm      (OCCLUSION_MASK_LINK), R0
+.endif
+WorldMaskScanExhausted:
+.ifdef PLAYABLE_WORLD_SCREEN_CACHE_FLAT_ONLY
+        sub     R0
+.else
+        move    R0, #0
+.endif
+WorldMaskScanReturn:
+        GSU_ABSOLUTE_GOTO BrushMaskCallROMReturn
+; The loop keeps R1 = $7FFF from WorldMaskScanReload. R12 is one
+; past the face, so their sum marks exactly that face with bit 15 set.
+.macro WORLD_MARK_SCAN_FACE
+.ifdef PLAYABLE_WORLD_SCREEN_CACHE_FLAT_ONLY
+        from    R12
+        add     R1
+        sm      (OCCLUSION_MASK_LINK), R0
+.else
+        from    R12
+        sub     #1
+        iwt     R1, #$8000
+        or      R1
+        sm      (OCCLUSION_MASK_LINK), R0
+.endif
+.endmacro
+WorldBoundsUncached:
+        WORLD_MARK_SCAN_FACE
+        GSU_ABSOLUTE_GOTO WorldMaskCoarseBounds
+WorldBoundsOverlap:
+        WORLD_MARK_SCAN_FACE
+.ifdef PLAYABLE_WORLD_SCREEN_CACHE_FLAT_ONLY
+        iwt     R4, #GSU_COMMAND_OFFSET+5
+        moveb   R0, (R4)
+        sub     #3
+        bne     WorldBoundsBuildDepth
+        nop
+        GSU_ABSOLUTE_GOTO WorldScreenProjectX2
+.endif
+WorldBoundsBuildDepth:
+.if .defined(PLAYABLE_WORLD_SCREEN_CACHE) && (BSP_RENDER_SCALE = 3)
+        GSU_ABSOLUTE_GOTO WorldScreenProjectX3
+.else
+        link    #3
+        bra     WorldBuildDepthView
+        nop
+.endif
+
+; Keep the X3 scan, projection and coarse writeback in one cache window.
+; X3 emits this continuation after WorldCoarseEmpty.
+.macro WORLD_MASK_PROJECT_RESUME
+        jal     BrushArbiterProjectCurrent
+WorldMaskCurrentProjected:
+        ; Store even empty projections: their inverted bounds reject later
+        ; aliases without repeating the same projection work.
+        jal     WorldMaskRasterize
+        moves   R0, R0
+.if .defined(PLAYABLE_WORLD_SCREEN_CACHE) && (BSP_RENDER_SCALE = 3)
+        beq     WorldMaskScanAdvance
+        nop
+        GSU_ABSOLUTE_GOTO BrushMaskCallROMReturn
+.else
+        bne     WorldMaskScanReturn
+        nop
+.endif
+WorldMaskScanAdvance:
+        lm      R0, (OCCLUSION_MASK_LINK)
+        dec     R0
+        sm      (OCCLUSION_MASK_LINK), R0
+        GSU_ABSOLUTE_GOTO WorldMaskScan
+.endmacro
+.if !(.defined(PLAYABLE_WORLD_SCREEN_CACHE) && (BSP_RENDER_SCALE = 3))
+        WORLD_MASK_PROJECT_RESUME
+.endif
+.ifdef PLAYABLE_BRUSH_PROJECTED_X_BOUNDS
+        ; The scan's two continuations reenter the exact mask rasterizer.
+BrushCheckProjectedBounds:
+        iwt     R8, #.loword(BrushCheckProjectedBoundsROM)
+        ibt     R9, #BSP_GSU_ROM2_BANK
+        from    R8
+        ljmp    R9
+        nop
+.endif
+WorldMaskScanEnd:
+.assert .bankbyte(WorldMaskScanEnd - 1) = .bankbyte(WorldMaskScan), lderror, "World scan left bounds bank"
+.assert .loword(WorldMaskScanEnd) <= (.loword(WorldMaskCheckBoundsR0 + 1) & $FFF0) + GSU_CACHE_BYTES, lderror, "World scan left bounds cache"

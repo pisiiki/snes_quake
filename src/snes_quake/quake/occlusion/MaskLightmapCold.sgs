@@ -1,0 +1,53 @@
+; Rare lightmap proof continuation displaced from the mask arithmetic cache.
+; Its sole public entry remains at the original address as a GOTO shim.
+.pushseg
+.segment "GSUCODE"
+LightmapPrepareCachedContinueCold:
+LightmapPrepareSameT:
+        ; Batch all four cell-corner RAM reads before stores and classify in
+        ; registers (zero RAM reloads, zero sm->moveb/lm stalls, skips LightmapClassifyCachedCell).
+        lm      R1, (LIGHTMAP_WIDTH)
+        lm      R10, (LIGHTMAP_ROM_ADDRESS)
+        from    R13
+        umult   R1
+        add     R12
+        with    R10
+        add     R0
+        moveb   R0, (R10)               ; UL
+        inc     R10
+        moveb   R3, (R10)               ; UR
+        dec     R10
+        with    R10
+        add     R1
+        moveb   R4, (R10)               ; LL
+        inc     R10
+        moveb   R5, (R10)               ; LR
+        sm      (LIGHTMAP_BLOCK_UL), R0
+        sm      (LIGHTMAP_BLOCK_UR), R3
+        sm      (LIGHTMAP_BLOCK_LL), R4
+        sm      (LIGHTMAP_BLOCK_LR), R5
+        move    R2, #1                  ; bilinear
+        cmp     R3                      ; UL == UR?
+        bne     @FastReady
+        nop
+        from    R4
+        cmp     R5                      ; LL == LR?
+        bne     @FastReady
+        nop
+        cmp     R4                      ; UL == LL?
+        bne     @Vertical
+        inc     R2                      ; 2 = constant (UL == UR == LL == LR)
+        bra     @FastReady
+        nop
+@Vertical:
+        inc     R2                      ; 3 = vertical-only (UL == UR != LL == LR)
+@FastReady:
+        sm      (LIGHTMAP_BLOCK_FAST), R2
+        GSU_ABSOLUTE_GOTO LightmapPrepareBlockDone
+; Keep exact $59 slot size so every later GSUCODE cache kernel stays pinned.
+.assert * - LightmapPrepareCachedContinueCold <= $59, error, "Cold lightmap proof exceeds $59 slot"
+        .res $59 - (* - LightmapPrepareCachedContinueCold), $01
+LightmapPrepareCachedContinueColdEnd:
+.assert * - LightmapPrepareCachedContinueCold = $59, error, "Cold lightmap proof changed"
+.assert * - GSU_SelectVisibility <= GSU_CODE_CAPACITY, lderror, "Cold lightmap proof exceeds GSUCODE"
+.popseg

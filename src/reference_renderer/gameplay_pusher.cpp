@@ -105,6 +105,8 @@ void GameplaySession::Impl::qc_step()
         elapsed_units = units / simulation_hz;
         phase = gw(units % simulation_hz);
     }
+    if (constant("QC_TRAP_WAIT"))
+        castle_trap_tick();
     for (unsigned i = 0; i < elapsed_units; ++i)
     {
         if (!basic())
@@ -170,7 +172,12 @@ bool GameplaySession::Impl::service_tick()
             retained_items_high = items_high & 0xff81;
             retained_axe = axe_selected;
         }
+        // PLAYABLE_HANDOFF_RENDER_X3 applies to map switches only. A fresh
+        // session reset still starts from the default X2 viewport.
+        const auto viewport = scale;
         reset(next, selected);
+        scale = viewport;
+        menu_scale = viewport == 3 ? 1 : 0;
         if (carry && constant("QC_CAMPAIGN_ITEMS"))
         {
             for (std::size_t i = 0; i < fields.size(); ++i)
@@ -250,6 +257,7 @@ bool GameplaySession::Impl::service_tick()
         if (!sync_blocked)
             sync_player();
         shell_touch();
+        health_before_projectiles = player("HEALTH");
         shot_tick();
         finish_landing();
         qc_step();

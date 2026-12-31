@@ -1,4 +1,4 @@
-"""Atomic demo and complete fly brush-state packaging."""
+"""Atomic demo and complete brush-state packaging."""
 
 from __future__ import annotations
 
@@ -122,8 +122,8 @@ def _visual_states(
                 else:
                     external_textures.append(record)
         if independently_positioned:
-            # The live command always supplies these independent platform variants.
-            # Keep their low-stop base once in the otherwise immutable scene directory.
+            # The live command supplies these variants independently. Store
+            # the static scene once, using each mover's initial transform.
             transforms = tuple((slot, independently_positioned.get(slot, variant))
                                for slot, variant in transforms)
         key = (transforms, tuple(inline_textures), tuple(external_textures))
@@ -148,7 +148,7 @@ def _visual_states(
         and compact.slot_by_entity[state.entity_number] < external_first_slot
     }
     demo_state_count = len(state_records)
-    fly_ids = []
+    complete_ids = []
     for transforms, inline_textures, external_textures in tuple(state_records):
         missing = sorted(set(baseline_states) - {slot for slot, _variant in transforms})
         complete = tuple(
@@ -180,13 +180,13 @@ def _visual_states(
         if state_id is None:
             state_id = len(state_records) + 1
             if state_id > 0xFFFF:
-                raise ValueError("complete fly brush states exceed uint16 addressing")
+                raise ValueError("complete brush states exceed uint16 addressing")
             keys[key] = state_id
             state_records.append(key)
-        fly_ids.append(state_id)
-    # Publication retains its fly ID: repeated conversion must be idempotent.
-    fly_ids.extend(range(demo_state_count + 1, len(state_records) + 1))
-    fly_map = b"".join(ROW_STATE_RECORD.pack(state) for state in fly_ids)
+        complete_ids.append(state_id)
+    # Publication retains its complete ID: repeated conversion must be idempotent.
+    complete_ids.extend(range(demo_state_count + 1, len(state_records) + 1))
+    complete_map = b"".join(ROW_STATE_RECORD.pack(state) for state in complete_ids)
 
     directories = bytearray()
     transform_payloads = tuple(
@@ -239,15 +239,15 @@ def _visual_states(
         max_external_textures = max(max_external_textures, len(external_textures))
     sections = {
         "ROWSTATE": bytes(row_ids),
-        "FLYSTATE": fly_map,
+        "FLYSTATE": complete_map,
         "VSTATES": bytes(directories),
         "VTRANS": bytes(transform_entries),
         "VTEX": bytes(texture_entries),
     }
     if independently_positioned:
         slots = sorted(independently_positioned)
-        if len(slots) != 2:
-            raise ValueError("platform pose directory requires both E1M1 platform slots")
+        # A slot row followed by one equal-width byte row per visual sample.
+        # ROWSTATE carries the sample count, including on two-lift maps.
         poses = bytearray(slots)
         for transforms in compact.row_transforms:
             local = dict(transforms)
@@ -258,13 +258,14 @@ def _visual_states(
         "firstEnabledStateId": 1,
         "visualStateCount": len(state_records),
         "demoVisualStateCount": demo_state_count,
-        "flyStateMapBytes": len(fly_map),
-        "flyStateMapSha256": hashlib.sha256(fly_map).hexdigest(),
+        "completeStateMapIdentity": all(state == i for i, state in enumerate(complete_ids, 1)),
+        "flyStateMapBytes": len(complete_map),
+        "flyStateMapSha256": hashlib.sha256(complete_map).hexdigest(),
         "flyFallbackEntityIds": sorted(
             state.entity_number for state in baseline_states.values()
         ),
         "flyStateContract": (
-            "idempotent accepted demo-to-fly state mapping; retain present inline poses "
+            "idempotent accepted row-to-complete state mapping; retain present inline poses "
             "and resolved textures, fill absent replay slots with signon poses/textures; "
             "VSTATIC and QER1 pickup membership remain independent"
         ),

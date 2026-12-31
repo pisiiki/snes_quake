@@ -52,8 +52,9 @@ def cover_fire(trace, spawn, program, models, archive):
     return dict(**result, viewSequence=sequence, cooldownSeconds=0.7)
 
 
-def stock_pickup(archive, bsp, entities, models, program, row):
-    drop = floor_drop(bsp, models[0][10], supporting_roots=(models[3][10], models[4][10]))
+def stock_pickup(archive, bsp, entities, models, program, row, *, drop=None):
+    castle = drop is not None
+    drop = drop or floor_drop(bsp, models[0][10], supporting_roots=(models[3][10], models[4][10]))
     vm = GruntReference(program, models, archive, drop)
     vm.add(0, {"classname": "worldspawn"})
     (number, entity), = [(i, e) for i, e in enumerate(entities, 1) if e["classname"] == "weapon_supershotgun"
@@ -68,6 +69,6 @@ def stock_pickup(archive, bsp, entities, models, program, row):
     vm.add(1, {"classname": "player", "health": 100, "flags": 8, "items": 4097, "weapon": 1, "ammo_shells": 25})
     vm.event(2, "touch", 1)
     amount = int(vm.get(1, "ammo_shells") - 25)
-    if (number, item["model"], amount, vm.get(1, "weapon")) != (273, "progs/g_shot.mdl", 5, 2):
+    if (number, item["model"], amount, vm.get(1, "weapon")) != (285 if castle else 273, "progs/g_shot.mdl", 5, 2):
         raise ValueError("original Easy Super Shotgun pickup changed")
     return dict(**item, amount=amount, spriteRow=row, triggerEyeMinQ4=lo, triggerEyeMaxQ4=hi)

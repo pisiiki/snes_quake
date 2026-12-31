@@ -1,80 +1,3 @@
-; The stock E1M1 T_RadiusDamage call uses a 200-unit search and rebased Q3 positions.
-ExploboxFindRadius:
-        RW_assume a16i16
-        lda     a:qcg+14
-        cmp     #200*64
-        beq     :+
-        jmp     QuakeCTrap
-:       stz     a:qcg+2
-        ldx     #0
-@Next:
-        phx
-        lda     f:ExploboxRadiusEdicts,x
-        tax
-        lda     a:qce+QC_FIELD_SOLID,x
-        bne     :+
-        jmp     @Skip
-:       phx
-        .repeat 3, Axis
-        lda     a:qce+QC_FIELD_MINS+Axis*2,x
-        clc
-        adc     a:qce+QC_FIELD_MAXS+Axis*2,x
-        cmp     #$8000
-        ror
-        clc
-        adc     a:qce+QC_FIELD_ORIGIN+Axis*2,x
-        sec
-        sbc     a:qcg+8+Axis*2
-        jsr     QCAbs
-        cmp     #200*8+1
-        bcs     @Outside
-        sta     a:gr_vector+Axis*2
-        .endrepeat
-        jsr     GruntVectorSum
-        lda     a:gr_sum_hi
-        cmp     #.hiword(200*8*200*8)
-        bcc     @Link
-        bne     @Outside
-        lda     a:gr_sum_lo
-        cmp     #.loword(200*8*200*8)+1
-        bcs     @Outside
-@Link:  plx
-        lda     a:qcg+2
-        sta     a:qce+QC_FIELD_CHAIN,x
-        stx     a:qcg+2
-        bra     @Skip
-@Outside:
-        plx
-@Skip:  plx
-        inx
-        inx
-        cpx     #QC_RADIUS_COUNT*2
-        bcs     :+
-        jmp     @Next
-:       rts
-ExploboxRadiusEdicts:
-        .repeat QC_RADIUS_COUNT, I
-        .word   .ident(.sprintf("QC_RADIUS_EDICT_%d", I))
-        .endrepeat
-
-; Only vectors from the radius query reach this vlen. Scaling before the
-; square preserves fractional damage without overflowing the 32-bit sum.
-ExploboxLength:
-        ldx     #4
-@Axis:  lda     a:qcg+8,x
-        jsr     QCAbs
-        asl
-        asl
-        asl
-        sta     a:gr_vector,x
-        dex
-        dex
-        bpl     @Axis
-        jsr     GruntVectorSum
-        lda     a:gr_root
-        sta     a:qcg+2
-        rts
-
 ; Append the six stock view-parallel sprite frames to the ordinary depth sort.
 ExploboxStage:
         RW_assume a16i16
@@ -124,7 +47,7 @@ ExploboxStage:
         ora     #$fe00
         sta     a:gr_sum_lo
         plx
-@Tile:  cpx     #(GSU_ALIAS_LIVE_COUNT*GSU_GRUNT_POSE_BYTES)
+@Tile:  cpx     #(GSU_ALIAS_TRANSIENT_COUNT*GSU_GRUNT_POSE_BYTES)
         bcs     @Done
         lda     a:gr_trial
         sta     f:GSU_LIVE_POSE_ADDRESS,x

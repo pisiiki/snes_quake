@@ -3,18 +3,17 @@ PacketPainterNextFrameBody:
         lm      R10, (PACKET_PAINTER_SP)
 PacketPainterNextFrameR10:
         iwt     R0, #PACKET_PAINTER_STACK
-        from    R10
-        cmp     R0
+        sub     R10
         beq     PacketPainterDone
         nop
         dec     R10
         dec     R10
         movew   R0, (R10)
-        moves   R0, R0
-        bmi     PacketPainterNextFrameR10
-        nop                              ; Negative child encodes a leaf.
+        ; Carry holds the leaf bit, sign holds the emit bit.
         to      R1
         add     R0
+        bcs     PacketPainterNextFrameR10
+        nop
         bmi     PacketPainterEmitPhase
         nop
 .if .defined(PLAYABLE_MAP_ID) && .defined(PLAYABLE_AXIAL_NODE_RECORDS)
@@ -53,7 +52,9 @@ PacketPainterNodeMaskReady:
 .if .defined(PLAYABLE_MAP_ID) && .defined(PLAYABLE_AXIAL_NODE_RECORDS)
         beq     PacketPainterNextFrameR10
         nop
+  .ifndef PLAYABLE_COMPACT_NODES
         move    R0, R3
+  .endif
 .else
         beq     PacketPainterNextFrameBody
         nop
@@ -64,9 +65,17 @@ PacketPainterNodeMaskReady:
         nop
 PacketPainterEmitPhase:
 .ifdef PLAYABLE_MAP_ID
+.if GSU_REUSE_PAINTER_FACES
+        ; All active nodes preload R13 with the same tag. Keep the end in
+        ; the token itself instead of pushing a third word per face range.
+        .assert BSP_WORLD_FACE_COUNT < $4000, error, "World face end overlaps painter tag"
+        to      R5
+        sub     R13
+.else
         dec     R10
         dec     R10
         movew   R5, (R10)
+.endif
         dec     R10
         dec     R10
         movew   R3, (R10)
@@ -106,25 +115,45 @@ PacketPainterDone:
         .res $0D - (PacketPainterNodeMaskReady - PacketPainterNodeMaskRead), $01
 .endif
 
-; Load the packed 10-byte world node passed in R0 (= PACKET_PAINTER_NODE), then
+; Load the packed world node passed in R0 (= PACKET_PAINTER_NODE), then
 ; fall straight into PacketPainterVisitNodeBody inside the same cache window.
 PacketLoadPainterNode:
 PacketLoadPainterNodeBody:
+.if .defined(PLAYABLE_COMPACT_NODES) && .defined(PLAYABLE_AXIAL_NODE_RECORDS)
+        ; R3 is the visited node, still live from the mask test.
+        move    R0, #WORLD_NODES_ROM_BANK
+        romb
+        from    R3
+        add     R3
+        add     R0
+        add     R0
+        iwt     R4, #WORLD_NODES_ROM_ADDRESS
+        to      R14                      ; gsu-lint: allow-r14-rom-buffer
+        add     R4
+.else
+.ifdef PLAYABLE_COMPACT_NODES
+        add     R0
+        add     R0
+        to      R1
+        add     R0                       ; 8n
+.else
         add     R0                       ; 2n
         move    R2, R0
         add     R0                       ; 4n
         add     R0                       ; 8n
         to      R1
         add     R2                       ; 10n
+.endif
         iwt     R4, #WORLD_NODES_ROM_ADDRESS
         with    R4
         add     R1
         move    R0, #WORLD_NODES_ROM_BANK
         romb
         GSU_SET_ROM_BUFFER_ADDRESS R4
+.endif
 .ifdef PLAYABLE_AXIAL_NODE_RECORDS
 .include "quake/PlayablePainterNodeSide.i"
-        ; Interleave axial plane-side setup into the 10-byte node ROM load
+        ; Interleave axial plane-side setup into the node ROM load
         ; inside PacketPainterNextFrame's cache window (avoids uncached ViewMatrix call).
 PacketPainterVisitNode:
 PacketPainterVisitNodeBody:
@@ -139,16 +168,15 @@ PacketPainterVisitNodeBody:
         inc     R10
 PacketPainterSkipNear:
         from    R7
-        cmp     R8
+        sub     R8
         beq     PacketPainterSkipFaces
         nop
         movew   (R10), R7
         inc     R10
         inc     R10
+        with    R8
+        or      R13
         movew   (R10), R8
-        inc     R10
-        inc     R10
-        movew   (R10), R13
         inc     R10
         inc     R10
 PacketPainterSkipFaces:
@@ -378,6 +406,67 @@ PacketPainterNodeDone:
 .if BSP_QUAKEC_GAMEPLAY
         .res $0D - (PacketPainterTestReady - PacketPainterTestRead), $01
 .endif
+.endif
+.if BSP_QUAKEC_GAMEPLAY
+  .ifdef PLAYABLE_AXIAL_NODE_RECORDS
+    .ifdef PLAYABLE_MAP_ID
+      .if (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID)
+; Hot ordinary BSP node plane-side test inside PacketPainterNextFrame's 512B
+; cache window (eliminates uncached ViewMatrix fetches across all 8 render modes).
+PlayableCameraOrdinaryNode:
+        move    R0, #WORLD_PLANES_ROM_BANK
+        romb
+        from    R4
+        add     R4
+        add     R0
+        add     R4
+        iwt     R2, #WORLD_PLANES_ROM_ADDRESS
+        to      R14                     ; gsu-lint: allow-r14-rom-buffer
+        add     R2
+        lm      R0, (WORLD_CAMERA_X)
+        to      R3
+        getbs
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        to      R2
+        mult    R3
+        lm      R0, (WORLD_CAMERA_Y)
+        to      R4
+        getbs
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        mult    R4
+        with    R2
+        add     R0
+        to      R9
+        getbs
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        moves   R9, R9
+        beq     PlayableCameraPlaneCoarseZDone
+        nop
+        lm      R0, (WORLD_CAMERA_Z)
+        mult    R9
+        with    R2
+        add     R0
+PlayableCameraPlaneCoarseZDone:
+        getb
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        iwt     R1, #167
+        to      R10
+        getbh
+        with    R2
+        sub     R10
+        ibt     R0, #83
+        add     R2
+        cmp     R1
+        bcs     PlayableCameraPlaneSideReady
+        nop
+        GSU_ABSOLUTE_GOTO PlayableCameraPlaneFineResidual
+PlayableCameraPlaneSideReady:
+        moves   R0, R2
+        ret
+        nop
+      .endif
+    .endif
+  .endif
 .endif
 GSU_CACHE_KERNEL_END PacketPainterNextFrame
 .assert * - PacketPainterNextFrame <= GSU_CACHE_BYTES, error, "Painter traversal loop exceeds one cache window"

@@ -2,13 +2,14 @@
 .include "FlatBrushProjectiveEdge.sgs"
 .include "TextureStageRows.i"
 
-; Exact perspective denominator lookup shared by the ordinary and T4 edge
-; overlays. R8/R9 retain numerator/denominator and R11 is the factor return.
-; T4 row writes share this slot; generic rows and right-edge completion use
-; the hidden code tail so this repeated lookup and quotient stay resident.
-.macro DEFINE_TEXTURE_EDGE_PERSPECTIVE_LOOKUP entry
+; Shared perspective denominator lookup for ordinary and T4 edge overlays.
+.macro DEFINE_TEXTURE_EDGE_PERSPECTIVE_LOOKUP entry, mirror_limit
 entry:
+  .ifblank mirror_limit
         iwt     R4, #GSU_DIVIDE_Q12_HOT_MIRROR_LOOKUP_ENTRIES+1
+  .else
+        iwt     R4, #mirror_limit
+  .endif
         with    R2
         cmp     R4
         bcs     TextureEdgePerspectiveMirrorMiss
@@ -27,15 +28,13 @@ entry:
         movew   R13, (R4)
         inc     R0                      ; RAM loads left the zero bank value live
         ramb
-        ; Both edge uses share this resident mirror: ordinary factors retain
-        ; R6's high limb; cache misses also publish it in their existing R12 ABI.
+        ; Publish R6 high limb in R12 for miss callers.
         move    R12, R6
         jmp     R10
         nop
 .endmacro
 
-; R0 is the arena start; R10 remains the upper endpoint. Both world and
-; brush walkers share the resident signed-Y comparison without a CACHE flush.
+; Shared signed-Y reverse edge walker (R0=arena start, R10=upper endpoint).
 .macro DEFINE_TEXTURE_EDGE_WALK_REVERSE entry
 entry:
         move    R9, R10
@@ -66,9 +65,9 @@ entry:
         nop
         with    R4
         add     R4
-        with    R4
-        sub     #1
-        adc     #0
+        beq     Done
+        nop
+        inc     R0
 Done:
 .endmacro
 .endif
@@ -96,10 +95,15 @@ Done:
 ; A logical screen coordinate is 0..127. Byte-swapping it and shifting once is
 ; the exact 16-bit equivalent of seven dependent doubles into unsigned Q7.
 .macro BSP_SCALE_LOGICAL_TO_Q7 reg
+  .if .xmatch({reg}, {R0})
+        swap
+        lsr
+  .else
         with    reg
         swap
         with    reg
         lsr
+  .endif
 .endmacro
 
 ; Arithmetic Q7-to-integer conversion is twice the signed high byte plus bit 7
@@ -140,18 +144,19 @@ Done:
     .if !((PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) && (BSP_RENDER_SCALE = 3))
 BAKED_MONOTONE_EDGES = 1
     .endif
-    .if (PLAYABLE_MAP_ID <> PLAYABLE_E1M1_MAP_ID && PLAYABLE_MAP_ID <> PLAYABLE_E1M2_MAP_ID) || ((PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) && (BSP_RENDER_SCALE = 3) && .defined(PLAYABLE_E1M1_X3_WORLD_CLIP))
+    .if (PLAYABLE_MAP_ID <> PLAYABLE_E1M1_MAP_ID) || ((PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) && (BSP_RENDER_SCALE = 3) && .defined(PLAYABLE_E1M1_X3_WORLD_CLIP))
 BAKED_X_ONLY_ROWS = 1
     .endif
   .endif
 .endif
 .if .defined(PLAYABLE_E1M1_SHADED_PROJECTOR) && ((BSP_RENDER_SCALE = 2) || (BSP_RENDER_SCALE = 3))
-        ; Keep the cached component projector resident at $D9C9 in both Full
+        ; Keep the component projector overlay at $D9C9 in both Full
         ; and Flat, followed immediately by the compact sky/turbulence
         ; rasterizer inside the existing [$D9C9..$DB3B) GSUCODE window.
         .include "quake/t4/X3ProjectionBody.i"
-        DEFINE_CACHED_COMPONENT_PROJECTOR FlatCachedProjectComponent, FlatProjectionDivideLoaded, FlatProjectionDivideReady, BSP_RENDER_SCALE
-        .assert .loword(FlatCachedProjectComponent) = GSU_T4_PROJECTION_CODE_OFFSET, lderror, "Flat cached projector moved from $D9C9"
+        .assert .loword(*) = GSU_T4_PROJECTION_CODE_OFFSET, lderror, "Flat projector overlay moved"
+        DEFINE_CACHED_COMPONENT_PROJECTOR FlatCachedProjectComponent, FlatProjectionDivideLoaded, FlatProjectionDivideReady, BSP_RENDER_SCALE, 1
+        .assert .loword(FlatCachedProjectComponent) = $D9D0, lderror, "Flat projector entry moved"
 .endif
 TextureRasterPolygon:
         sm      (TEXTURE_RASTER_RETURN), R11
@@ -368,6 +373,7 @@ TextureRasterDone:
         lm      R11, (TEXTURE_RASTER_RETURN)
         ret
         nop
+.include "quake/TextureRasterColdHelpers.i"
         .res $1B3B - (* - GSU_SelectVisibility), $01 ; Unreachable; preserve TextureRasterPolygonShaded.
 .if .defined(PLAYABLE_E1M1_SHADED_PROJECTOR) && ((BSP_RENDER_SCALE = 2) || (BSP_RENDER_SCALE = 3))
         .pushseg
@@ -1006,7 +1012,12 @@ ReplayCoordinatesReady:
         sm      (TEXTURE_SPAN_X), R1
         sm      (TEXTURE_SPAN_END_X), R3
         lm      R2, (CONVEX_RASTER_Y)
+    .if (fixed_lightmap = 0) && .defined(PLAYABLE_PAIRED_WORLD_CODE) && .defined(PLAYABLE_MAP_ID)
+        ; WorldPairedSpanAdmit lives in the T4 overlay, absent in Lightmaps Only.
+        jal     TextureDrawSpanOrdinaryPrepared
+    .else
         jal     TextureDrawSpanLightmappedPrepared
+    .endif
         nop
 ReplayNext:
         lm      R0, (CONVEX_RASTER_Y)
@@ -1049,7 +1060,7 @@ T4LightmapRasterReturn:
         DEFINE_FLAT_BRUSH_PROJECTIVE_EDGE
     .endif
     .ifdef PLAYABLE_MAP_ID
-      .if .defined(PLAYABLE_FLAT_BRUSH_MATERIAL) && (BSP_RENDER_SCALE = 2) && (PLAYABLE_MAP_ID <> PLAYABLE_E1M1_MAP_ID) && (PLAYABLE_MAP_ID <> PLAYABLE_START_MAP_ID)
+      .if .defined(PLAYABLE_FLAT_BRUSH_MATERIAL) && (BSP_RENDER_SCALE = 2) && (PLAYABLE_MAP_ID <> PLAYABLE_E1M1_MAP_ID) && (PLAYABLE_MAP_ID <> PLAYABLE_START_MAP_ID) && (PLAYABLE_MAP_ID <> PLAYABLE_E1M2_MAP_ID)
         .export FlatBrushStoreFacePatch, FlatBrushCandidateMaterialPatch, FlatBrushMaterialPatchEnd
 FlatBrushStoreFacePatch:
         ; The forward reference would make LM overwrite the first INC R10
@@ -1088,7 +1099,9 @@ TextureCacheActiveEdgeShaded:
         ret
         nop
 .if .defined(PLAYABLE_FLAT_BRUSH_PROJECTIVE_EDGE) && ((BSP_RENDER_SCALE = 2) || .defined(FLAT_BRUSH_X3_CACHED_EDGE))
-        .export TextureIntersectActiveEdgeShaded, TextureStageLightmapRow, TextureShadeIntersectScaledAttributes
+        .export TextureIntersectActiveEdgeShaded, TextureShadeIntersectModeDispatch
+        .export TextureStageLightmapRow, TextureShadeIntersectScaledAttributes
+        .export TextureDivideQ12EdgeCachedWindow, TexturePerspectiveFactorQ12
 .endif
 .include "quake/FlatBrushX3RomTemplates.i"
 .include "TextureShadeEdgeInputs.i"
@@ -1149,9 +1162,7 @@ TextureShadeIntersectScaledDepth:
 .endif
         bra     TextureShadeIntersectScaledAttributes
         nop
-.if .defined(PLAYABLE_E1M1_X3_WORLD_CLIP) && (BSP_RENDER_SCALE = 3)
-        .res 3, $01                   ; Keep the next edge entry fixed.
-.endif
+        .res $16 - (* - TextureShadeIntersectScaledDepth), $01 ; Keep the next edge entry fixed.
 TextureShadeIntersectDepthEnd:
 TextureEdgePerspectiveLookupPrepared:
         ; This wrapper is ordinary edge-factor setup. Cache-fill callers enter
@@ -1169,11 +1180,7 @@ TextureStageLightmapRow:
 .if .defined(PLAYABLE_E1M1_X3_WORLD_CLIP) && (BSP_RENDER_SCALE = 3)
         TEXTURE_STAGE_INTERLEAVED_EDGE TextureStageLightmapRowCold
 .else
-        ; One record per logical row: raw min/max X followed by exact left and
-        ; right S/T/depth. Convex rows are contiguous, so Y is reconstructed
-        ; from the final raster row and the record count during replay.
-        ; Spend the existing resident slot on its first 26 operation bytes;
-        ; the shared cold continuation consumes the already-loaded right S.
+        ; Stage min/max X and left/right S; cold continuation finishes T/depth.
         lm      R10, (TEXTURE_COORD_PTR)
         lm      R1, (CONVEX_MIN_X)
         lm      R3, (CONVEX_MAX_X)
@@ -1235,7 +1242,7 @@ TextureShadeIntersectScreenX:
         lm      R5, (CONVEX_BASE_RIGHT)
         lm      R7, (CONVEX_DELTA_RIGHT)
         lm      R3, (CONVEX_FACTOR)
-.if .defined(PLAYABLE_FX3_PLANE_DISTANCE) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_E1M1_X3_WORLD_CLIP))
+.if (.defined(PLAYABLE_FX3_PLANE_DISTANCE) || .defined(PLAYABLE_MAP_ID)) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_E1M1_X3_WORLD_CLIP))
         from    R3
         add     R3
         add     R0
@@ -1254,9 +1261,15 @@ TextureShadeIntersectScreenX:
         ret
         nop
 
+.if .defined(PLAYABLE_PAIRED_CACHED_SHORT_SPANS) && .defined(PLAYABLE_PAIRED_WORLD_CODE) && ((BSP_RENDER_SCALE = 2) || ((BSP_RENDER_SCALE = 3) && .defined(PLAYABLE_E1M1_SHADED_PROJECTOR) && .defined(PLAYABLE_E1M1_X3_WORLD_CLIP))) && .defined(PLAYABLE_MAP_ID)
+PLAYABLE_T4_CACHED_BRUSH_ARB = 1
+T4BrushReverseStepThunk: ; 4B cold reverse-step thunk after ret/nop inside EdgeCache.
+        GSU_ABSOLUTE_GOTO BrushArbiterReverseStepCold
+.else
         nop                             ; Preserve the preceding return delay.
-.if .defined(PLAYABLE_FX3_PLANE_DISTANCE) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_E1M1_X3_WORLD_CLIP))
+  .if (.defined(PLAYABLE_FX3_PLANE_DISTANCE) || .defined(PLAYABLE_MAP_ID)) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_E1M1_X3_WORLD_CLIP))
         .res 3, $01                     ; Keep the edge Y entry pinned.
+  .endif
 .endif
 TextureEdgeWalkSampleY:
         to      R8                     ; Caller delay supplies WITH R9.
@@ -1265,17 +1278,12 @@ TextureEdgeWalkSampleY:
         movew   R1, (R8)
         GSU_ABSOLUTE_GOTO TextureEdgeWalkCompare
 .assert TextureEdgeWalkSampleY - GSU_SelectVisibility = $1F83, error, "Edge Y load moved outside its cache padding"
-
-; Put the recurring edge reciprocal-cache hit and miss dispatch in the shaded
-; kernel's former $DE10 padding; the same fly-valid code runs cold for brushes.
         .res 37 - (* - TextureShadeIntersectScreenX)
 TextureDivideQ12EdgeCachedWindow:
-        move    R8, R0
         move    R9, R2
         move    R7, R13
-        movew   R1, (R7)
-        with    R9
-        cmp     R1
+        ldw     (R7)
+        cmp     R9
         bne     TextureDivideQ12EdgeCachedWindowMiss
         nop
         inc     R7
@@ -1287,10 +1295,18 @@ TextureDivideQ12EdgeCachedWindow:
         bra     TextureDivideQ12EdgeLoadedCached
         nop
 TextureDivideQ12EdgeCachedWindowMiss:
-        GSU_ABSOLUTE_GOTO TextureDivideQ12EdgeCachedWindowMissCold
-; Convert a Q12 screen-space interpolation factor in R3 to its perspective-
-; correct world-edge factor. Positive Q6 endpoint depths are stored as
-; TEXTURE_BASE_DEPTH and TEXTURE_BASE_DEPTH+TEXTURE_DELTA_DEPTH.
+        iwt     R10, #TextureDivideQ12EdgeLocalCacheFill
+        GSU_ABSOLUTE_GOTO TextureEdgePerspectiveLookup
+TextureDivideQ12EdgeLocalCacheFill:
+        movew   (R7), R9
+        inc     R7
+        inc     R7
+        movew   (R7), R12
+        inc     R7
+        inc     R7
+        movew   (R7), R13
+        bra     TextureDivideQ12EdgeLoadedCached
+        nop
 TexturePerspectiveFactorQ12:
         lm      R5, (TEXTURE_BASE_DEPTH)
 ; Ordinary spans retain their selected lookup/loaded pair. The edge overlays
@@ -1311,29 +1327,27 @@ TexturePerspectiveFactorQ12Products:
         bpl     TexturePerspectiveFactorScaledProducts
         nop
         GSU_ABSOLUTE_GOTO TexturePerspectiveFactorUnityProductsCold
-        ; Both paths already exited; retain every following public entry.
-  .repeat 3
-        nop
-  .endrepeat
 TexturePerspectiveFactorScaledProducts:
-        ; Base depth is nonnegative; its floor product needs no signed
-        ; truncation correction. Delta depth retains exact toward-zero rules.
+; Base depth is nonnegative; delta depth keeps toward-zero truncation.
         BSP_SIGNED_MUL_SCALED8_SHIFT12 R5
         move    R12, R0
         lm      R7, (TEXTURE_DELTA_DEPTH)
-        BSP_SIGNED_MUL_SCALED8_SHIFT_TRUNC12 R7
-        move    R1, R0
-        bra     TexturePerspectiveFactorProductsReady
+        from    R7
+        lmult
+        rol
+        bpl     TexturePerspectiveFactorProductsReady
         nop
-  .repeat 4
+        with    R4
+        add     R4
+        beq     TexturePerspectiveFactorProductsReady
         nop
-  .endrepeat
+        inc     R0
 TexturePerspectiveFactorProductsReady:
         to      R2
         from    R5
         add     R7
         with    R2
-        sub     R1
+        sub     R0
 
         from    R12
         cmp     R2
@@ -1345,7 +1359,6 @@ TextureDivideQ12EdgeReady:
 .endif
         ret
         nop
-        nop                             ; Preserve the divide entry address.
 TexturePerspectiveFactorDivide:
         ; Dispatch the exact quotient using the caller's resident cache.
         move    R8, R12
@@ -1354,10 +1367,8 @@ TexturePerspectiveFactorDivide:
         jmp     R13
         nop
 
-; The edge cache already owns both reciprocal limbs. Keep its repeated exact
-; hit quotient multiply in that same window while R6=high and R13=low remain
-; live from the cache record. Misses use the same edge-specific fill path in
-; both ordered playback and ordinary fly rendering.
+; Keep the edge cache's repeated hit quotient multiply in the same window.
+        .res $1FF8 - (* - GSU_SelectVisibility), $01
 TextureEdgeWalkForward:
         to      R9
         from    R10
@@ -1371,7 +1382,7 @@ TextureEdgeWalkForward:
         GSU_ABSOLUTE_GOTO TextureEdgeWalkSampleY, shared_delay
         with    R9
 .assert TextureEdgeWalkForward - GSU_SelectVisibility = $1FF8, error, "Forward edge walker moved outside its cache padding"
-        .res 98 - (* - TexturePerspectiveFactorQ12)
+        .res $200B - (* - GSU_SelectVisibility), $01
 TextureDivideQ12EdgeLoadedCached:
         from    R8
         lmult
@@ -1424,10 +1435,7 @@ TextureDivideQ12EdgeReady:
   .endrepeat
 .endif
 .assert TextureDivideQ12EdgeLoadedCached - GSU_SelectVisibility = $200B, error, "Loaded edge divide moved beyond its one-byte padding trade"
-; Evaluate the current shaded span at logical pixel center R0. The ordered
-; edge intersections retain raw Q7 X, signed-Q4 S/T, and positive Q6 depth.
-; Return perspective-correct S/T in R5/R6. Depth contributes to the
-; perspective factor but no caller consumes the interpolated depth itself.
+; Evaluate shaded span at logical pixel center R0 -> S/T in R5/R6.
 TexturePerspectiveSampleSpan:
         sm      (TEXTURE_PERSPECTIVE_RETURN), R11
         BSP_SCALE_LOGICAL_TO_Q7 R0
@@ -1499,18 +1507,19 @@ TexturePerspectiveSampleUnityCoordinates:
         add     R0
         bra     TexturePerspectiveSampleCoordinatesReady
         nop
+.if .defined(PLAYABLE_PAIRED_WORLD_CODE) && .defined(PLAYABLE_MAP_ID)
+; Use sampler padding to preserve the prepared T4 entry and all following slots.
+TextureDrawSpanOrdinaryPrepared:
+        TEXTURE_BEGIN_PREPARED_SPAN
+        GSU_ABSOLUTE_GOTO TextureDrawSpanLightmappedDenominator
+.endif
 .if .defined(PLAYABLE_E1M1_X3_WORLD_CLIP)
         .res 159 - (* - TexturePerspectiveSampleSpan)
 .else
         .res 167 - (* - TexturePerspectiveSampleSpan)
 .endif
 TextureDrawSpanLightmappedPrepared:
-        sm      (TEXTURE_SPAN_RETURN), R11
-        iwt     R10, #GSU_TEXTURE_COORD_MAP_OFFSET
-        with    R10
-        add     R2
-        moveb   R2, (R10)
-        sm      (TEXTURE_PLOT_Y), R2
+        TEXTURE_BEGIN_PREPARED_SPAN
   .if .defined(PLAYABLE_PAIRED_WORLD_CODE) && ((BSP_RENDER_SCALE = 2) || ((BSP_RENDER_SCALE = 3) && .defined(PLAYABLE_E1M1_SHADED_PROJECTOR))) && .defined(PLAYABLE_MAP_ID)
         GSU_ABSOLUTE_GOTO WorldPairedSpanAdmit
   .else
@@ -1612,29 +1621,20 @@ TextureLightmapBlockEndReady:
 .endif
         lm      R0, (TEXTURE_BLOCK_END_X)
         lm      R1, (TEXTURE_SPAN_X)
-        sub     R1
-TextureLightmapFinalDispatch:
-        sm      (TEXTURE_SPAN_DEN), R0
 .if .defined(PLAYABLE_SHORT_LIGHTMAP_CARRY) && !(.defined(QUAKE_MSU_WORLD_KEEP) && (BSP_RENDER_SCALE = 2))
-        to      R1
-        sub     #3
-        bmi     TextureLightmapOneOrTwo
-        nop
-        with    R1
-        sub     #5
-        beq     TextureLightmapFinalBlock8
-        nop
-TextureLightmapLongerBlockSetup:
-        GSU_ABSOLUTE_GOTO TextureLightmapShortCarrySetup
-TextureLightmapFinalBlock8:
-        move    R10, R6
-        GSU_ABSOLUTE_GOTO TextureLightmapBlock8Setup
-TextureLightmapOneOrTwo:
-        GSU_ABSOLUTE_GOTO TextureLightmapBlockOneOrTwo
+  .ifdef PLAYABLE_EMPTY_COMPOSED
+        bra     TextureLightmapFinalDispatch
+        sub     R1
+  .else
+        sub     R1
+  .endif
 .include "TextureOrdinaryBufferedFast.i"
 .assert * - TextureLightmapBlockFinalSetup <= $8B, error, "Final short carry block exceeds its pinned slot"
         .res $8B - (* - TextureLightmapBlockFinalSetup), $01
 .else
+        sub     R1
+TextureLightmapFinalDispatch:
+        sm      (TEXTURE_SPAN_DEN), R0
         to      R1
         sub     #8
         bne     TextureLightmapShortBlockSetup
@@ -2002,7 +2002,7 @@ TextureLightmapSkyRepeatPixel:
         iwt     R8, #GSU_TEXTURE_COORD_MAP_OFFSET
         with    R8
         add     R0
-        moveb   R1, (R8)
+        movew   R1, (R8)
         lm      R2, (TEXTURE_PLOT_Y)
         plot
         ; PLOT advances only R1. R0 still holds the logical X used to address

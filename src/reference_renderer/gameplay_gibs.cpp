@@ -14,10 +14,13 @@ void GameplaySession::Impl::gib_capture(bool head)
         if (record >= 512)
             throw std::runtime_error("stock death spawned more than three fragments");
     }
+    if (head && constant("QC_SCRAG_FIRST"))
+        e(actor, gib_records + gib_size) = 0; // pending volley and first fragment share this word
+    const auto model_count = unsigned(constant("QC_GIB_HEADS", 2)) + 3;
     unsigned model = 0;
-    while (model < 5 && field(source, "MODEL") != constant("QC_GIB_MODEL_" + std::to_string(model)))
+    while (model < model_count && field(source, "MODEL") != constant("QC_GIB_MODEL_" + std::to_string(model)))
         ++model;
-    if (model == 5)
+    if (model == model_count)
         throw std::runtime_error("unbound overkill model");
     e(actor, record) = head ? 0xffff : gw(field(source, "NEXTTHINK") - global("TIME"));
     e(actor, record + gib_row) = gw(constant("QC_GIB_FIRST_ROW") + model) | (head ? 0x8000 : 0);
@@ -91,5 +94,120 @@ void GameplaySession::Impl::gib_toss(GameWord actor, unsigned record, bool head)
             field(actor, "ANGLES", axis) = value(gib_angles, axis);
             field(actor, "AVELOCITY", axis) = value(gib_spin, axis);
         }
+}
+
+void GameplaySession::Impl::ogre_spray()
+{
+    // SpawnMeatSpray consumes the same impulse even when visual capacity is full.
+    const auto up = 250 * 8 + random() * 50 * 8 / 64;
+    constexpr int spin[] = {3000, 1000, 2000};
+    for (int i = 0; i < constant("QC_OGRE_SPRAYS"); ++i)
+    {
+        const auto row = gib_records + i*gib_size;
+        if (e(spray_actor, row))
+            continue;
+        e(spray_actor, row) = 64;
+        e(spray_actor, row + gib_row) = gw(constant("QC_OGRE_SPRAY_ROW"));
+        for (unsigned axis = 0; axis < 3; ++axis)
+        {
+            e(spray_actor, row + gib_origin + 2*axis) = g(8 + 2*axis);
+            e(spray_actor, row + gib_velocity + 2*axis) =
+                gw(game_asr(gs(g(14 + 2*axis)), 3) + (axis == 2 ? up : 0));
+            e(spray_actor, row + gib_spin + 2*axis) = gw(spin[axis] * 8);
+            e(spray_actor, row + gib_angles + 2*axis) = 0;
+        }
+        break;
+    }
+    g(2) = g(4) = g(6) = 0;
+}
+
+void GameplaySession::Impl::ogre_effects_tick(unsigned elapsed_units)
+{
+    for (int i = 0; i < constant("QC_OGRE_BURSTS"); ++i)
+        if (auto& life = e(burst_actor, gib_records + 8*i); life)
+            --life;
+    for (int i = 0; i < constant("QC_OGRE_SPRAYS"); ++i)
+    {
+        const auto row = gib_records + i*gib_size;
+        auto& life = e(spray_actor, row);
+        life -= gw(std::min<unsigned>(life, elapsed_units));
+        if (life)
+            gib_toss(spray_actor, row, false);
+    }
+}
+
+Json GameplaySession::Impl::ogre_effect_state() const
+{
+    auto result = Json::array();
+    auto append = [&](GameWord actor, unsigned size, int count) {
+        const bool spray = actor == spray_actor;
+        for (int i = 0; i < count; ++i)
+        {
+            const auto row = gib_records + size*i;
+            if (!e(actor, row))
+                continue;
+            auto vector = [&](unsigned field) {
+                return GamePoint{gs(e(actor, row + field)), gs(e(actor, row + field + 2)),
+                                 gs(e(actor, row + field + 4))};
+            };
+            Json entry = {{"type", spray ? "spray" : "burst"}, {"slot", i}, {"life", e(actor, row)},
+                          {"originQ3", vector(spray ? gib_origin : 2)}};
+            if (spray)
+            {
+                entry["velocityQ3"] = vector(gib_velocity);
+                entry["anglesQ6"] = vector(gib_angles);
+                entry["spinQ3"] = vector(gib_spin);
+                entry["spriteRow"] = e(actor, row + gib_row);
+            }
+            result.push_back(std::move(entry));
+        }
+    };
+    append(spray_actor, gib_size, int(constant("QC_OGRE_SPRAYS")));
+    append(burst_actor, 8, int(constant("QC_OGRE_BURSTS")));
+    return result;
+}
+
+void GameplaySession::Impl::ogre_effect_poses(GameplayRenderSnapshot& result, std::size_t capacity) const
+{
+    auto append = [&](GameWord actor, unsigned offset, GameplayActorPose pose) {
+        pose.visible = true;
+        for (unsigned axis = 0; axis < 3; ++axis)
+        {
+            pose.origin_q3[axis] = gs(e(actor, offset + 2*axis));
+            pose.render_origin_q2[axis] = gs(game_asr(int(pose.origin_q3[axis]) - (axis == 2 ? 176 : 0) + 16, 5));
+        }
+        result.actors.push_back(std::move(pose));
+    };
+    for (int i = 0; i < constant("QC_OGRE_SPRAYS") && result.actors.size() < capacity; ++i)
+    {
+        const auto row = gib_records + i*gib_size;
+        if (!e(spray_actor, row))
+            continue;
+        GameplayActorPose pose;
+        pose.entity = gw(0x6000 + i);
+        pose.model = "progs/zom_gib.mdl";
+        pose.sprite_row = e(spray_actor, row + gib_row);
+        pose.yaw = std::uint8_t(e(spray_actor, row + gib_angles + 2) / 90);
+        append(spray_actor, row + gib_origin, std::move(pose));
+    }
+    for (int i = 0; i < constant("QC_OGRE_BURSTS"); ++i)
+    {
+        const auto row = gib_records + 8*i;
+        const int life = e(burst_actor, row);
+        if (!life)
+            continue;
+        const auto burst_phase = constant("QC_OGRE_BURST_PHASES") - (life + 1)/2;
+        const auto end = constant("QC_OGRE_BURST_" + std::to_string(burst_phase + 1));
+        for (auto tile = constant("QC_OGRE_BURST_" + std::to_string(burst_phase));
+             tile < end && result.actors.size() < capacity; ++tile)
+        {
+            GameplayActorPose pose;
+            pose.entity = gw(0x6100 + 256*i + tile - constant("QC_OGRE_BURST_0"));
+            pose.model = "effects/explobox-particles.spr";
+            pose.sprite_row = unsigned(tile);
+            pose.mdl_frame = gw(tile - constant("QC_OGRE_BURST_0"));
+            append(burst_actor, row + 2, std::move(pose));
+        }
+    }
 }
 } // namespace quake_bsp_reference

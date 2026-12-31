@@ -1,0 +1,518 @@
+; Cold X3 Flat slow Q12 exactness correction and rare general-polygon fallback
+; helpers appended after all fixed PRAM/ROM anchors.
+.ifdef PLAYABLE_MAP_ID
+.if .defined(PLAYABLE_WORLD_SCREEN_CACHE) && (BSP_RENDER_SCALE = 3)
+  .if (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID)
+.pushseg
+.segment "GSU_BRUSH_CODE"
+; 9-byte ROM3 trampoline for cold BakedDrawSpan fits in the 11B tail before $AA70.
+BakedDrawTileSpanColored:
+        move    R8, #BSP_GSU_ROM3_BANK
+        iwt     R10, #.loword(BakedDrawTileSpanColdROM)
+        from    R10
+        ljmp    R8
+        nop
+.segment "GSU_AUX_CODE"
+FlatX3EdgeDivideQ12Slow:
+        move    R11, R4
+        move    R6, R2
+        from    R3
+        lsr
+        lsr
+        lmult
+        from    R8
+        lob
+        swap
+  .repeat 6
+        add     R0
+  .endrepeat
+        sub     R4
+        bpl     @Exact
+        sub     R0
+        ibt     R0, #16
+@Exact:
+        move    R4, R11
+        ibt     R11, #32
+        GSU_ABSOLUTE_GOTO FlatX3MaskQ10
+.segment "GSU_TEXTURE_GENERAL_ROM_CODE"
+; Cold span entry for BakedDrawSpan (general non-monotone / arbiter polygons).
+BakedDrawTileSpanColdROM:
+        to      R12
+        from    R3
+        sub     R1
+        inc     R12
+        iwt     R10, #GSU_TEXTURE_COORD_MAP_OFFSET
+        to      R8
+        from    R10
+        add     R2
+        movew   R2, (R8)
+        with    R10
+        add     R1
+        iwt     R13, #.loword(@Plot)
+@Plot:
+        movew   R1, (R10)
+        plot
+        loop
+        inc     R10
+        move    R10, #$70
+        from    R11
+        ljmp    R10
+        nop
+; Cold single-row edge fallback for BakedForwardEdge/BakedReverseEdge.
+BakedIntersectEdgeColdROM:
+        movew   R5, (R10)
+        movew   R7, (R9)
+        with    R7
+        sub     R5
+        bne     @Sloped
+        nop
+        move    R10, #$70
+        move    R0, R5
+        from    R11
+        ljmp    R10
+        nop
+@Sloped:
+        inc     R10
+        inc     R10
+        movew   R4, (R10)
+        inc     R9
+        inc     R9
+        movew   R2, (R9)
+        with    R2
+        sub     R4
+        lm      R0, (CONVEX_SAMPLE_Y)
+        sub     R4
+        lsr
+        to      R8
+        lsr
+        iwt     R4, #GSU_DIVIDE_Q12_HOT_MIRROR_OFFSET-GSU_DIVIDE_Q12_RECIPROCAL_ENTRY_BYTES
+        with    R4
+        add     R2
+        sub     R0
+        ramb
+        movew   R6, (R4)
+        inc     R4
+        inc     R4
+        movew   R13, (R4)
+        inc     R0
+        ramb
+        from    R8
+        lmult
+        move    R3, R4
+        move    R6, R13
+        from    R8
+        lmult
+        with    R4
+        add     R4
+        rol
+        with    R3
+        add     R0
+        from    R3
+        and     #3
+        bne     @Mask
+        from    R4
+        lsr
+        sub     R8
+        bcs     @Mask
+        sub     R0
+        move    R6, R2
+        from    R3
+        lmult
+        from    R8
+        lob
+        swap
+  .repeat 6
+        add     R0
+  .endrepeat
+        sub     R4
+        bpl     @Mask
+        sub     R0
+        ibt     R0, #4
+@Mask:
+        from    R3
+        sub     R0
+        add     R0
+        add     R0
+        to      R6
+        add     R0
+        BSP_SIGNED_MUL_SCALED8_SHIFT12 R7
+        move    R10, #$70
+        from    R11
+        ljmp    R10
+        add     R5
+.popseg
+  .endif
+.endif
+.if .defined(PLAYABLE_E1M1_X3_WORLD_CLIP) && (BSP_RENDER_SCALE = 2)
+.pushseg
+.segment "GSU_ALIAS_VISIBILITY_CODE"
+  .ifdef __QUAKE_PLAYABLE_LAYOUT_I__
+        BRUSH_ALIAS_DEPTH_RESET_HELPER
+        BRUSH_ALIAS_DEPTH_ACCUMULATE_HELPER
+  .else
+        .res 72, $01
+  .endif
+.popseg
+.endif
+.if .defined(PLAYABLE_WORLD_SCREEN_CACHE) && .defined(PLAYABLE_FLAT_MONOTONE_RASTER) && (BSP_RENDER_SCALE = 2)
+  .if (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID)
+.pushseg
+.segment "GSUCODE"
+FlatX2DDASlow:
+        sm      (CONVEX_SAMPLE_Y), R4
+        move    R6, R2
+        from    R3
+        lmult
+        from    R8
+        lob
+        swap
+    .repeat 4
+        add     R0
+    .endrepeat
+        sub     R4
+        bpl     @Exact
+        sub     R0
+        ibt     R0, #4
+@Exact:
+        lm      R4, (CONVEX_SAMPLE_Y)
+        GSU_ABSOLUTE_GOTO FlatX2MaskQ10
+.if .defined(PLAYABLE_MAP_ID) && .defined(BRUSH_SINGLE_BANK_STREAMS) && (BSP_RENDER_SCALE = 2)
+  .if (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID)
+    .ifdef PLAYABLE_BRUSH_SETUP_ROM_BANK
+BrushSpanInitAndProofTramp:
+        ibt     R12, #PLAYABLE_BRUSH_SETUP_ROM_BANK
+        iwt     R10, #.loword(BrushSpanInitAndProofROM)
+        from    R10
+        ljmp    R12
+        nop
+    .endif
+  .endif
+.endif
+.segment "GSU_AUX_CODE"
+FlatX2EdgeDivMissCold:
+        sm      (CONVEX_SAMPLE_Y), R9
+        GSU_ABSOLUTE_GOTO FlatEdgeDivideQ12MissStoreCold
+FlatEdgeDivideQ12Loaded:
+        lm      R9, (CONVEX_SAMPLE_Y)
+        GSU_ABSOLUTE_GOTO FlatX2ReprimeCache
+.if .defined(PLAYABLE_MAP_ID) && .defined(BRUSH_SINGLE_BANK_STREAMS) && (BSP_RENDER_SCALE = 2)
+  .if (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID)
+; Cached whole-span block coordinate builder for E1M2 X2 mixed brush spans.
+; Runs all blocks (proof check + den==8 bit-exact shift math + coord loop)
+; inside one cache fill before jumping to BrushCachedMixedSpan.
+.align GSU_CACHE_LINE_BYTES
+BrushMixedBuildAllBlocksCached:
+        cache
+BrushMixedBlockLoop:
+        lm      R0, (TEXTURE_SPAN_X)
+        move    R4, R0
+        add     #8
+        lm      R1, (TEXTURE_SPAN_END_X)
+        cmp     R1
+        bmi     @EndOk
+        nop
+        move    R0, R1
+@EndOk:
+        sm      (TEXTURE_BLOCK_END_X), R0
+        sub     R4
+        sm      (TEXTURE_SPAN_DEN), R0
+        lm      R10, (TEXTURE_COORD_PTR)
+        movew   R5, (R10)
+        inc     R10
+        inc     R10
+        movew   R6, (R10)
+        inc     R10
+        inc     R10
+        sm      (TEXTURE_COORD_PTR), R10
+        sm      (BRUSH_ARBITER_BLOCK_END_T), R6
+        lm      R0, (BRUSH_ARBITER_BLOCK_PROOF)
+        add     #0
+        beq     @ProofOk
+        nop
+        lm      R1, (LIGHTMAP_MIN_BLOCK_S)
+        lm      R4, (LIGHTMAP_WIDTH)
+        dec     R4
+        lm      R2, (TEXTURE_SPAN_S)
+        from    R2
+        hib
+        sex
+        sub     R1
+        cmp     R4
+        bcs     @BorderHit
+        from    R5
+        hib
+        sex
+        sub     R1
+        cmp     R4
+        bcs     @BorderHit
+        nop
+        lm      R1, (LIGHTMAP_MIN_BLOCK_T)
+        lm      R4, (LIGHTMAP_HEIGHT)
+        dec     R4
+        lm      R3, (TEXTURE_SPAN_T)
+        from    R3
+        hib
+        sex
+        sub     R1
+        cmp     R4
+        bcs     @BorderHit
+        from    R6
+        hib
+        sex
+        sub     R1
+        cmp     R4
+        bcs     @BorderHit
+        nop
+        bra     @ProofOk
+        nop
+@BorderHit:
+        GSU_ABSOLUTE_GOTO BrushMixedBorderHitCold
+@ProofOk:
+        lm      R12, (TEXTURE_SPAN_DEN)
+        from    R12
+        sub     #8
+        beq     @Den8
+        nop
+        GSU_ABSOLUTE_GOTO BrushMixedShortBlockCold
+@Den8:
+        iwt     R6, #$2000
+        lm      R4, (TEXTURE_SPAN_S)
+        from    R5
+        to      R0
+        sub     R4
+        ibt     R1, #0
+        to      R9
+        and     #7
+        beq     @SNoRem
+        nop
+        add     #0
+        bpl     @SNoRem
+        nop
+        dec     R1
+@SNoRem:
+        asr
+        asr
+        to      R7
+        asr
+        from    R9
+        lmult
+        move    R9, R4
+        lm      R0, (BRUSH_ARBITER_BLOCK_END_T)
+        lm      R4, (TEXTURE_SPAN_T)
+        sub     R4
+        ibt     R2, #0
+        to      R3
+        and     #7
+        beq     @TNoRem
+        nop
+        add     #0
+        bpl     @TNoRem
+        nop
+        dec     R2
+@TNoRem:
+        asr
+        asr
+        to      R8
+        asr
+        from    R3
+        lmult
+        move    R3, R4
+        lm      R10, (BRUSH_MIXED_WRITE_PTR)
+        lm      R5, (TEXTURE_SPAN_S)
+        lm      R6, (TEXTURE_SPAN_T)
+BrushMixedCoordLoopEntry:
+        iwt     R13, #.loword(@CoordLoop)
+        with    R1
+@CoordLoop:
+        add     R9
+        with    R5
+        adc     R7
+        movew   (R10), R5
+        inc     R10
+        inc     R10
+        with    R2
+        add     R3
+        with    R6
+        adc     R8
+        movew   (R10), R6
+        inc     R10
+        inc     R10
+        loop
+        with    R1
+        lm      R0, (TEXTURE_BLOCK_END_X)
+        lm      R1, (TEXTURE_SPAN_END_X)
+        cmp     R1
+        beq     @SpanDone
+        nop
+        sm      (TEXTURE_SPAN_S), R5
+        sm      (TEXTURE_SPAN_T), R6
+        sm      (BRUSH_MIXED_WRITE_PTR), R10
+        sm      (TEXTURE_SPAN_X), R0
+        GSU_ABSOLUTE_GOTO BrushMixedBlockLoop
+@SpanDone:
+        lm      R1, (BRUSH_MIXED_ORIG_X)
+        GSU_ABSOLUTE_GOTO BrushMixedFinishRun
+.assert .loword(*) <= GSU_AUX_CODE_OFFSET + GSU_AUX_CODE_CAPACITY, lderror, "BrushMixedBuildAllBlocksCached exceeds GSU_AUX_CODE"
+  .endif
+.endif
+.segment "GSU_TEXTURE_GENERAL_ROM_CODE"
+; Cold single-row X2 Flat edge fallback for rare non-monotone general polygons.
+BakedIntersectEdgeX2ColdROM:
+        movew   R5, (R10)
+        movew   R7, (R9)
+        with    R7
+        sub     R5
+        bne     @Sloped
+        nop
+        move    R10, #$70
+        move    R0, R5
+        from    R11
+        ljmp    R10
+        nop
+@Sloped:
+        inc     R10
+        inc     R10
+        movew   R4, (R10)
+        inc     R9
+        inc     R9
+        movew   R2, (R9)
+        with    R2
+        sub     R4
+        lm      R0, (CONVEX_SAMPLE_Y)
+        to      R8
+        sub     R4
+        iwt     R4, #GSU_DIVIDE_Q12_HOT_MIRROR_LOOKUP_ENTRIES+1
+        from    R2
+        sub     R4
+        bcs     @RomRecip
+        from    R2
+        add     R2
+        add     R0
+        iwt     R4, #GSU_DIVIDE_Q12_HOT_MIRROR_OFFSET-GSU_DIVIDE_Q12_RECIPROCAL_ENTRY_BYTES
+        with    R4
+        add     R0
+        sub     R0
+        ramb
+        movew   R6, (R4)
+        inc     R4
+        inc     R4
+        movew   R13, (R4)
+        inc     R0
+        ramb
+        bra     @Loaded
+        nop
+@RomRecip:
+        from    R2
+        to      R1
+        sub     #1
+        iwt     R4, #GSU_DIVIDE_Q12_RECIPROCAL_ENTRIES_PER_BANK
+        from    R1
+        sub     R4
+        bcs     @PackedTail
+        nop
+        move    R0, #GSU_DIVIDE_Q12_RECIPROCAL_FIRST_ROM_BANK
+        romb
+        from    R1
+        add     R1
+        add     R0
+        iwt     R4, #GSU_DIVIDE_Q12_RECIPROCAL_ROM_ADDRESS+2
+        to      R14                     ; gsu-lint: allow-r14-rom-buffer
+        add     R4
+        move    R6, #0
+    .if GSU_DIVIDE_Q12_HOT_MIRROR_LOOKUP_ENTRIES < 4096
+        add     R0
+        bmi     :+
+        getb
+        inc     R6
+:
+    .else
+        getb
+    .endif
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        to      R13
+        getbh
+        bra     @Loaded
+        nop
+@PackedTail:
+        move    R1, R0
+        move    R0, #GSU_DIVIDE_Q12_RECIPROCAL_FIRST_ROM_BANK+1
+        with    R1
+        add     R1
+        bpl     @TailBankReady
+        nop
+        inc     R0
+        iwt     R4, #$7FFF
+        with    R1
+        and     R4
+@TailBankReady:
+        romb
+        iwt     R4, #GSU_DIVIDE_Q12_RECIPROCAL_ROM_ADDRESS
+        with    R4
+        or      R1
+        GSU_SET_ROM_BUFFER_ADDRESS R4
+        move    R6, #0
+        BSP_ROM_LOAD_WORD R13
+@Loaded:
+        from    R8
+        lmult
+        move    R3, R4
+        move    R6, R13
+        from    R8
+        lmult
+        with    R4
+        add     R4
+        rol
+        with    R3
+        add     R0
+        from    R3
+        and     #3
+        bne     @Mask
+        nop
+        from    R4
+        lsr
+        sub     R8
+        bcs     @Mask
+        sub     R0
+        move    R6, R2
+        from    R3
+        lmult
+        from    R8
+        lob
+        swap
+    .repeat 4
+        add     R0
+    .endrepeat
+        sub     R4
+        bpl     @Mask
+        sub     R0
+        ibt     R0, #4
+@Mask:
+        from    R3
+        sub     R0
+        add     R0
+        add     R0
+        to      R6
+        add     R0
+        BSP_SIGNED_MUL_SCALED8_SHIFT12 R7
+        move    R10, #$70
+        from    R11
+        ljmp    R10
+        add     R5
+; Cold clipped-face view-cache loader (BakedCopyFlatViewCache runs its own cache).
+BakedLoadE1M1FlatContourROM:
+        BakedCopyFlatViewCache 0, 1
+        move    R8, #$70
+        iwt     R0, #.loword(BakedClipFaceLeading)
+        from    R0
+        ljmp    R8
+        nop
+.popseg
+  .endif
+.endif
+.endif
+.if !.defined(PLAYABLE_MAP_ID) && (BSP_RENDER_SCALE = 2)
+.pushseg
+.segment "GSUCODE"
+        .res    12, $01                 ; Match relocated BrushBatchFlushCull.i compaction loop for P_GSUCODE.
+.popseg
+.endif

@@ -82,18 +82,13 @@ LiveRenderResult render_full_precision_live_frame(
     bool flat,
     bool brushes,
     bool entities,
-    bool fly,
     const ExternalBspScene* external_scene,
     const ExternalBspReplay* external_replay,
     const ParticleReplay* particles
 )
 {
-    const auto transform =
-        [&](int id, bool is_static = false, bool held_actor = false) -> const SourceEntityTransform& {
-        if (held_actor && !is_static)
-            if (const auto* source = precision.last_observed(scene_pose, id))
-                return *source;
-        if (const auto* source = precision.entity(scene_pose, id, is_static, fly))
+    const auto transform = [&](int id, bool is_static = false) -> const SourceEntityTransform& {
+        if (const auto* source = precision.entity(scene_pose, id, is_static))
             return *source;
         fail("full precision replay omits entity " + std::to_string(id) + " at pose " + std::to_string(scene_pose));
     };
@@ -122,7 +117,8 @@ LiveRenderResult render_full_precision_live_frame(
         scene_pose,
         server_time,
         flat,
-        brushes
+        brushes,
+        mode.textures && mode.mipmaps
     );
     ExternalBspCoverage external_coverage;
     if (external_scene && external_replay)
@@ -156,7 +152,8 @@ LiveRenderResult render_full_precision_live_frame(
             world,
             view,
             server_time,
-            "demo-server-time"
+            "demo-server-time",
+            frame.displayed_mips
         );
         (mode.lighting == Lighting::None ? frame.texture_indices : frame.lightmap_texture_indices) =
             std::move(sky.indices);
@@ -171,15 +168,12 @@ LiveRenderResult render_full_precision_live_frame(
             aliases,
             scene_pose,
             nullptr,
-            std::nullopt,
             [&](const AliasToken& token, const AliasState& state) {
                 const auto id =
                     token.is_static
                         ? aliases.static_entity_ids.at(token.index)
-                        : (fly ? aliases.row_entity_ids.at(scene_pose) : precision.packed_alias_ids.at(scene_pose))
-                              .at(token.index);
-                const bool source_static = token.is_static || (fly && precision.static_entities.contains(id));
-                const auto& source = transform(id, source_static, fly);
+                        : precision.packed_alias_ids.at(scene_pose).at(token.index);
+                const auto& source = transform(id, token.is_static);
                 const auto base = alias_sprite_id(state);
                 const auto& sprite = aliases.sprites.at(base);
                 if (aliases.model_kinds.at(sprite.model) != "mdl")
@@ -252,8 +246,6 @@ int run_source_realtime_demo(
     ReferenceInstrumentationConfig instrumentation,
     const ParticleReplay* particles,
     bool particles_enabled,
-    const BrushReplay* fly_brush_replay,
-    const SourceFlyAliases* fly_aliases,
     const X2WeaponAssets* x2_weapon,
     const FullPrecisionReplay* full_precision
 )
@@ -270,10 +262,6 @@ int run_source_realtime_demo(
     const double precise_rate = brush_replay.sample_rate;
     const double duration_seconds = constant_step_duration(canonical_cameras.size(), precise_rate);
     std::optional<SourceCamera> capture_camera;
-    bool fly_mode = false;
-    std::function<void(bool)> fly_mode_setter;
-    if (fly_brush_replay != nullptr && fly_aliases != nullptr)
-        fly_mode_setter = [&](bool enabled) { fly_mode = enabled; };
     const auto camera_at_pose = [&](std::size_t pose) { return capture_camera.value_or(canonical_cameras.at(pose)); };
     const auto source_camera_at_pose = [&](std::size_t pose) {
         return capture_camera.value_or(full_precision->rows.at(pose).camera);
@@ -294,15 +282,13 @@ int run_source_realtime_demo(
             bool external_models,
             bool show_particles,
             bool use_full_precision) {
-            const auto& active_brush_replay =
-                fly_mode && fly_brush_replay != nullptr ? *fly_brush_replay : brush_replay;
             if (use_full_precision)
                 return render_full_precision_live_frame(
                     world,
                     bvh,
                     brush_scene,
-                    active_brush_replay,
-                    fly_mode ? fly_aliases->assets : alias_assets,
+                    brush_replay,
+                    alias_assets,
                     *full_precision,
                     source_camera_at_pose(pose),
                     scene_pose,
@@ -310,7 +296,6 @@ int run_source_realtime_demo(
                     flat,
                     brushes,
                     entities,
-                    fly_mode,
                     external_models ? external_scene : nullptr,
                     external_replay,
                     show_particles ? particles : nullptr
@@ -320,10 +305,12 @@ int run_source_realtime_demo(
                 bvh,
                 brush_scene,
                 camera_at_pose(pose),
-                active_brush_replay,
+                brush_replay,
                 scene_pose,
                 flat,
-                brushes
+                brushes,
+                std::nullopt,
+                mode.textures && mode.mipmaps
             );
             ExternalBspCoverage external_coverage;
             if (external_replay != nullptr)
@@ -364,7 +351,8 @@ int run_source_realtime_demo(
                     world,
                     view,
                     surface_time,
-                    "demo-server-time"
+                    "demo-server-time",
+                    frame.displayed_mips
                 );
                 auto lightmap = render_quake_sky_presentation(
                     frame.lightmap_texture_indices,
@@ -373,7 +361,8 @@ int run_source_realtime_demo(
                     world,
                     view,
                     surface_time,
-                    "demo-server-time"
+                    "demo-server-time",
+                    frame.displayed_mips
                 );
                 frame.texture_indices = std::move(albedo.indices);
                 frame.lightmap_texture_indices = std::move(lightmap.indices);
@@ -381,63 +370,19 @@ int run_source_realtime_demo(
             }
             if (entities)
             {
-                const auto& active_aliases = fly_mode ? fly_aliases->assets : alias_assets;
-                compose_alias_billboards(
-                    frame,
-                    world,
-                    view,
-                    active_aliases,
-                    scene_pose,
-                    nullptr,
-                    fly_mode ? std::optional<std::uint8_t>(fly_aliases->rotations.at(scene_pose)) : std::nullopt
-                );
+                compose_alias_billboards(frame, world, view, alias_assets, scene_pose);
             }
             LiveRenderResult result{select_live_indices(frame, mode, legacy_material)};
             surface_inspection["liquidLighting"] = liquid_lighting_inspection(frame, mode);
             surface_inspection["brushScene"] = {
-                {"policy", fly_mode ? "complete-fly-sign-on-fallback" : "recorded-demo-packet"},
-                {"brushes", active_brush_replay.row(scene_pose).size()},
-                {"poses", active_brush_replay.row_count()}
+                {"policy", "recorded-demo-packet"},
+                {"brushes", brush_replay.row(scene_pose).size()},
+                {"poses", brush_replay.row_count()}
             };
-            surface_inspection["aliasScene"] =
-                fly_mode ? fly_aliases->provenance
-                         : Json{{"policy", "recorded-demo-packet"}, {"completeFlyAvailable", fly_aliases != nullptr}};
-            const auto& active_aliases = fly_mode ? fly_aliases->assets : alias_assets;
-            surface_inspection["aliasScene"]["actors"] = active_aliases.rows.at(scene_pose).dynamic_states.size();
-            surface_inspection["aliasScene"]["tokens"] = active_aliases.rows.at(scene_pose).tokens.size();
+            surface_inspection["aliasScene"] = {{"policy", "recorded-demo-packet"}};
+            surface_inspection["aliasScene"]["actors"] = alias_assets.rows.at(scene_pose).dynamic_states.size();
+            surface_inspection["aliasScene"]["tokens"] = alias_assets.rows.at(scene_pose).tokens.size();
             surface_inspection["aliasScene"]["enabled"] = entities;
-            if (fly_mode)
-            {
-                std::map<std::uint16_t, std::size_t> visible;
-                for (std::size_t pixel = 0; pixel < frame.faces.size(); ++pixel)
-                    if (frame.faces[pixel] == kAliasFace)
-                        ++visible[frame.entities[pixel]];
-                auto& inspected = surface_inspection["aliasScene"]["visibleActors"] = Json::array();
-                for (const auto& [index, pixels] : visible)
-                {
-                    const auto& state = active_aliases.rows.at(scene_pose).dynamic_states.at(index);
-                    const int dx = wrap_i16(
-                        static_cast<int>(
-                            std::lround(state.origin_q2[0] - (view.origin.x - world.origin.x) * 4.0 / kWorldScale)
-                        )
-                    );
-                    const int dy = wrap_i16(
-                        static_cast<int>(
-                            std::lround(state.origin_q2[1] - (view.origin.y - world.origin.y) * 4.0 / kWorldScale)
-                        )
-                    );
-                    const auto& sprite = active_aliases.sprites.at(
-                        alias_resolved_sprite_id(state, dx, dy, fly_aliases->rotations.at(scene_pose))
-                    );
-                    inspected.push_back(
-                        {{"entity", active_aliases.row_entity_ids.at(scene_pose).at(index)},
-                         {"model", active_aliases.model_names.at(sprite.model)},
-                         {"frame", sprite.frame},
-                         {"view", sprite.view},
-                         {"pixels", pixels}}
-                    );
-                }
-            }
             if (show_particles && particles != nullptr)
                 surface_inspection["particles"] =
                     compose_particles(result.indices, frame.depths, view, *particles, scene_pose, mode);
@@ -478,8 +423,6 @@ int run_source_realtime_demo(
             .initial_particles = particles_enabled,
             .scene_pose_control = true,
             .capture_camera_setter = [&](std::optional<SourceCamera> camera) { capture_camera = std::move(camera); },
-            .capture_camera_getter = camera_at_pose,
-            .fly_mode_setter = std::move(fly_mode_setter),
             .x2_weapon = x2_weapon,
             .full_precision_view = full_precision ? std::function<ViewTransform(std::size_t)>([&](std::size_t pose) {
                 return source_view_transform(source_camera_at_pose(pose));
@@ -523,7 +466,8 @@ int run_packed_realtime_demo(
                 bvh,
                 cameras.at(pose),
                 flat,
-                static_cast<double>(timing.at(pose)) / kNtscFramesPerSecond
+                static_cast<double>(timing.at(pose)) / kNtscFramesPerSecond,
+                mode.textures && mode.mipmaps
             );
             LiveRenderResult result{select_live_indices(frame, mode, legacy_material)};
             result.surface_inspection["liquidLighting"] = liquid_lighting_inspection(frame, mode);

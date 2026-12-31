@@ -205,103 +205,15 @@ TextureDivideQ12HotMirrorMissCold:
         dec     R1
         GSU_ABSOLUTE_GOTO TextureDivideQ12HotMirrorMiss
 
-; Keep signed mask interpolation in the divider's unused cache space.
-FlyBrushMaskDepthFinishCached:
-        BSP_SIGNED_MUL_SHIFT_TRUNC12 R0, R7, R3
-        with    R5
-        add     R0
-        lm      R11, (FLY_MASK_DEPTH_RETURN)
-        ret
-        nop
-FlyBrushMaskDepthFinishCachedEnd:
-.assert * - FlyBrushMaskDepthFinishCached = $2D, error, "Cached mask finish changed footprint"
-
-  .repeat $73 - (* - TextureCoordinateSetupSlotStart)
-        nop
-  .endrepeat
-; Keep the old lightmap entry, and cache the exact mask perspective factor
-; beside its shared reciprocal lookup/multiply during visibility tests.
-LightmapPrepareCachedContinue:
-        GSU_ABSOLUTE_GOTO LightmapPrepareCachedContinueCold
-FlyMaskPerspectiveFactorQ12:
-        lm      R5, (TEXTURE_BASE_DEPTH)
-; Ordinary spans retain their selected lookup/loaded pair. The edge overlays
-; enter Products with a cache-local lookup in R13; arithmetic preserves R10/R13.
-FlyMaskPerspectiveFactorQ12BaseLoaded:
-        lm      R10, (TEXTURE_Q12_LOADED_ROUTINE)
-        lm      R13, (TEXTURE_Q12_LOOKUP_ROUTINE)
-FlyMaskPerspectiveFactorQ12Products:
-        ; Three doubles scale Q12 to Q15 without wrapping for factors below
-        ; unity. The only negative result is exactly 4096, handled directly.
-        ; R0 is dead before either multiply/unity continuation. The final
-        ; ADD has the original 4*factor operands, including all16-bit flags.
-        from    R3
-        add     R3
-        add     R0
-        to      R6
-        add     R0
-        bpl     FlyMaskPerspectiveFactorScaledProducts
-        nop
-        GSU_ABSOLUTE_GOTO FlyMaskPerspectiveFactorUnityProductsCold
-        ; Both paths already exited; retain every following public entry.
-  .repeat 3
-        nop
-  .endrepeat
-FlyMaskPerspectiveFactorScaledProducts:
-        ; Base depth is nonnegative; its floor product needs no signed
-        ; truncation correction. Delta depth retains exact toward-zero rules.
-        BSP_SIGNED_MUL_SCALED8_SHIFT12 R5
-        move    R12, R0
-        lm      R7, (TEXTURE_DELTA_DEPTH)
-        BSP_SIGNED_MUL_SCALED8_SHIFT_TRUNC12 R7
-        move    R1, R0
-        bra     FlyMaskPerspectiveFactorProductsReady
-        nop
-  .repeat 4
-        nop
-  .endrepeat
-FlyMaskPerspectiveFactorProductsReady:
-        to      R2
-        from    R5
-        add     R7
-        with    R2
-        sub     R1
-
-        from    R12
-        cmp     R2
-        bne     FlyMaskPerspectiveFactorDivide
-        nop
-        iwt     R3, #4096
-        ret
-        nop
-        nop                             ; Preserve the divide entry address.
-FlyMaskPerspectiveFactorDivide:
-        ; Dispatch the exact quotient using the caller's resident cache.
-        move    R8, R12
-        move    R9, R2
-        ; R13 retains the caller-selected lookup; R10 is its loaded continuation.
-        jmp     R13
-        nop
-
-.assert * - FlyMaskPerspectiveFactorQ12 = $4F, error, "Mask factor clone footprint changed"
-.res $59 - (* - LightmapPrepareCachedContinue), $01
-LightmapPrepareBlockDone:
-        GSU_ABSOLUTE_GOTO TextureLightmapSelectBlockRoutine
-
-FlyMaskPerspectiveFactorUnityProductsCold:
-        move    R12, R5
-        lm      R7, (TEXTURE_DELTA_DEPTH)
-        move    R1, R7
-        GSU_ABSOLUTE_GOTO FlyMaskPerspectiveFactorProductsReady
-
-.assert * - FlyMaskPerspectiveFactorUnityProductsCold = 11, error, "Mask unity clone changed"
+.include "occlusion/BrushMaskRelocated.sgs"
 
         ; Absorb cold setup/selector size changes while every qualified
         ; cache-kernel address remains stable.
-; Clip one convex BSP face against the 4-plane view pyramid and emit Q7 spans.
   .repeat $2920 - (* - GSU_SelectVisibility)
         nop
   .endrepeat
+.if GSU_RENDERER_TELEMETRY
+; Clip one convex BSP face against the 4-plane view pyramid and emit Q7 spans.
 GSU_CACHE_KERNEL_BEGIN RenderConvexFace
         sm      (CONVEX_RETURN), R11
         iwt     R0, #CONVEX_VIEW_A
@@ -387,6 +299,10 @@ ConvexFaceDone:
         nop
         .res $00B1 - (* - RenderConvexFace)
 GSU_CACHE_KERNEL_END RenderConvexFace
+.else
+        ; Keep shared geometry and divide entry points at their cache offsets.
+        .res $29D1 - (* - GSU_SelectVisibility)
+.endif
 
 ; Return unsigned magnitude in R0 and 1=inside/0=outside in R1 for the current
 ; wide frustum plane. Halving both Q6 terms before the sum keeps the exact
@@ -436,7 +352,7 @@ ConvexDistanceOutside:
         move    R1, #0
         ret
         nop
-
+.include "quake/BrushLoadDirectSafetyCold.i"
   .repeat $2A20 - (* - GSU_SelectVisibility)
         nop
   .endrepeat
@@ -510,7 +426,7 @@ ConvexInterpolateScaleDown:
   .if PACKET_BATCH_SELECTOR
         ; Reuse the existing padding before ClipTransformVertex so Stage 2A's
         ; batch center transform shares one 512B cache window with ClipTransformQ2Coordinates.
-        .align  GSU_CACHE_LINE_BYTES, $01
+        ; Keep unaligned so BrushBuildDepthView can start on the exact $EC90 cache line.
 BrushFlushTransformBatch:
         cache
         sm      (CLIP_BASE_RIGHT), R11
@@ -548,41 +464,18 @@ BrushFlushTransformBatch:
         lm      R11, (CLIP_BASE_RIGHT)
         ret
   .endif
-  .ifdef BRUSH_SINGLE_BANK_STREAMS
-        ; Co-locate the single-bank depth-view vertex loop in the remaining
-        ; padding before ClipTransformPackedQ2Registers so the full loop,
-        ; packed transform, and outcode store stay 100% cached in one window.
-        .align  GSU_CACHE_LINE_BYTES, $01
-FlyBrushDepthVertexLoopCached:
-        cache
-@DepthVertLoop:
-        BSP_ROM_LOAD_WORD R4
-        BSP_ROM_LOAD_WORD R7
-    .ifdef GSU_PLATFORM_HEIGHTS
-        moves   R0, R7
-        bmi     @DepthVertPlatform
-        add     R0
-        bpl     @DepthVertPlatformDone
-        nop
-@DepthVertPlatform:
-        jal     BrushResolvePlatformVertex
-@DepthVertPlatformDone:
-    .endif
-        jal     ClipTransformPackedQ2RegistersNoCache
-        jal     FlyBrushDepthClassifyStore
-        dec     R13
-        bne     @DepthVertLoop
-        nop
-        GSU_ABSOLUTE_GOTO FlyBrushDepthViewDone
-  .endif
+        .include "quake/occlusion/BrushDepthViewCached.i"
+  .ifndef BRUSH_DEPTH_VIEW_CACHED
         .res ($2CEA - (BSP_RENDER_SCALE = 2) * 27) - (* - GSU_SelectVisibility), $01
+  .endif
 .else
         .res ($014A - (BSP_RENDER_SCALE = 2) * 27) - (* - ConvexInterpolateEdge), $01
 .endif
         ; X2's cold reciprocal lookup reuses the unreachable post-RET slot.
-  .if BSP_RENDER_SCALE = 2
+  .if (BSP_RENDER_SCALE = 2) && !.defined(BRUSH_DEPTH_VIEW_CACHED)
         .include "quake/PacketProjectionReciprocalROM.sgs"
   .endif
+.ifndef BRUSH_DEPTH_VIEW_CACHED
 ; Depth-only brush views supply packed XY in R4 and Z/residuals in R7.
 ; Decode in this retired padding, then reuse the packet decoder without
 ; changing its hot entry. CACHE anchors at $ECE0 and includes the shared RET.
@@ -602,7 +495,7 @@ ClipTransformPackedQ2RegistersNoCache:
 .assert * - ClipTransformPackedQ2Registers = 23, error, "Packed Q2 adapter changed its bounded footprint"
 ; The packed transform's existing $ECE0 cache also owns these two retired
 ; padding slots. Store raw right/up before halving, then finish in its tail.
-FlyBrushDepthClassifyStore:
+BrushDepthClassifyStore:
 .ifdef PLAYABLE_MAP_ID
         move    R1, R0
         movew   (R9), R1
@@ -612,7 +505,7 @@ FlyBrushDepthClassifyStore:
         movew   (R9), R2
         inc     R9
         inc     R9
-        GSU_ABSOLUTE_GOTO FlyBrushDepthClassifyStorePlanes
+        GSU_ABSOLUTE_GOTO BrushDepthClassifyStorePlanes
 .else
         lm      R1, (CLIP_RIGHT)
         movew   (R9), R1
@@ -622,9 +515,10 @@ FlyBrushDepthClassifyStore:
         movew   (R9), R2
         inc     R9
         inc     R9
-        GSU_ABSOLUTE_GOTO FlyBrushDepthClassifyStorePlanes
+        GSU_ABSOLUTE_GOTO BrushDepthClassifyStorePlanes
 .endif
-.assert * - FlyBrushDepthClassifyStore <= 20, error, "Fly depth store exceeds the packed adapter padding"
+.assert * - BrushDepthClassifyStore <= 20, error, "Live depth store exceeds the packed adapter padding"
+.endif
 .ifdef PLAYABLE_MAP_ID
         .res $2D16 - (* - GSU_SelectVisibility)
 .else
@@ -634,18 +528,26 @@ GSU_CACHE_KERNEL_END ConvexInterpolateEdge
 
 .include "quake/VertexTransform.sgs"
 
-; Store exact R12 depth in the ten-byte XYZ/zero-S/T record.
+; Depth-only brush views need XYZ at ten-byte strides. Flat and mask
+; consumers ignore the two remaining words. Full material views use
+; BrushFragmentClassifyR8 directly after writing their own attributes.
 ; ROL collects the signs of the bounded half-coordinate sums in bits 3..0.
-FlyBrushDepthClassifyStorePlanes:
+BrushDepthClassifyStorePlanes:
         movew   (R9), R12
+.ifdef BRUSH_DEPTH_VIEW_CACHED
+        with    R9
+        add     #5              ; final byte in the return delay slot
+        sub     R0
+.else
         inc     R9
         inc     R9
-        move    R0, #0
+        sub     R0
         stw     (R9)
         inc     R9
         inc     R9
         stw     (R9)
         inc     R9
+.endif
 ; Shared cached outcode classifier + packed R8 OR/AND updater inside $ED10..$EF0F.
 ; Entry: R0=0, R1=CLIP_RIGHT, R2=CLIP_UP, R12=CLIP_DEPTH, R8=(AND<<8)|OR.
 ; Returns via JMP R11 with INC R9 in the delay slot.
@@ -681,31 +583,33 @@ BrushFragmentClassifyR8:
         with    R6
         rol
         to      R2
-        from    R0
         rol
         ; Keep the OR outcode in R8's low byte and the AND outcode in its high byte.
         with    R8
         or      R2
-        to      R6
-        from    R2
+        with    R2
         swap
-        with    R6
+        with    R2
         or      #15
         with    R8
-        and     R6
+        and     R2
         jmp     R11                     ; Increment in the hardware delay slot.
         inc     R9
-FlyBrushDepthClassifyStoreEnd:
-.assert FlyBrushDepthClassifyStoreEnd - FlyBrushDepthClassifyStorePlanes <= 65, error, "Fly depth classify/store exceeds the transform padding"
-.assert ^FlyBrushDepthClassifyStore = ^FlyBrushDepthClassifyStoreEnd, lderror, "Fly depth classify/store crosses its code bank"
-.assert .loword(FlyBrushDepthClassifyStoreEnd) <= ((.loword(ClipTransformPackedQ2Registers + 1) & $FFF0) + $0200), lderror, "Fly depth classify/store escapes the packed transform cache"
+BrushDepthClassifyStoreEnd:
+.ifdef BRUSH_DEPTH_VIEW_CACHED
+        .res 4, $01             ; preserve the following cached loop address
+.endif
+.assert BrushDepthClassifyStoreEnd - BrushDepthClassifyStorePlanes <= 65, error, "Live depth classify/store exceeds the transform padding"
+.ifndef BRUSH_DEPTH_VIEW_CACHED
+.assert ^BrushDepthClassifyStore = ^BrushDepthClassifyStoreEnd, lderror, "Live depth classify/store crosses its code bank"
+.assert .loword(BrushDepthClassifyStoreEnd) <= ((.loword(ClipTransformPackedQ2Registers + 1) & $FFF0) + $0200), lderror, "Live depth classify/store escapes the packed transform cache"
+.endif
 .ifdef BRUSH_SINGLE_BANK_STREAMS
-.assert .loword(FlyBrushDepthClassifyStoreEnd) <= ((.loword(FlyBrushDepthVertexLoopCached) & $FFF0) + GSU_CACHE_BYTES), lderror, "Fly depth classify/store escapes FlyBrushDepthVertexLoopCached window"
+.assert .loword(BrushDepthClassifyStoreEnd) <= ((.loword(BrushDepthVertexLoopCached) & $FFF0) + GSU_CACHE_BYTES), lderror, "Live depth classify/store escapes BrushDepthVertexLoopCached window"
 .endif
   .ifdef PACKET_DEPTH_INLINE_RIGHT
-        ; Reclaim the retired PacketDepthRight gap inside the transform cache
-        ; windows so both BrushFragmentTransformLoopCached ($ED10) and
-        ; BuildPacketViewCacheLoopCached ($ED20) run 100% cached.
+        ; The brush loop shares the coordinate kernel's cache window.
+        ; Keep the following packet loop at its existing address.
     .if .defined(PLAYABLE_BRUSH_FRAGMENT_AFFINE) && (((BSP_RENDER_SCALE = 2) && .defined(PLAYABLE_BRUSH_VERTEX_TWO_PASS_X2)) || ((BSP_RENDER_SCALE = 3) && .defined(PLAYABLE_BRUSH_VERTEX_TWO_PASS_X3) && .defined(PLAYABLE_E1M1_X3_WORLD_CLIP)))
 BrushFragmentTransformLoopCached:
         movew   R1, (R9)
@@ -715,7 +619,9 @@ BrushFragmentTransformLoopCached:
         inc     R9
         inc     R9
         movew   R3, (R9)
-        jal     ClipTransformQ2Registers
+        link    #4
+        GSU_ABSOLUTE_GOTO ClipTransformQ2Coordinates, shared_delay
+        cache                           ; Anchor at the target, bypassing the entry stub.
         movew   (R9), R12
         dec     R9
         dec     R9
@@ -725,7 +631,7 @@ BrushFragmentTransformLoopCached:
         movew   (R9), R2
         dec     R9
         dec     R9
-        movew   (R9), R1
+        stw     (R9)                    ; Right is still in R0.
 .else
         lm      R2, (CLIP_UP)
         movew   (R9), R2
@@ -740,11 +646,16 @@ BrushFragmentTransformLoopCached:
         with    R9
         add     #9
         from    R9
-        cmp     R13
+        sub     R13
         bne     BrushFragmentTransformLoopCached
         nop
         GSU_ABSOLUTE_GOTO BrushFragmentVertexDone
-.assert .loword(*) <= ((.loword(ClipTransformQ2Registers) & $FFF0) + GSU_CACHE_BYTES), lderror, "BrushFragmentTransformLoopCached escaped ClipTransformQ2Registers cache"
+.assert .loword(*) <= ((.loword(ClipTransformQ2Coordinates) & $FFF0) + GSU_CACHE_BYTES), lderror, "Brush fragment loop escaped coordinate cache"
+.ifndef PACKET_FAN_OUTCODES
+        .res 5, $01
+.endif
+    .else
+        .res 3, $01
     .endif
 .include "quake/PacketViewCacheLoop.i"
         BUILD_PACKET_VIEW_CACHE_LOOP BuildPacketViewCacheLoopCached
@@ -754,8 +665,17 @@ BrushFragmentTransformLoopCached:
         GSU_ABSOLUTE_GOTO BuildPacketViewCacheFinish
 .endif
 .assert .loword(*) <= ((.loword(ClipTransformVertex) & $FFF0) + GSU_CACHE_BYTES), lderror, "BuildPacketViewCacheLoopCached escaped ClipTransformVertex cache"
+    .ifdef PLAYABLE_AXIAL_NODE_RECORDS
+      .ifdef PLAYABLE_MAP_ID
+        .if (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID)
+.ifndef PACKET_FAN_OUTCODES
+.include "quake/BrushPainterOverflow.i"
+.endif
+        .endif
+      .endif
+    .endif
   .else
-        .res 65 - (* - FlyBrushDepthClassifyStorePlanes), $01
+        .res 65 - (* - BrushDepthClassifyStorePlanes), $01
     .if (BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_E1M1_X3_WORLD_CLIP)
 .include "quake/PacketDepthRight.sgs"
     .endif
@@ -763,6 +683,7 @@ BrushFragmentTransformLoopCached:
   .repeat $2EC0 - (* - GSU_SelectVisibility)
         nop
   .endrepeat
+.if GSU_RENDERER_TELEMETRY
 GSU_CACHE_KERNEL_BEGIN ConvexProjectPolygon
         sm      (CONVEX_PROJECT_RETURN), R11
         iwt     R0, #24576
@@ -802,6 +723,10 @@ ConvexProjectLoop:
         lm      R2, (CONVEX_CUR_DEPTH)
         jal     ConvexProjectComponent
         nop
+.ifdef PANEL_CHR_SEEK
+.export PanelConvexY
+PanelConvexY = * + 1
+.endif
         iwt     R1, #BSP_VIEW_CENTER_Y_Q7               ; 56 logical pixels in Q7.
         with    R1
         sub     R0
@@ -903,6 +828,9 @@ ConvexProjectReturn:
         ret
         .res $0106 - (* - ConvexProjectPolygon)
 GSU_CACHE_KERNEL_END ConvexProjectPolygon
+.else
+        .res $2FC6 - (* - GSU_SelectVisibility)
+.endif
 
 ; R1=signed Q6 component, R2=positive Q6 depth. Return signed Q7 screen
 ; delta in R0 and the legacy signed Q11 quotient in R3. X2 retains Q12 for R0.
@@ -912,6 +840,9 @@ GSU_CACHE_KERNEL_END ConvexProjectPolygon
 ConvexProjectComponent:
         move    R4, #0
 ConvexProjectComponentUnsaturated:
+.ifdef PLAYABLE_E1M1_SHADED_PROJECTOR
+.include "quake/PlayableConvexProjectComponent.i"
+.else
 .if .defined(PLAYABLE_E1M1_X3_WORLD_CLIP) && (BSP_RENDER_SCALE = 3)
 .include "quake/X3ConvexProjectComponent.i"
 .else
@@ -992,10 +923,12 @@ ConvexProjectComponentDone:
         ret
         nop
 .endif
+.endif
 
   .repeat $3020 - (* - GSU_SelectVisibility)
         nop
   .endrepeat
+.if GSU_RENDERER_TELEMETRY
 GSU_CACHE_KERNEL_BEGIN ConvexRasterPolygon
         sm      (CONVEX_RASTER_RETURN), R11
 ConvexRasterRowLoop:
@@ -1472,6 +1405,9 @@ ExpandPlanePair:
         nop
         .res $0153 - (* - ExpandFrame)
 GSU_CACHE_KERNEL_END ExpandFrame
+.else
+        .res $3383 - (* - GSU_SelectVisibility)
+.endif
 
 ; These exact restoring divides sit after the pinned cache kernels so unrolling
 ; removes loop control from the texture hot path without perturbing cache
@@ -1524,31 +1460,7 @@ TextureDivideQ12:
   .repeat $30 - (* - TexturePrepareDivideQ12)
         nop
   .endrepeat
-TextureDivideQ12HotMirrorMiss:
-        move    R0, #GSU_DIVIDE_Q12_RECIPROCAL_FIRST_ROM_BANK
-        iwt     R4, #GSU_DIVIDE_Q12_RECIPROCAL_ENTRIES_PER_BANK
-TextureDivideQ12SelectBank:
-        with    R1
-        cmp     R4
-        bcc     TextureDivideQ12BankReady
-        nop
-        move    R12, #0
-        QuakeNextQ12Bank TextureDivideQ12SelectBank, TextureDivideQ12PackedTail
-TextureDivideQ12BankReady:
-        romb
-        from    R1
-        add     R1
-        add     R0
-        iwt     R4, #GSU_DIVIDE_Q12_RECIPROCAL_ROM_ADDRESS
-        to      R14                     ; gsu-lint: allow-r14-rom-buffer
-        add     R4
-        BSP_ROM_LOAD_WORD R12           ; high base-2^15 limb
-        getb                            ; low base-2^15 limb (drop dead trailing inc R14)
-        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
-        to      R13
-        getbh
-        jmp     R10
-        nop
+.include "TextureDivideQ12Miss.i"
 
 TexturePrepareDivideQ12Ready:
         sm      (TEXTURE_RECIPROCAL_HIGH), R12
@@ -1722,41 +1634,35 @@ TextureDivideBlockReciprocalReady:
 BSP_WORLD_LIGHTMAP_CLOSED_GRID_PROVEN = 0
 .endif
 LightmapPrepareBlock:
-        move    R0, #0
+        sub     R0
         sm      (LIGHTMAP_BLOCK_FAST), R0
         lm      R0, (LIGHTMAP_ROM_BANK)
         moves   R0, R0
 LightmapPrepareBlockBankReady:
-        bpl     :+
+        bmi     @BlockDone
         nop
-        GSU_ABSOLUTE_GOTO LightmapPrepareBlockDone
-:
         lm      R0, (TEXTURE_SPAN_S)
         hib
         sex
         lm      R1, (LIGHTMAP_MIN_BLOCK_S)
+        to      R12
         sub     R1
-        move    R12, R0
         ; R1 still holds this face's minimum from the first endpoint.
         lm      R0, (TEXTURE_BLOCK_END_S)
         hib
         sex
+        to      R6
         sub     R1
-        move    R6, R0
         lm      R1, (LIGHTMAP_WIDTH)
         dec     R1
         from    R12
         cmp     R1
-        bcc     LightmapPrepareStartSInterior
+        bcs     @BlockDone
         nop
-        GSU_ABSOLUTE_GOTO LightmapPrepareBlockDone
-LightmapPrepareStartSInterior:
         from    R6
         cmp     R1
-        bcc     LightmapPrepareEndSInterior
+        bcs     @BlockDone
         nop
-        GSU_ABSOLUTE_GOTO LightmapPrepareBlockDone
-LightmapPrepareEndSInterior:
         to      R8
         from    R6
         sub     R12
@@ -1764,23 +1670,36 @@ LightmapPrepareEndSInterior:
         hib
         sex
         lm      R1, (LIGHTMAP_MIN_BLOCK_T)
+        to      R13
         sub     R1
-        move    R13, R0
         ; R1 still holds this face's minimum from the first endpoint.
         lm      R0, (TEXTURE_BLOCK_END_T)
         hib
         sex
+        to      R7
         sub     R1
-        move    R7, R0
         lm      R1, (LIGHTMAP_HEIGHT)
         dec     R1
         from    R13
         cmp     R1
-        bcc     LightmapPrepareStartTInterior
+        bcs     @BlockDone
         nop
+        from    R7
+        cmp     R1
+        bcs     @BlockDone
+        nop
+        to      R9
+        from    R7
+        sub     R13
+        iwt     R0, #$8000              ; Proven interior block.
+        sm      (LIGHTMAP_BLOCK_FAST), R0
+        from    R8
+        or      R9
+        bne     @BlockDone
+        nop
+        GSU_ABSOLUTE_GOTO LightmapPrepareSameT
+@BlockDone:
         GSU_ABSOLUTE_GOTO LightmapPrepareBlockDone
-LightmapPrepareStartTInterior:
-        GSU_ABSOLUTE_GOTO LightmapPrepareCachedContinueCold
 
 .assert * - LightmapPrepareBlock <= $6D, error, "Lightmap proof prefix exceeds its pinned slot"
         .res $6D - (* - LightmapPrepareBlock), $01
@@ -1975,7 +1894,11 @@ SkyOwnerReturn:
         nop
         .endrepeat
 .assert * - SkyOwnerReturn = 13, error, "Sky owner thunk changed the retired reserve footprint"
+.if BSP_RENDER_SCALE = 2
+        .export SkyOwnerReturn:far
+.endif
 
+.if GSU_RENDERER_TELEMETRY
 ; Technique-0/1 flat rendering is cold while the lightmapped path runs.
 RenderFaces:
         sm      (RENDER_RETURN), R11
@@ -2041,3 +1964,8 @@ FacesDone:
         ret
         nop
         .res    8
+        .assert * - RenderFaces = $7B, error, "4bpp renderer changed the T2/T4 overlay boundary"
+.else
+        ; The T4 sampler overlays only the T2 span before the shared divider.
+        .res $7B
+.endif

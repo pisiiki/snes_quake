@@ -14,6 +14,7 @@ pickup_screen_rows: .res 1
 START_WARNING_TILES_VRAM = $6000
 START_WARNING_MAP_BYTES = WEAPON_OBJ_CENTERPRINT_LINES*2*32*2
 START_WARNING_SCROLL_HDMA = $02
+START_WARNING_TEXT_BANK_BASE = WEAPON_OBJ_CENTERPRINTS & $FF0000
 
 ; The E1M1 boot bank is full. Put its text updater in the space freed
 ; by sharing the BG2 font instead of keeping a second, sprite-based font map.
@@ -35,13 +36,17 @@ CENTERPRINT_ENTRY StartWarningLoad
 .ifdef QC_PICKUP_NOTICES
         .assert PICKUP_MAP_VRAM >= START_WARNING_MAP_VRAM + START_WARNING_MAP_BYTES, error, "console rows overlap center text"
         .assert PICKUP_MAP_VRAM + 4*64 <= PICKUP_FONT_VRAM, error, "console rows overlap their font"
+.ifdef PICKUP_FONT_MSU_SEEK
+        jsl     PickupFontLoadMsu
+.else
         VRAM_memcpy PICKUP_FONT_VRAM, PICKUP_FONT, PICKUP_FONT_BYTES
+.endif
         stz     pickup_screen_rows
         RW      a16
         stz     pickup_screen_revision
         lda     f:WEAPON_OBJ_CENTERPRINTS
         clc
-        adc     #.loword(WEAPON_OBJ_CENTERPRINTS)+START_WARNING_MAP_BYTES
+        adc     #.loword(WEAPON_OBJ_CENTERPRINTS)
         sta     start_warning_scroll
         RW      a8
 .endif
@@ -107,34 +112,9 @@ CENTERPRINT_ENTRY StartWarningVBlank
         cmp     start_warning_oam
         beq     @Done
         jsr     StartWarningDMATime
-        bcs     @Done
-        lda     f:hub_warning_gate
-        sta     start_warning_oam
-        RW      a16
-        and     #$00ff
-        dec
-        asl
-        tax
-        lda     f:WEAPON_OBJ_CENTERPRINTS,x
+        bcc     @Upload
+@Done:
         clc
-        adc     #.loword(WEAPON_OBJ_CENTERPRINTS)
-        sta     A1T7L
-        clc
-        adc     #START_WARNING_MAP_BYTES
-        sta     start_warning_scroll
-        ldx     #START_WARNING_MAP_VRAM/2
-        stx     VMADDL
-        ldx     #$1801
-        stx     DMAP7
-        ldx     #START_WARNING_MAP_BYTES
-        stx     DAS7L
-        RW      a8
-        lda     #^WEAPON_OBJ_CENTERPRINTS
-        sta     A1B7
-        lda     #$80
-        sta     VMAINC
-        sta     MDMAEN
-        sec
         rts
 @Hide:
         lda     start_warning_oam
@@ -147,9 +127,101 @@ CENTERPRINT_ENTRY StartWarningVBlank
         stz     CGADSUB
         lda     #RUNTIME_MENU_COLOR_WINDOW_CLOSED
         sta     CGSWSEL
-@Done:
         clc
         rts
+@Upload:
+.ifdef QC_E1M2_MOTION
+        jsl     StartWarningUploadCompact
+        sec
+        rts
+.pushseg
+.segment "BSP_QUAKEC"
+StartWarningUploadCompact:
+        RW_assume a8i16
+.endif
+        lda     f:hub_warning_gate
+        sta     start_warning_oam
+        RW      a16
+        and     #$00ff
+        dec
+        asl
+        asl
+        tax
+        lda     f:WEAPON_OBJ_CENTERPRINTS,x
+        clc
+        adc     #.loword(WEAPON_OBJ_CENTERPRINTS)
+        sta     start_warning_scroll
+        lda     f:WEAPON_OBJ_CENTERPRINTS+2,x
+        clc
+        adc     #.loword(WEAPON_OBJ_CENTERPRINTS)
+        pha
+        ; Clear tilemap to $00C0 via two fixed-source byte DMAs (low=$C0, high=$00).
+        ldx     #START_WARNING_MAP_VRAM/2
+        stx     VMADDL
+        ldx     #$1808                  ; Fixed-source byte DMA to VMDATAL.
+        stx     DMAP7
+        ldx     #.loword(StartWarningBlankTile)
+        stx     A1T7L
+        ldx     #START_WARNING_MAP_BYTES/2
+        stx     DAS7L
+        RW      a8
+        lda     #^StartWarningBlankTile
+        sta     A1B7
+        stz     VMAINC                  ; Increment VRAM word address after VMDATAL write.
+        lda     #$80
+        sta     MDMAEN
+        ldx     #START_WARNING_MAP_VRAM/2
+        stx     VMADDL
+        ldx     #$1908                  ; Fixed-source byte DMA to VMDATAH.
+        stx     DMAP7
+        ldx     #.loword(StartWarningBlankTile+1)
+        stx     A1T7L
+        ldx     #START_WARNING_MAP_BYTES/2
+        stx     DAS7L
+        lda     #$80
+        sta     VMAINC                  ; Increment VRAM word address after VMDATAH write.
+        sta     MDMAEN
+        plx
+@RowLoop:
+        lda     f:START_WARNING_TEXT_BANK_BASE,x
+        cmp     #$ff
+        beq     @TextDone
+        inx
+        RW      a16
+        and     #$00ff
+        clc
+        adc     #START_WARNING_MAP_VRAM/2
+        sta     VMADDL
+        lda     f:START_WARNING_TEXT_BANK_BASE,x
+        and     #$00ff
+        tay
+        inx
+        RW      a8
+        cpy     #0
+        beq     @RowLoop
+@CharLoop:
+        lda     f:START_WARNING_TEXT_BANK_BASE,x
+        inx
+        clc
+        adc     #$c0                    ; Glyph 0..58 + $C0 = $C0..$FA (no carry).
+        sta     VMDATAL
+        lda     #$20
+        sta     VMDATAH
+        dey
+        bne     @CharLoop
+        bra     @RowLoop
+@TextDone:
+.ifdef QC_E1M2_MOTION
+        rtl
+StartWarningBlankTile:
+        .word   $00C0
+.popseg
+.else
+        sec
+        rts
+StartWarningBlankTile:
+        .word   $00C0
+.endif
 .ifdef QC_PICKUP_NOTICES
 .include "quake/PickupDisplay.s"
 .endif

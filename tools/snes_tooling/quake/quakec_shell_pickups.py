@@ -118,12 +118,13 @@ class PickupReference(ShotgunReference):
         else:
             super().builtin(builtin_id, name)
 
-    def spawn_shells(self, entities, *, expected_count=3):
+    def spawn_shells(self, entities, *, expected_count=3, all_skills=False):
         boxes = []
         old_time = self.t
         for entity_number, entity in enumerate(entities, 1):
-            # Stock single-player normal skill filters NOT_MEDIUM.
-            if entity["classname"] != "item_shells" or int(entity.get("spawnflags", "0")) & 512:
+            flags = int(entity.get("spawnflags", 0))
+            excluded = flags & 0x700 == 0x700 if all_skills else flags & 512
+            if entity["classname"] != "item_shells" or excluded:
                 continue
             slot = 4 + len(boxes)
             origin = tuple(map(float, entity["origin"].split()))
@@ -141,6 +142,8 @@ class PickupReference(ShotgunReference):
             boxes.append(dict(entityNumber=entity_number, model=self.get(slot, "model"),
                               origin=placed, amount=int(self.get(slot, "aflag")),
                               triggerEyeMinQ4=lo, triggerEyeMaxQ4=hi))
+            if all_skills:
+                boxes[-1]["spawnflags"] = flags
         self.t = old_time
         if expected_count is not None and len(boxes) != expected_count:
             raise ValueError("stock E1M1 single-player shell inventory changed")

@@ -27,7 +27,7 @@ def stage_target(workspace: Workspace, name: str, *, config_name: str,
                  cpu_preamble: bytes = b"", gsu_preamble: bytes = b"") -> Path:
     config = workspace.root / "config/snes_quake" / config_name
     target = configured_target(config)
-    if target["mode"] != "fly":
+    if target["mode"] != "map":
         raise ValueError("project staging requires a map configuration")
     example = workspace.root / "out/snes_quake/targets" / name / "src/snes_quake"
     if example.resolve() != example:
@@ -97,6 +97,8 @@ def main(argv=None):
     parser.add_argument("--reuse-assets", nargs="?", const="all", choices=("all", "playable"),
                         help="verify and reuse staged assets")
     parser.add_argument("--allow-dirty", action="store_true")
+    parser.add_argument("--renderer-telemetry", action="store_true",
+                        help="include renderer diagnostics in out/snes_quake/playable-dev")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     workspace = Workspace.discover()
@@ -105,7 +107,7 @@ def main(argv=None):
         if args.libsfx:
             command.extend(("--libsfx", str(args.libsfx.resolve())))
         for enabled, flag in ((args.reuse_assets, "--reuse-assets"), (args.allow_dirty, "--allow-dirty"),
-                              (args.json, "--json")):
+                              (args.renderer_telemetry, "--renderer-telemetry"), (args.json, "--json")):
             if enabled:
                 command.append(flag)
         environment = python_child_environment(workspace.root / "tools", environment=dict(

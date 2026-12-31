@@ -4,6 +4,7 @@
 GSU_CACHE_KERNEL_BEGIN ClipTransformQ2Registers
         bra     ClipTransformQ2Coordinates
         nop
+        .res 5, $01                     ; Let brush callers enter at the next cache line.
 
 ; Transform one raw compact packet vertex into signed Q6 view coordinates.
 ClipTransformVertex:
@@ -16,42 +17,42 @@ ClipTransformVertexR0:
         with    R10
         add     R0
 ClipTransformVertexPtr:
-        movew   R4, (R10)
-        move    R1, R4
-        from    R4
+        movew   R1, (R10)
+        from    R1
         to      R2
         hib
         inc     R10
         inc     R10
-        movew   R7, (R10)
-        move    R3, R7
-        with    R7
+        movew   R3, (R10)
+        from    R3
+        to      R7
         hib
 
 ; R1/R2/R3 hold signed-byte bases in their low bytes; R7 holds packed residuals.
-; MULT #4 reads only the signed low byte, so prior SEX is redundant.
+; R6 is scratch until the first matrix coefficient. MULT reads signed bytes.
 ClipTransformPackedQ2Coordinates:
+        ibt     R6, #4
         with    R1
-        mult    #4
-        from    R7
-        and     #3
-        with    R1
-        add     R0
+        mult    R6
         with    R2
-        mult    #4
-        from    R7
-        lsr
-        lsr
-        move    R7, R0
-        and     #3
-        with    R2
-        add     R0
+        mult    R6
         with    R3
-        mult    #4
+        mult    R6
+        dec     R6
+        from    R7
+        and     R6
+        with    R1
+        add     R0
         from    R7
         lsr
         lsr
-        and     #3
+        to      R7                      ; Leave the shifted residuals in R0 for Z.
+        and     R6
+        with    R2
+        add     R7
+        lsr
+        lsr
+        and     R6
         with    R3
         add     R0
 
@@ -92,7 +93,7 @@ ClipTransformQ2Coordinates:
 
 ; The selector enters here with signed-word deltas, after its own subtraction.
 ; Never write the old return scratch: it aliases the selector's cached camera Y.
-; R11 is the leaf return; R12 retains depth for the Fly brush classifier.
+; R11 is the leaf return; R12 retains depth for the Live brush classifier.
 ClipTransformQ2Deltas:
   .if .defined(PLAYABLE_MAP_ID)
     ; Compute UP -> DEPTH -> RIGHT and return R0=CLIP_RIGHT, R10=CLIP_UP,
@@ -102,9 +103,11 @@ ClipTransformQ2Up:
     ; saves 11 cycles on pitched views (~95% of gameplay) inside the cache window.
     lm R6,(GSU_VIEW_MATRIX_UZ)
     from R3
+    to R7
     lmult
-    BSP_VIEW_DOT_SAVE
-    lm R6,(GSU_VIEW_MATRIX_UX)
+    move R12, R4
+ClipBasisUX:
+    BSP_VIEW_LOAD_COEFFICIENT GSU_VIEW_MATRIX_UX, ClipBasisUX
     from R1
     lmult
     BSP_VIEW_DOT_ACCUM
@@ -120,13 +123,18 @@ ClipTransformQ2UpRound:
     lob
     inc R0
 @UpNoRound:
+    to R10
     add R5
-    move R10, R0
-    BSP_VIEW_DOT_PRODUCT R1, GSU_VIEW_MATRIX_DX
-    BSP_VIEW_DOT_SAVE
+ClipBasisDX:
+    BSP_VIEW_LOAD_COEFFICIENT GSU_VIEW_MATRIX_DX, ClipBasisDX
+    from R1
+    to R7
+    lmult
+    move R12, R4
     BSP_VIEW_DOT_PRODUCT R2, GSU_VIEW_MATRIX_DY
     BSP_VIEW_DOT_ACCUM
-    BSP_VIEW_DOT_PRODUCT R3, GSU_VIEW_MATRIX_DZ
+ClipBasisDZ:
+    BSP_VIEW_DOT_PRODUCT R3, GSU_VIEW_MATRIX_DZ, ClipBasisDZ
     BSP_VIEW_DOT_ADD
     lob
     to R5
@@ -137,15 +145,16 @@ ClipTransformQ2UpRound:
     lob
     inc R0
 @DepthNoRound:
+    to R12
     add R5
-    move R12, R0
     ; Keep CLIP_DEPTH live in R12 by using R5 for low(CY*dy).
     lm R6,(GSU_VIEW_MATRIX_CY)
     from R2
+    to R7
     lmult
-    move R7, R0
     move R5, R4
-    lm R6,(GSU_VIEW_MATRIX_SY)
+ClipBasisSY:
+    BSP_VIEW_LOAD_COEFFICIENT GSU_VIEW_MATRIX_SY, ClipBasisSY
     from R1
     lmult
     from R5
@@ -153,15 +162,16 @@ ClipTransformQ2UpRound:
     sub R4
     from R7
     sbc R0
-    .repeat 2
     asr
     with R4
     ror
-    .endrepeat
+    asr
     from R4
+    ror
     adc #0
     jmp R11
     nop
+    .res 6, $01                         ; Unreachable; preserve downstream GSUCODE cache lines.
   .if !PACKET_BATCH_SELECTOR
 ClipTransformQ2DepthOnly:
     BSP_VIEW_DOT_PRODUCT R1, GSU_VIEW_MATRIX_DX

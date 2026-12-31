@@ -12,9 +12,29 @@ NailStage:
         plb
         ldy     #0
 @Scan:  lda     a:.loword(NailProjectiles)+NAIL_LIFE,y
-        beq     @Next
+        bne     :+
+        jmp     @Next
+:
         lda     a:.loword(NailProjectiles)+NAIL_YAW,y
+.ifdef QC_SCRAG_FIRE
+        cmp     #QC_SCRAG_FIRST
+        bcc     :+
+        lda     #(QC_WIZ_SPIKE_ROW<<8)
+        bra     @Row
+:
+.endif
+.ifdef QC_OGRE_FIRE
+        cmp     #QC_OGRE_FIRST
+        bcc     @Spike
+        lda     #(QC_GRENADE_ROW<<8)
+        bra     @Row
+@Spike:
+.endif
+.ifdef QC_TRAP_WALL
+        and     #$00ff
+.endif
         ora     #(QC_SPIKE_ROW<<8)
+@Row:
         sta     f:GSU_LIVE_POSE_ADDRESS,x
         .repeat 3, Axis
         lda     a:.loword(NailProjectiles)+NAIL_POS+2*Axis,y
@@ -185,6 +205,30 @@ NailFlightTick:
         bne     :+
         jmp     @Next
 :       stx     a:.loword(nail_slot)
+.ifdef QC_OGRE_FIRE
+        lda     f:nails+NAIL_YAW,x
+        cmp     #QC_OGRE_FIRST
+        bcc     @Travel
+.ifdef QC_SCRAG_FIRE
+        cmp     #QC_SCRAG_FIRST
+        bcs     @Travel
+.endif
+        ; SV_Physics_Toss runs a due think before gravity and the sweep.
+        lda     f:nails+NAIL_LIFE,x
+        dec
+        sta     f:nails+NAIL_LIFE,x
+        bne     :+
+        jsr     OgreBlast
+        jmp     @Remove
+:       lda     f:nails+NAIL_REMAINDER,x
+        bpl     :+
+        jmp     @Next                    ; Resting grenades still count down.
+:       lda     f:nails+NAIL_DELTA+4,x
+        sec
+        sbc     #64                     ; 800 units/s^2 at 20 Hz in quarter-Q3 steps.
+        sta     f:nails+NAIL_DELTA+4,x
+@Travel:
+.endif
         stz     a:.loword(nail_remainder)
         .repeat 3, Axis
         lda     f:nails+NAIL_POS+2*Axis,x
@@ -216,12 +260,39 @@ NailFlightTick:
         lda     a:.loword(nail_remainder)
         sta     f:nails+NAIL_REMAINDER,x
         stz     a:qcg+20
+.ifdef QC_OGRE_FIRE
+        lda     f:nails+NAIL_YAW,x
+        cmp     #QC_OGRE_FIRST
+        bcs     @Passed
+.endif
+.ifdef QC_TRAP_WALL
+        cmp     #$100
+        bcc     :+
+        lda     #0
+        bra     @Passed
+:
+.endif
         lda     #QC_ENTITY_STRIDE
+@Passed:
         sta     a:qcg+26
         lda     #QC_GRUNT_DROP
         sta     a:qcg+QC_GLOBAL_SELF
         jsr     ShotgunTrace
         ldx     a:.loword(nail_slot)
+.ifdef QC_OGRE_FIRE
+        lda     f:nails+NAIL_YAW,x
+        cmp     #QC_OGRE_FIRST
+        bcc     :+
+.ifdef QC_SCRAG_FIRE
+        cmp     #QC_SCRAG_FIRST
+        bcs     :+
+.endif
+        jsr     OgreFlight
+        ldx     a:.loword(nail_slot)
+        bcs     @Remove
+        jmp     @Next
+:
+.endif
         lda     a:qcg+QC_GLOBAL_TRACE_FRACTION
         cmp     #64
         bcc     @Impact
@@ -243,24 +314,41 @@ NailFlightTick:
         lda     #QC_GRUNT_DROP
         sta     a:qcg+14
         sta     a:qcg+QC_GLOBAL_SELF
+.ifdef QC_SCRAG_FIRE
+        ldx     a:.loword(nail_slot)
+        lda     f:nails+NAIL_YAW,x
+        cmp     #QC_SCRAG_FIRST
+        bcs     :+
+.endif
+.ifdef QC_TRAP_WALL
+        cmp     #$100
+        bcc     @Player
+        lda     #0
+        bra     :+
+@Player:
+.endif
         lda     #QC_ENTITY_STRIDE
+:
         sta     a:qcg+20
         sta     a:qce+QC_GRUNT_DROP+QC_FIELD_OWNER
+.ifdef QC_TRAP_WALL
+        jsl     QCSpikeDamage
+.else
         lda     #9*64
-        sta     a:qcg+26
-        .repeat 3, Axis
-        lda     a:qcg+QC_GLOBAL_TRACE_ENDPOS+2*Axis
-        sta     a:qce+QC_GRUNT_DROP+QC_FIELD_ORIGIN+2*Axis
-        .endrepeat
-        lda     a:grunt_clock
-        sta     a:qcg+QC_GLOBAL_TIME
-        lda     #4096
-        sta     z:qc_budget
-        lda     #QC_NAIL_DAMAGE_FUNCTION
-        jsr     QuakeCInvokeOuter
-        jsr     GruntPublishPose
+.endif
+        jsr     ProjectileDamage
         bra     @Remove
 @World: inc     a:.loword(nail_world_hits)
+.ifdef QC_SCRAG_FIRE
+        ldx     a:.loword(nail_slot)
+        lda     f:nails+NAIL_YAW,x
+        cmp     #QC_SCRAG_FIRST
+        bcc     :+
+        lda     #QC_SCRAG_TRACK_FIRST+6
+        jsl     GameplayPlayTrackLong
+        bra     @Remove
+:
+.endif
 .ifdef QC_IMPACT_ROW
         jsl     CombatImpactSpike
 .endif
@@ -278,6 +366,31 @@ NailFlightTick:
         bcs     @Done
         jmp     @Scan
 @Done:  rts
+
+ProjectileDamage:
+        sta     a:qcg+26
+        .repeat 3, Axis
+        lda     a:qcg+QC_GLOBAL_TRACE_ENDPOS+2*Axis
+        sta     a:qce+QC_GRUNT_DROP+QC_FIELD_ORIGIN+2*Axis
+        .endrepeat
+        lda     a:grunt_clock
+        sta     a:qcg+QC_GLOBAL_TIME
+        lda     #4096
+        sta     z:qc_budget
+        lda     #QC_NAIL_DAMAGE_FUNCTION
+        jsr     QuakeCInvokeOuter
+        jsr     GruntPublishPose
+        rts
+
+.ifdef QC_OGRE_FIRE
+.include "quake/Ogre.s"
+.ifdef QC_TRAP_WALL
+.include "quake/CastleTrap.s"
+.endif
+.endif
+.ifdef QC_SCRAG_FIRE
+.include "quake/Scrag.s"
+.endif
 
 ; TE_SPIKE selects tink1 four times in five. On the remaining branch
 ; ric1/ric2/ric3 have relative weights 1:1:2, as in CL_ParseTEnt.

@@ -12,6 +12,9 @@ support_end = w_sp
 ; Six unused bytes between the stock fields and the first native extension.
 ; QuakeCInit clears every edict, including this cache, on map initialization.
 FOOTING_MEMO_X = 394
+.ifdef GR_NEXT_POSE
+.assert GR_NEXT_POSE+2 <= FOOTING_MEMO_X, error, "Footing memo overlaps roster links"
+.endif
 FOOTING_MEMO_Y = FOOTING_MEMO_X+2
 FOOTING_MEMO_Z = FOOTING_MEMO_Y+2
 FOOTING_FINE_MEMO_VALID = $40

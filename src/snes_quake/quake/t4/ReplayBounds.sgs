@@ -2,8 +2,102 @@
 ; brush depth batches. Exact bounds remain resident; neither role adds RAM.
 .export T4PrepareReplayBounds, T4TextureEndpointDepthBatch, T4TextureEndpointLoadRow, T4PrepareEndpointDepth
 
+; Emit a relative branch assembled for runtime placement at T4TextureEndpointDepthBatch
+; so both the live patch and the ROM2 template produce identical bytes.
+.macro T4_DEPTH_REL_BRANCH opcode, entry, target
+.local here
+here:
+        .assert ((target - (T4TextureEndpointDepthBatch + (here - entry) + 2)) >= -128) && ((target - (T4TextureEndpointDepthBatch + (here - entry) + 2)) <= 127), lderror, "T4 depth relative branch out of range"
+        .byte   opcode, .lobyte(target - (T4TextureEndpointDepthBatch + (here - entry) + 2))
+.endmacro
+
+.if .defined(PLAYABLE_MAP_ID) && .defined(BRUSH_SINGLE_BANK_STREAMS) && (BSP_RENDER_SCALE = 2)
+  .if (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID)
+T4_DEPTH_FUSE_ANCHORS = 1
+  .endif
+.endif
+
 .macro DEFINE_T4_ENDPOINT_DEPTH entry, product, next
+.local DepthAdd, EmitAnchor, FinalDone
 entry:
+.if .defined(PLAYABLE_MAP_ID) && ((BSP_RENDER_SCALE = 2) || (BSP_RENDER_SCALE = 3))
+        ; Pack R12 = (END_X << 8) | SPAN_X and keep R5/R7 live across all pixels.
+        ; First two bytes ($A03D = lm R0, (TEXTURE_SPAN_X)) match T4EndpointRoleGuard.
+        lm      R0, (TEXTURE_SPAN_X)
+        lm      R2, (TEXTURE_SPAN_END_X)
+        with    R2
+        swap
+        to      R12
+        add     R2
+        lm      R1, (GSU_TEXTURE_ENDPOINT_WRITE_PTR_OFFSET)
+        iwt     R11, #T4TextureEndpointDepthProduct
+        GSU_ABSOLUTE_GOTO TextureEndpointProjectiveFactor
+product:
+        from    R3
+        add     R3
+        add     R0
+        to      R6
+        add     R0
+        bmi     DepthAdd
+        from    R7
+        lmult
+        rol
+        bpl     DepthAdd
+        nop
+        with    R4
+        add     R4
+        beq     DepthAdd
+        nop
+        inc     R0
+DepthAdd:
+        add     R5
+        movew   (R1), R0
+  .ifdef T4_DEPTH_FUSE_ANCHORS
+        .assert (GSU_BRUSH_ROW_SCRATCH_OFFSET & 15) = 0, error, "Fused anchor test requires 16-byte aligned brush scratch"
+        from    R1
+        and     #15
+        beq     EmitAnchor
+        inc     R1
+next:
+        from    R12
+        lob
+        from    R12
+        to      R2
+        hib
+        sub     R2
+        beq     FinalDone
+        inc     R1
+        inc     R0
+        T4_DEPTH_REL_BRANCH $09, entry, TextureEndpointBatchFinalEndpoint
+        add     R2
+        T4_DEPTH_REL_BRANCH $05, entry, TextureEndpointInteriorScreenDiv
+        inc     R12
+EmitAnchor:
+        GSU_ABSOLUTE_GOTO T4DepthEmitAnchorCold
+FinalDone:
+        GSU_ABSOLUTE_GOTO T4DepthFinalAndProofTramp
+  .else
+        inc     R1
+next:
+        from    R12
+        lob
+        from    R12
+        to      R2
+        hib
+        sub     R2
+        beq     FinalDone
+        inc     R1
+        inc     R0
+        T4_DEPTH_REL_BRANCH $09, entry, TextureEndpointBatchFinalEndpoint
+        add     R2
+        T4_DEPTH_REL_BRANCH $05, entry, TextureEndpointInteriorScreenDiv
+        inc     R12
+FinalDone:
+        GSU_ABSOLUTE_GOTO BrushArbiterPreparedDepthReady
+  .endif
+        .assert * - entry <= 74, error, "T4 endpoint depth exceeds 74 bytes"
+        .res    74 - (* - entry), $01
+.else
         lm      R0, (TEXTURE_SPAN_X)
         lm      R1, (GSU_TEXTURE_ENDPOINT_WRITE_PTR_OFFSET)
         iwt     R11, #T4TextureEndpointDepthProduct
@@ -26,10 +120,66 @@ next:
         sm      (TEXTURE_SPAN_X), R0
         ; R0 is the next X; R1 holds the live write pointer; R11 selects depth product.
         GSU_ABSOLUTE_GOTO TextureEndpointProjectiveFactor
+        .res 74 - (* - entry), $01
+.endif
 .endmacro
 
 .macro DEFINE_T4_ENDPOINT_LOADER entry
 entry:
+.if .defined(PLAYABLE_MAP_ID) && ((BSP_RENDER_SCALE = 2) || (BSP_RENDER_SCALE = 3))
+        ; Batch all eight movew reads, then interleave every sm store with
+        ; existing ALU (including first-X clamp) to hide RAM write-buffer stalls.
+        lm      R10, (GSU_TEXTURE_ENDPOINT_ROW_PTR_OFFSET)
+        movew   R1, (R10)
+        inc     R10
+        inc     R10
+        movew   R3, (R10)
+        inc     R10
+        inc     R10
+        movew   R0, (R10)
+        inc     R10
+        inc     R10
+        movew   R4, (R10)
+        inc     R10
+        inc     R10
+        movew   R5, (R10)
+        inc     R10
+        inc     R10
+        movew   R6, (R10)
+        inc     R10
+        inc     R10
+        movew   R7, (R10)
+        inc     R10
+        inc     R10
+        movew   R8, (R10)
+        inc     R10
+        inc     R10
+        sm      (CONVEX_MIN_X), R1
+        to      R2
+        from    R3
+        sub     R1
+        with    R4
+        sub     R0
+        sm      (TEXTURE_BASE_S), R0
+        with    R6
+        sub     R5
+        with    R8
+        sub     R7
+        ibt     R0, #59
+        add     R1
+        bpl     @FirstPos
+        add     R0
+        sub     R0
+@FirstPos:
+        to      R1
+        hib
+        sm      (TEXTURE_DELTA_S), R4
+        sm      (GSU_TEXTURE_ENDPOINT_ROW_PTR_OFFSET), R10
+        sm      (CONVEX_MAX_X), R3
+        GSU_ABSOLUTE_GOTO T4StoreReplayBounds
+.assert * - entry <= 74, error, "Playable cached loader exceeds 74 bytes"
+        .res    74 - (* - entry), $01
+.else
         ; Batch all eight movew reads before all nine sm stores (exact 74B)
         ; to eliminate every sm->movew RAM write-buffer stall.
         lm      R10, (GSU_TEXTURE_ENDPOINT_ROW_PTR_OFFSET)
@@ -76,11 +226,65 @@ entry:
         sm      (TEXTURE_DELTA_DEPTH), R8
         sm      (GSU_TEXTURE_ENDPOINT_ROW_PTR_OFFSET), R10
         GSU_ABSOLUTE_GOTO T4StoreReplayBounds
+.endif
 .endmacro
 
 .segment "GSU_T4_REPLAY_BOUNDS_LOAD_PATCH"
 T4ReplayBoundsLoadPatch:
 T4StoreReplayBounds:
+.if .defined(PLAYABLE_MAP_ID) && ((BSP_RENDER_SCALE = 2) || (BSP_RENDER_SCALE = 3))
+        ; R1 is already clamped first_x; start directly with R3 last_x clamp
+        ; to hide the loader's trailing sm (CONVEX_MAX_X).
+        ibt     R0, #60
+        from    R3
+        sub     R0
+        bmi     T4ReplayBoundsLastNeg
+        add     R0
+        to      R3
+        hib
+        ibt     R0, #BSP_VIEW_WIDTH-1
+        cmp     R3
+        bpl     T4ReplayBoundsLastReady
+        nop
+T4ReplayBoundsLastNeg:
+        move    R3, R0
+T4ReplayBoundsLastReady:
+        lm      R10, (TEXTURE_REPLAY_BOUNDS_CURSOR)
+        movew   (R10), R1
+        inc     R10
+        inc     R10
+        from    R3
+        swap
+        to      R12
+        or      R1
+        movew   (R10), R3
+        inc     R10
+        inc     R10
+        sm      (TEXTURE_REPLAY_BOUNDS_CURSOR), R10
+        from    R3
+        sub     R1
+        bmi     T4EndpointNextRow
+        nop
+        ; Keep depth base and delta live through all endpoints on this row.
+        sm      (TEXTURE_BASE_T), R5
+        move    R5, R7
+        move    R7, R8
+        iwt     R10, #TextureEndpointPrepareDivideReady
+        sm      (TEXTURE_DELTA_T), R6
+        moves   R2, R2
+        beq     T4RowSampleStart
+        nop
+        jal     TextureEndpointDivideLookup
+T4RowSampleStart:
+        iwt     R2, #GSU_TEXTURE_ENDPOINT_STAGE_END - (((BSP_VIEW_WIDTH + 7) / 8) * 4)
+        lm      R1, (GSU_TEXTURE_ENDPOINT_WRITE_PTR_OFFSET)
+        from    R1
+        sub     R2
+        bcc     @StageRoomOk
+        nop
+        GSU_ABSOLUTE_GOTO TextureEndpointBatchSampleCheckTrampoline
+@StageRoomOk:
+.else
         ibt     R0, #59
         add     R1
         bpl     T4ReplayBoundsFirstPos
@@ -90,13 +294,17 @@ T4ReplayBoundsFirstPos:
         to      R1
         hib
         ibt     R0, #60
-        with    R3
+        from    R3
         sub     R0
-        BSP_ARITH_SHIFT7_R0 R3
-        move    R0, #BSP_VIEW_WIDTH-1
+        bmi     T4ReplayBoundsLastNeg
+        add     R0
+        to      R3
+        hib
+        ibt     R0, #BSP_VIEW_WIDTH-1
         cmp     R3
         bpl     T4ReplayBoundsLastReady
         nop
+T4ReplayBoundsLastNeg:
         move    R3, R0
 T4ReplayBoundsLastReady:
         lm      R10, (TEXTURE_REPLAY_BOUNDS_CURSOR)
@@ -134,6 +342,7 @@ T4RowSampleStart:
         lm      R10, (GSU_TEXTURE_ENDPOINT_WRITE_PTR_OFFSET)
         from    R12
         lob
+.endif
 .endif
 T4StoreReplayBoundsEnd:
 .assert T4StoreReplayBoundsEnd - T4StoreReplayBounds <= 82, error, "Cached bounds producer footprint exceeds 82 bytes"
@@ -224,12 +433,7 @@ WEP_Y_END = BSP_X2_WEAPON_OPAQUE_Y_END
 .endif
 ; Cull a fully covered projected polygon before its scanline loop.
 WeaponCullCoveredFace:
-.ifdef PLAYABLE_WEAPON_OBJ
-        lm      R0, (WEAPON_OBJ_CORE_FLAG)
-        moves   R0, R0
-        beq     WeaponDrawUncoveredFace
-        nop
-.endif
+        ; The CPU patches this target only for a masked X2 job.
         ; The shared projection tail returns the first raster row in R2.
         ; R1 holds the viewport limit even for a face at the top of the view.
 .if WEP_Y_FIRST > 0
@@ -342,15 +546,15 @@ T4EndpointDepthTemplate:
         DEFINE_T4_ENDPOINT_DEPTH T4DepthTemplateEntry, T4DepthTemplateProduct, T4DepthTemplateNext
 .assert * - T4EndpointDepthTemplate = 74, error, "Endpoint depth template length changed"
 .endif
-.if FLY_MASK_BATCH_WORLD_CLAIMS && .defined(PLAYABLE_EMPTY_COMPOSED)
+.if OCCLUSION_MASK_BATCH_WORLD_CLAIMS && .defined(PLAYABLE_EMPTY_COMPOSED)
   .if BSP_RENDER_SCALE = 2
-FlyMaskPopcountTable:
+OcclusionMaskPopcountTable:
         .repeat 256, idx
         .byte   ((idx & 1) + ((idx >> 1) & 1) + ((idx >> 2) & 1) + ((idx >> 3) & 1) + ((idx >> 4) & 1) + ((idx >> 5) & 1) + ((idx >> 6) & 1) + ((idx >> 7) & 1))
         .endrepeat
-.assert ^FlyMaskPopcountTable = ($80+BSP_GSU_ROM2_BANK), lderror, "FlyMaskPopcountTable left GSU-readable ROM2"
+.assert ^OcclusionMaskPopcountTable = ($80+BSP_GSU_ROM2_BANK), lderror, "OcclusionMaskPopcountTable left GSU-readable ROM2"
   .else
-.assert ^.ident("FlyMaskPopcountTable") = ($80+BSP_GSU_ROM2_BANK), lderror, "X3 FlyMaskPopcountTable bank mismatch"
+.assert ^.ident("OcclusionMaskPopcountTable") = ($80+BSP_GSU_ROM2_BANK), lderror, "X3 OcclusionMaskPopcountTable bank mismatch"
   .endif
 .endif
 .assert ^(*-1) = ($80+BSP_GSU_ROM2_BANK), lderror, "Endpoint roles left GSU-readable ROM2"

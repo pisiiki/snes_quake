@@ -3,7 +3,6 @@
 
 RESIDENT_VALID = 1
 RESIDENT_DIRTY = 2
-RESIDENT_SAVED = 4
 RESIDENT_WARM = 8
 
 BrushRenderResidentWorld:
@@ -11,7 +10,11 @@ BrushRenderResidentWorld:
         dec     R0
         beq     @Enabled
         nop
+.if (BSP_RENDER_SCALE = 3) && .defined(PLAYABLE_MAP_ID) && BSP_QUAKEC_GAMEPLAY
+        GSU_ABSOLUTE_GOTO ResidentWorldOrdinary
+.else
         GSU_ABSOLUTE_GOTO BrushRenderMixedTokens
+.endif
 @Enabled:
         move    R0, #2
         sm      (GSU_RESIDENT_WORLD_COMMAND), R0
@@ -29,7 +32,11 @@ BrushRenderResidentWorld:
         nop
         move    R0, #RESIDENT_VALID
         sm      (GSU_RESIDENT_WORLD_STATUS), R0
+.if (BSP_RENDER_SCALE = 3) && .defined(PLAYABLE_MAP_ID) && BSP_QUAKEC_GAMEPLAY
+        GSU_ABSOLUTE_GOTO ResidentWorldOrdinary
+.else
         GSU_ABSOLUTE_GOTO BrushRenderMixedTokens
+.endif
 @Matching:
         move    R0, R3
         and     #RESIDENT_DIRTY
@@ -46,12 +53,18 @@ ResidentWorldDrawAliasSuffix:
 ResidentWorldDirtyHit:
         move    R0, R3
         and     #RESIDENT_SAVED
-        bne     @Restore
+        bne     ResidentWorldRestore
         nop
         move    R0, #(RESIDENT_VALID | RESIDENT_WARM)
         sm      (GSU_RESIDENT_WORLD_STATUS), R0
+ResidentWorldOrdinary:
+.if (BSP_RENDER_SCALE = 3) && .defined(PLAYABLE_MAP_ID) && BSP_QUAKEC_GAMEPLAY
+        iwt     R9, #.loword(BrushRenderMixedTokens)
+        GSU_ABSOLUTE_GOTO ClearFreshX3World
+.else
         GSU_ABSOLUTE_GOTO BrushRenderMixedTokens
-@Restore:
+.endif
+ResidentWorldRestore:
         move    R0, #RESIDENT_WORLD_RESTORE
         sm      (GSU_RESIDENT_WORLD_COMMAND), R0
         stop

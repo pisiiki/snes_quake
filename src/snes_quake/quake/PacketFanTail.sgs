@@ -5,8 +5,8 @@ PacketFanFirst:
         sm      (PACKET_FAN_X0), R6
         sm      (PACKET_FAN_Y0), R7
         move    R13, R5
-        bra     PacketFanNext
-        nop
+        bra     PacketFanNextDecDone
+        dec     R12
 PacketFanSecond:
 PacketFanAdvancePrevious:
         ; R13 bits: 0=v0 valid, 1=prev valid, 2=any v>=1 valid (R13==7 iff v0 & prev).
@@ -21,6 +21,7 @@ PacketFanAdvancePrevious:
         or      #6
 PacketFanNext:
         dec     R12
+PacketFanNextDecDone:
         beq     PacketFaceOffscreen
         inc     R8
         ; Seen vertices leave ROMB/R14 on the index stream; stay on it unless

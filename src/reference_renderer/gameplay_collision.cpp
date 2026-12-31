@@ -47,37 +47,52 @@ std::int64_t GameplaySession::Impl::plane_distance(GameWord ref, const GamePoint
     }
     if (basic() && (ref & 4))
     {
-        const bool terminal = constant("QC_TERMINAL_EPISODE_EXIT");
-        if (constant("QC_E1M3_GOLD_KEY") || terminal)
+        // Axial planes carry a one-based mover index. Bevels need both
+        // normal components, so their owner comes from the plane table.
+        auto index = std::size_t(game_u16(data, pos)) - 1;
+        std::int64_t coefficient = 1;
+        if (tag < 3)
         {
-            auto mover = std::int64_t(game_u16(data, pos)) - 1;
-            std::int64_t coefficient = 1;
-            if (tag < 3)
+            const auto count = constant(prefix + "_MOVING_BEVEL_COUNT");
+            int i = 0;
+            for (; i < count; ++i)
             {
-                const auto count = constant(prefix + "_MOVING_BEVEL_COUNT");
-                for (int i = 0; i < count; ++i)
+                const auto plane = prefix + "_MOVING_BEVEL_" + std::to_string(i);
+                if (std::size_t(constant(plane + "_OFFSET")) == offset)
                 {
-                    const auto plane = prefix + "_MOVING_BEVEL_" + std::to_string(i);
-                    if (std::size_t(constant(plane + "_OFFSET")) == offset)
-                    {
-                        mover = constant(plane + "_MOVER");
-                        coefficient = constant(plane + "_COEFFICIENT");
-                        break;
-                    }
+                    index = std::size_t(constant(plane + "_MOVER"));
+                    coefficient = constant(plane + "_COEFFICIENT");
+                    break;
                 }
             }
-            const auto index = std::size_t(mover);
-            const auto& row = metadata().at("stockExitMachinery").at("movers").at(index);
-            const auto delta = terminal && !row.contains("centerTouch") ?
-                row.at("positionsQ4").at(exit_poses.at(index)).get<int>() : exit_offsets_q4.at(index);
+            if (i == count)
+                throw std::runtime_error("moving bevel has no translation selector");
+        }
+        // E1M3 trains own an X lane after the primary Z offsets. Both lanes
+        // refer to the same mover descriptor, but use independent translations.
+        const auto& movers = metadata().at("stockExitMachinery").at("movers");
+        const bool secondary = constant("QC_E1M3_GOLD_KEY") && index >= movers.size();
+        std::size_t owner = secondary ? index - movers.size() : index;
+        if (constant("QC_E1M2_MOTION") && index >= movers.size())
+        {
+            for (owner = 0; owner < movers.size(); ++owner)
+            {
+                const auto first = movers[owner].value("extraOffset", 0u);
+                if (first && index >= first && index < first + movers[owner].at("extraAxes").size())
+                    break;
+            }
+        }
+        const auto& row = movers.at(owner);
+        if (secondary && !row.contains("secondTrajectoryQ4"))
+            throw std::runtime_error("moving plane has no secondary trajectory");
+        if (constant("QC_E1M2_MOTION") || constant("QC_E1M3_GOLD_KEY") ||
+            (constant("QC_TERMINAL_EPISODE_EXIT") && row.contains("centerTouch")))
+        {
+            const auto delta = exit_offsets_q4.at(index);
             distance += coefficient * (shot ? game_asr(delta, 1) : delta);
         }
         else
-        {
-            const auto mover = game_u16(data, pos) - 1;
-            const auto& row = metadata().at("stockExitMachinery").at("movers").at(mover);
-            distance += row.at(shot ? "positionsQ3" : "positionsQ4").at(exit_poses.at(mover)).get<int>();
-        }
+            distance += coefficient * row.at(shot ? "positionsQ3" : "positionsQ4").at(exit_poses.at(index)).get<int>();
     }
     if (!basic() && (ref & 6) == 6)
     {
@@ -427,8 +442,7 @@ void GameplaySession::Impl::finish_landing()
         return;
     if (landing == LandingCue::hard)
     {
-        field(512, "HEALTH") = gw(gs(player("HEALTH")) - environmental_damage(5));
-        damage_flash = 4;
+        apply_environmental_damage(5);
     }
     ++sounds;
     play_sound(landing == LandingCue::water ? "player/h2ojump.wav" :
@@ -498,15 +512,18 @@ GamePoint GameplaySession::Impl::walk_horizontal(GamePoint wish, bool& can_step,
     if (hit.plane != 0xffff && (hit.plane & 0x1ff8) >= constant("WALK_BUTTON_PLANE") &&
         (hit.plane & 0x1ff8) < constant("WALK_BUTTON_PLANE_END"))
         walk.button_contact = 1;
-    const auto plane = hit.plane & 0x1ff8;
-    const bool step_face = constant("QC_E1M1_PLATFORM_FIRST")
-        ? plane < constant("WALK_BUTTON_PLANE") || plane >= constant("WALK_EXIT_PLANE_FIRST")
-        : plane < constant("WALK_DOOR_PLANE");
-    if (hit.plane != 0xffff && step_face && hit.normal[2] >= -11469 && hit.normal[2] < 11469)
-    {
-        can_step = true;
-        step_plane = hit.plane;
-    }
+    const auto remember_step_face = [&](const GameplayTrace& obstacle) {
+        const auto plane = obstacle.plane & 0x1ff8;
+        const bool step_face = constant("QC_E1M1_PLATFORM_FIRST")
+            ? plane < constant("WALK_BUTTON_PLANE") || plane >= constant("WALK_EXIT_PLANE_FIRST")
+            : plane < constant("WALK_DOOR_PLANE");
+        if (obstacle.plane != 0xffff && step_face && obstacle.normal[2] >= -11469 && obstacle.normal[2] < 11469)
+        {
+            can_step = true;
+            step_plane = obstacle.plane;
+        }
+    };
+    remember_step_face(hit);
     GamePoint residual{};
     std::int64_t dot = 0;
     for (unsigned i = 0; i < 3; ++i)
@@ -527,10 +544,16 @@ GamePoint GameplaySession::Impl::walk_horizontal(GamePoint wish, bool& can_step,
     if (nonzero)
     {
         ++walk.slides;
+        const bool sliding_up_floor = hit.normal[2] >= 11469 && constant("QC_E1M2_MOTION");
         hit = trace(walk.from, add_point(walk.from, residual));
         walk.from = hit.result;
         if (hit.hit)
+        {
             velocity = clip_walk_velocity(velocity, hit);
+            // The ramp into the castle's lowered door can hide the sill on the first sweep.
+            if (sliding_up_floor)
+                remember_step_face(hit);
+        }
         if (hit.hit && hit.plane != 0xffff && (hit.plane & 0x1ff8) >= constant("WALK_BUTTON_PLANE") &&
             (hit.plane & 0x1ff8) < constant("WALK_BUTTON_PLANE_END"))
             walk.button_contact = 1;
@@ -557,8 +580,7 @@ void GameplaySession::Impl::liquid_effects()
     if (liquid_type == -4 && !player("RADSUIT_FINISHED") && slime_damage_next < clock)
     {
         slime_damage_next = gw(clock + 64);
-        field(512, "HEALTH") = gw(gs(player("HEALTH")) - environmental_damage(4 * water_level));
-        damage_flash = 4;
+        apply_environmental_damage(4 * water_level);
     }
     if (in_water != (water_level > 0))
     {
@@ -598,8 +620,7 @@ void GameplaySession::Impl::walk_breath_tick(bool submerged, int vblanks)
     drown_damage = std::max(drown_damage, 2) + 2;
     if (drown_damage > 15)
         drown_damage = 10;
-    field(512, "HEALTH") = gw(gs(player("HEALTH")) - environmental_damage(drown_damage));
-    damage_flash = 4;
+    apply_environmental_damage(drown_damage);
 }
 
 // SV_WaterMove normalizes the three-axis wish, applies friction to the full

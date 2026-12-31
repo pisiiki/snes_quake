@@ -14,7 +14,7 @@ from tempfile import TemporaryDirectory
 from snes_tooling.quake.quake_capture_cache import CaptureCache, code_identity
 from snes_tooling.quake.quake_footing_band import _ceil
 from snes_tooling.quake.quake_playable_footing import _plane_bounds
-from snes_tooling.quake.quake_playable_relocation import integer_definitions
+from snes_tooling.quake.quake_include_scalars import integer_definitions
 from snes_tooling.quake.quake_playable_walk_hull import (
     derive_inline_walk_hull, inline_e1m1_moving_ranks, order_e1m1_walk_axes,
 )

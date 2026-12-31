@@ -1,4 +1,5 @@
 #include "external_models.hpp"
+#include "frame_textures.hpp"
 #include "world.hpp"
 #include "turbulence.hpp"
 #include "geometry.hpp"
@@ -309,7 +310,8 @@ ExactTextureSample sample_external_bsp_texture(
         s,
         t,
         texture.turbulent,
-        texture.turbulent ? sample_source_turbulent_texture(texture, s, t, server_time) : index
+        texture.turbulent ? sample_source_turbulent_texture(texture, s, t, server_time) : index,
+        static_cast<std::size_t>(texture_id)
     };
 }
 
@@ -361,7 +363,9 @@ void write_external_bsp_source_pixel(
 {
     const auto pixel = logical_pixel_index(x, y);
     const auto& world = *model.world;
-    const auto sample = sample_external_bsp_texture(model, face, local_ray, entity.frame, server_time);
+    auto sample = sample_external_bsp_texture(model, face, local_ray, entity.frame, server_time);
+    if (auto* capture = FrameTextureCapture::active)
+        capture->source(pixel, world.textures.at(sample.texture_id), 0, sample, server_time, entity.model_slot + 1U);
     const auto& color = world.colors.at(face);
     frame.faces[pixel] = face;
     frame.entities[pixel] = entity.entity;

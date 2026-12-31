@@ -18,7 +18,7 @@ StageAliasVisibilityArchive:
         cmp     #BSP_TECHNIQUE_TEXTURED_LIGHTMAP
         bne     @Live
         lda     render_camera+10
-        bit     #(BSP_OVERLAY_FLY_STATICS << 8)
+        bit     #(BSP_OVERLAY_STATIC_BRUSHES << 8)
         bne     @Live
         ; Brush visual states are interned, not source-pose numbers.
         and     #((BSP_OVERLAY_DYNAMIC_BRUSHES | BSP_OVERLAY_EXTERNAL_BSP) << 8)

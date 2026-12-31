@@ -107,8 +107,7 @@ void GameplaySession::Impl::start_lava_effects(int elapsed_units)
             // Strictly past 0.2 seconds means at least 13 elapsed Q6 units.
             start_lava_wait = player("RADSUIT_FINISHED") > clock ? 64 : 12;
             ++start_lava_damage_events;
-            field(kPlayer, "HEALTH") = gw(gs(player("HEALTH")) - environmental_damage(10 * start_lava_level));
-            damage_flash = 4;
+            apply_environmental_damage(10 * start_lava_level);
         }
     }
     if (start_lava_wet != (start_lava_level != 0))
@@ -149,8 +148,7 @@ void GameplaySession::Impl::start_fireball_step()
         if (global("TRACE_ENT") == kPlayer)
         {
             ++start_fireball_player_hits;
-            field(kPlayer, "HEALTH") = gw(gs(player("HEALTH")) - environmental_damage(20));
-            damage_flash = 4;
+            apply_environmental_damage(20);
         }
         else if (hit.fraction < 4096)
             ++start_fireball_world_hits;

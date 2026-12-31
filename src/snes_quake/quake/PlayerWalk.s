@@ -42,6 +42,84 @@ w_swim_angles = .loword(walk_swim_angles)
         .popseg
 .endif
 
+.if .defined(PLAYABLE_E1M2_WALK_FLOOR_BYTES) || .defined(PLAYABLE_E1M1_WALK_FLOOR_BYTES)
+.pushseg
+.ifdef PLAYABLE_E1M1_WALK_FLOOR_BYTES
+.segment "BSP_CPU_FOOTING_LOOKUP"
+.else
+.segment "BSP_CPU_WALK_RUN"
+.endif
+; The linked rows also certify the player skin, gravity probe and all
+; moving geometry. The horizontal segment must fit in a single row.
+WalkPlayerFloorStep:
+        .assert QC_INPUT_VBLANKS = 3 && WALK_GRAVITY = 57, error, "Player floor probe assumes a 21 Q4 drop"
+.ifdef PLAYABLE_E1M1_WALK_FLOOR_BYTES
+        .assert WALK_BUTTON_PLANE = $1498, error, "Recheck the player floor button cutoff"
+        .assert .defined(WALK_EXPLOBOX_ROOT) && .defined(PLAYABLE_E1M1_WALK_RESUME_BYTES), error, "E1M1 prefix and cache proof required"
+        .assert WalkPlayerFloorBox >= QuakeCEdicts+E1M1_FLOOR_BOX, lderror, "Floor memo index would wrap"
+.else
+        .assert WALK_BUTTON_PLANE = 8192, error, "Static floor could trigger a button"
+        .assert !.defined(WALK_EXPLOBOX_ROOT), error, "Player floor proof lacks the explobox prefix"
+        .assert WalkPlayerFloorBox >= QuakeCEdicts+E1M2_FLOOR_BOX, lderror, "Floor memo index would wrap"
+.endif
+        .assert ^WalkPlayerFloorBox = ^QuakeCEdicts, lderror, "Floor memo must share the edict bank"
+        RW_assume a16i16
+        stz     a:w_support_valid
+        lda     a:w_grounded
+        cmp     #1
+        bne     @Miss
+        lda     a:w_velocity_z
+        ora     a:w_landing_velocity
+        ora     a:w_run_swimming
+        ora     a:w_wish+4
+        bne     @Miss
+        lda     a:w_from+4
+        and     #15
+        cmp     #3
+        bcs     @Miss
+        lda     a:w_from+4
+        and     #$fff0
+        sta     a:gr_move_base+4
+        .repeat 2, axis
+        lda     a:w_from+2*axis
+        sta     a:gr_move_base+2*axis
+        clc
+        adc     a:w_wish+2*axis
+        bvs     @Miss
+        sta     a:gr_move_target+2*axis
+        .endrepeat
+        ; Redirect both cached-row accesses to private RAM. On a hit the
+        ; lookup has already yielded and charged one floor impact.
+.ifdef PLAYABLE_E1M1_WALK_FLOOR_BYTES
+        ldy     #.loword(WalkPlayerFloorBox - QuakeCEdicts - E1M1_FLOOR_BOX)
+        jsl     E1M1WalkFloorForY
+        bcc     @Miss
+        ; Even without a trace, consume pending mover invalidation.
+        .include "quake/TraceResultCacheCheck.i"
+.else
+        ldy     #.loword(WalkPlayerFloorBox - QuakeCEdicts - E1M2_FLOOR_BOX)
+        jsl     E1M2WalkFloorForY
+        bcc     @Miss
+.endif
+        ; Skin cancels the vertical displacement. Preserve the actual Z
+        ; and publish the unchanged slide velocity of an unobstructed walk.
+        .assert w_velocity_y = w_velocity_x+2, error, "Velocity axes must be contiguous"
+        .repeat 2, axis
+        lda     a:gr_move_target+2*axis
+        sta     a:w_from+2*axis
+        lda     a:w_wish+2*axis
+        sta     a:w_run_slide+2*axis
+        sta     a:w_velocity_x+2*axis
+        .endrepeat
+        stz     a:w_can_step
+        sec
+        rtl
+@Miss:
+        clc
+        rtl
+.popseg
+.endif
+
 WalkService:
         lda     f:walk_pending_yaw_valid
         bne     @Idle
@@ -92,7 +170,12 @@ WalkSimulationBegin:
         jsr     WalkStationary
         bra     @Publish
 @Move:
+.if .defined(PLAYABLE_E1M2_WALK_FLOOR_BYTES) || .defined(PLAYABLE_E1M1_WALK_FLOOR_BYTES)
+        jsl     WalkPlayerFloorStep
+        bcs     @Publish
+.else
         stz     a:w_support_valid
+.endif
         jsr     WalkGravity
 @Horizontal:
         ldx     #4
@@ -114,16 +197,15 @@ WalkSimulationBegin:
         beq     @Publish
         ; Retry a rejected stair route on the same wall at half cadence.
         ; A new face still gets an immediate attempt.
-        lda     a:w_step_plane
-        cmp     a:w_failed_step_plane
+        ldx     a:w_step_plane
+        cpx     a:w_failed_step_plane
         bne     @TryStep
         lda     a:w_ticks
         dec
         cmp     a:w_failed_step_tick
         beq     @Publish
 @TryStep:
-        lda     a:w_step_plane
-        sta     a:w_failed_step_plane
+        stx     a:w_failed_step_plane
         lda     a:w_ticks
         sta     a:w_failed_step_tick
         jsr     WalkTryStep
@@ -945,6 +1027,11 @@ WalkBuildRunWish:
         sta     a:w_wish+2
 @Done:
         rtl
+.ifdef PLAYABLE_E1M2_SHOT_RESUME
+        ; Both loads use long addressing. Keep the two 32-byte tables beside
+        ; the E1M2 footing data to leave room for the shot probes in WALK_RUN.
+.segment "BSP_CPU_FOOTING_LOOKUP"
+.endif
 WalkRunAngles:
         .word $0200, $0080, $0100, $00C6, $0000, $003A, $0200, $0080
         .word $0180, $0200, $013A, $0100, $01C6, $0000, $0180, $0200
@@ -955,6 +1042,31 @@ WalkAngles:
 .popseg
 .include "quake/PlayerRun.s"
 .endif
+
+.macro WALK_MARK_STEP_FACE reject
+        and     #WALK_PLANE_OFFSET
+.ifdef QC_E1M1_PLATFORM_FIRST
+        ; E1M1's powered lift and exit brushes can have stair-height lips,
+        ; including fixed side planes on vertically translated decks.
+        cmp     #WALK_BUTTON_PLANE
+        bcc     :+
+        cmp     #WALK_EXIT_PLANE_FIRST
+        bcc     reject
+:
+.else
+        cmp     #WALK_DOOR_PLANE
+        bcs     reject
+.endif
+        lda     a:w_normal+4
+        clc
+        adc     #WALK_FLOOR_Z
+        cmp     #2*WALK_FLOOR_Z
+        bcs     reject
+        lda     a:w_enter
+        sta     a:w_step_plane
+        lda     #1
+        sta     a:w_can_step
+.endmacro
 
 WalkHorizontal:
 .ifdef QC_QUEUED_INPUT
@@ -980,28 +1092,7 @@ WalkHorizontal:
         cmp     #WALK_NO_PLANE
         bne     :+
         jmp     WalkApplyResult
-:       and     #WALK_PLANE_OFFSET
-.ifdef QC_E1M1_PLATFORM_FIRST
-        ; E1M1's powered lift and exit brushes can have stair-height lips,
-        ; including fixed side planes on vertically translated decks.
-        cmp     #WALK_BUTTON_PLANE
-        bcc     @StepFace
-        cmp     #WALK_EXIT_PLANE_FIRST
-        bcc     @Remaining
-@StepFace:
-.else
-        cmp     #WALK_DOOR_PLANE
-        bcs     @Remaining
-.endif
-        lda     a:w_normal+4
-        clc
-        adc     #WALK_FLOOR_Z
-        cmp     #2*WALK_FLOOR_Z
-        bcs     @Remaining
-        lda     a:w_enter
-        sta     a:w_step_plane
-        lda     #1
-        sta     a:w_can_step
+:       WALK_MARK_STEP_FACE @Remaining
 @Remaining:
         ldx     #4
 @Residual:
@@ -1042,7 +1133,13 @@ WalkHorizontal:
         dey
         bpl     @Dot
         lda     a:w_dot_high
+.ifdef QC_E1M2_MOTION
+        bmi     :+
+        rts
+:
+.else
         bpl     @Done
+.endif
         sta     z:w_mul_high
         lda     a:w_dot
         sta     z:w_mul_low
@@ -1069,14 +1166,33 @@ WalkHorizontal:
         ora     a:w_delta+4
         beq     @Done
         inc     a:w_slides
+.ifdef QC_E1M2_MOTION
+        lda     a:w_normal+4
+        pha
+.endif
         jsr     WalkBuildTo
         jsr     WalkTrace
-        bcc     :+
+.ifdef QC_E1M2_MOTION
+        pla                             ; First hit's vertical normal. Keep trace carry.
+        bcc     @SlideResult
+        bmi     @SlideContact
+        cmp     #WALK_FLOOR_Z
+        bcc     @SlideContact
+        ; The sloped floor can make the lowered door sill the second hit.
+        lda     a:w_enter
+        cmp     #WALK_NO_PLANE
+        beq     @SlideContact
+        WALK_MARK_STEP_FACE @SlideContact
+@SlideContact:
+.else
+        bcc     @SlideResult
+.endif
 .ifdef QC_QUEUED_INPUT
         jsr     WalkRunClipSlide
 .endif
         jsr     WalkRememberContact
-:       jmp     WalkApplyResult
+@SlideResult:
+        jmp     WalkApplyResult
 @Done:
         rts
 

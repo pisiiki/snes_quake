@@ -358,6 +358,7 @@ struct ReferenceFrame
     std::vector<std::uint8_t> indices;
     std::vector<std::uint8_t> material_indices;
     std::vector<std::uint8_t> texture_indices;
+    std::vector<std::int8_t> displayed_mips; // Winning BSP mip for sky composition, -1 for flat.
     std::vector<std::uint8_t> turbulent_pixels;
     std::vector<std::uint8_t> turbulent_texture_indices;
     std::vector<std::uint8_t> turbulent_lightmap_texture_indices;
@@ -408,12 +409,14 @@ struct ExactTextureSample
     double t{};
     bool turbulent{};
     std::uint8_t turbulent_index{};
+    std::size_t texture_id{};
 };
 
 double projection_plane_distance(double ray_depth);
 
-ExactTextureSample
-sample_exact_texture(const SourceWorld& world, std::uint16_t face, const Ray& ray, double surface_time = 0.0);
+ExactTextureSample sample_exact_texture(
+    const SourceWorld& world, std::uint16_t face, const Ray& ray, double surface_time = 0.0, unsigned mip_level = 0
+);
 
 std::uint8_t
 sample_bsp_lightmap_level(const FaceLightmap& lightmap, std::span<const std::uint8_t> lighting, double s, double t);
@@ -434,7 +437,8 @@ void shade_exact_texture_frame(
     ReferenceFrame& frame,
     const SourceWorld& world,
     const ViewTransform& view,
-    double surface_time = 0.0
+    double surface_time = 0.0,
+    bool mipmaps = false
 );
 
 std::vector<Camera> load_demo_track(const fs::path& path);
@@ -531,6 +535,7 @@ struct RenderMode
     Lighting lighting{Lighting::LightMap};
     Lighting liquid_lighting{Lighting::LightMap};
     LiquidTurbulence liquid_turbulence{LiquidTurbulence::None};
+    bool mipmaps{};
 
     auto operator<=>(const RenderMode&) const = default;
 };
@@ -578,7 +583,8 @@ ReferenceFrame render_source_reference(
     const Bvh& bvh,
     const Camera& camera,
     bool flat,
-    double surface_time = 0.0
+    double surface_time = 0.0,
+    bool mipmaps = false
 );
 
 ReferenceFrame render_source_reference(
@@ -586,7 +592,8 @@ ReferenceFrame render_source_reference(
     const Bvh& bvh,
     const SourceCamera& camera,
     bool flat,
-    double surface_time = 0.0
+    double surface_time = 0.0,
+    bool mipmaps = false
 );
 
 struct ViewVertex

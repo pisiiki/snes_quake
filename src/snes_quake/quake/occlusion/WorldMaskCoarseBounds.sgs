@@ -1,0 +1,294 @@
+; An unclipped polygon can use the selector's existing integer projections
+; for a conservative rejection before repeating its exact Q7 projection.
+; Proven outward margins cover reciprocal/depth quantization: 16 pixels
+; below depth 128, then 8 below 256, 5 below 512, and 4 through depth 16375.
+; Clipped or farther vertices always use the exact path.
+WorldMaskCoarseBounds:
+.if .defined(PLAYABLE_WORLD_SCREEN_CACHE) && (BSP_RENDER_SCALE = 3)
+        ; Exact unclipped Q7 bounds directly from bank-$70 GSU_WORLD_SCREEN_CACHE
+        ; (zero 4..16px reciprocal margin bloat, eliminating false-positive overlaps).
+        move    R8, R10                 ; Original bounds pointer survives both leaf calls.
+        jal     WorldLoadFaceIndices
+        move    R9, R10
+        iwt     R3, #32767
+        iwt     R4, #-32768
+        move    R5, R3
+        move    R6, R4
+        iwt     R7, #GSU_WORLD_SCREEN_CACHE_OFFSET
+        iwt     R13, #WorldCoarseVertex
+        bra     WorldCoarseVertex
+        nop
+WorldCoarseUnknown:
+        GSU_ABSOLUTE_GOTO WorldBoundsBuildDepthFallback
+WorldCoarseVertex:
+        movew   R0, (R9)
+        inc     R9
+        add     R0
+        add     R0
+        to      R10
+        add     R7
+        sub     R0
+        ramb                            ; bank $70
+        movew   R1, (R10)               ; screen_x_Q7
+        inc     R10
+        inc     R10
+        movew   R2, (R10)               ; screen_y_Q7
+        inc     R0
+        ramb                            ; bank $71
+        from    R1
+        add     R1
+        bvs     WorldCoarseUnknown
+        inc     R9
+        from    R1
+        cmp     R3
+        MASK_SIGNED_BRANCH $06, WorldCoarseMinX
+        nop
+        move    R3, R1
+WorldCoarseMinX:
+        from    R1
+        cmp     R4
+        MASK_SIGNED_BRANCH $07, WorldCoarseMaxX
+        nop
+        move    R4, R1
+WorldCoarseMaxX:
+        from    R2
+        cmp     R5
+        MASK_SIGNED_BRANCH $06, WorldCoarseMinY
+        nop
+        move    R5, R2
+WorldCoarseMinY:
+        from    R2
+        cmp     R6
+        MASK_SIGNED_BRANCH $07, WorldCoarseMaxY
+        nop
+        move    R6, R2
+WorldCoarseMaxY:
+        loop
+        nop
+        ; Convert exact Q7 extrema to pixel bounds matching WorldMaskRasterize.
+        ; The overflow test above bounds X to [-16384,16383]. Double
+        ; for Q7 to byte conversion, including the outward +1 at max.
+        from    R3
+        add     R3
+        bpl     :+
+        hib
+        sub     R0
+:       move    R3, R0
+        ibt     R1, #BSP_VIEW_WIDTH
+        cmp     R1
+        bcs     WorldCoarseEmpty
+        nop
+        ibt     R1, #$80                ; Sign-extends to -128.
+        from    R4
+        sub     R1
+        bmi     WorldCoarseEmpty
+        add     R0
+        to      R4
+        hib
+        ibt     R0, #BSP_VIEW_WIDTH-1
+        cmp     R4
+        bcs     @MaxXReady
+        nop
+        move    R4, R0
+@MaxXReady:
+        jal     WorldClampYX3
+        moves   R0, R0
+        beq     WorldCoarseEmpty
+        nop
+        moveb   (R8), R3
+        inc     R8
+        moveb   (R8), R4
+        inc     R8
+        moveb   (R8), R5
+        inc     R8
+        moveb   (R8), R6
+        GSU_ABSOLUTE_GOTO WorldMaskScanReload
+WorldCoarseEmpty:
+        iwt     R0, #$00FF
+        movew   (R8), R0
+        GSU_ABSOLUTE_GOTO WorldMaskScanReload
+WorldCoarseCacheEnd:
+        .assert .loword(WorldCoarseCacheEnd) <= (.loword(WorldMaskScan) & $FFF0) + GSU_CACHE_BYTES, lderror, "X3 coarse bounds left scan cache"
+WorldBoundsBuildDepthFallback:
+        jal     WorldLoadFaceIndices
+        iwt     R8, #TEXTURE_VIEW_A
+        ibt     R11, #15
+        sm      (CONVEX_OUTPUT_COUNT), R12
+        ibt     R6, #6
+        move    R7, #0
+        iwt     R5, #PACKET_VIEW_CACHE
+        iwt     R13, #WorldDepthVertexX3
+        cache
+WorldDepthVertexX3:
+        ldw     (R10)
+        inc     R10
+        add     R0
+        add     R0
+        add     R0
+        to      R4
+        add     R5
+        ldw     (R4)
+        inc     R4
+        inc     R4
+        movew   R1, (R4)
+        inc     R4
+        inc     R4
+        movew   R3, (R4)
+        inc     R4
+        inc     R4
+        movew   R2, (R4)
+        stw     (R8)
+        inc     R8
+        inc     R8
+        with    R7
+        or      R2
+        movew   (R8), R1
+        inc     R8
+        inc     R8
+        with    R11
+        and     R2
+        movew   (R8), R3
+        with    R8
+        add     R6
+        loop
+        inc     R10
+        sm      (TEXTURE_CLIP_OUTCODE), R7
+        sm      (TEXTURE_CLIP_AND_OUTCODE), R11
+WorldBoundsBuildDepthProject:
+        WORLD_MASK_PROJECT_RESUME
+.else
+        link    #3
+        bra     WorldLoadFaceIndices
+        nop
+        move    R9, R10
+        iwt     R3, #32767
+        iwt     R4, #-32768
+        move    R5, R3
+        move    R6, R4
+        move    R7, R3
+        iwt     R2, #16376
+        iwt     R11, #PACKET_VIEW_CACHE+6
+        iwt     R13, #WorldCoarseVertex
+WorldCoarseVertex:
+        movew   R8, (R9)
+        inc     R9
+        inc     R9
+        with    R8
+        add     R8                      ; 2*v
+        with    R8
+        add     R8                      ; 4*v
+        from    R8
+        add     R8                      ; 8*v
+        to      R10
+        add     R11                     ; PACKET_VIEW_CACHE + 6 + 8*v
+        movew   R0, (R10)
+        moves   R0, R0
+        bne     WorldCoarseUnknown
+        nop
+        dec     R10
+        dec     R10
+        movew   R0, (R10)
+        ibt     R1, #64
+        cmp     R1
+        bcc     WorldCoarseUnknown
+        nop
+        cmp     R2
+        bcs     WorldCoarseUnknown
+        nop
+        cmp     R7
+        bcs     WorldCoarseDepthReady
+        nop
+        move    R7, R0
+WorldCoarseDepthReady:
+        iwt     R10, #PROJECTED
+        with    R10
+        add     R8
+        movew   R0, (R10)
+        cmp     R3
+        MASK_SIGNED_BRANCH $06, WorldCoarseMinX
+        nop
+        move    R3, R0
+WorldCoarseMinX:
+        cmp     R4
+        MASK_SIGNED_BRANCH $07, WorldCoarseMaxX
+        nop
+        move    R4, R0
+WorldCoarseMaxX:
+        inc     R10
+        inc     R10
+        movew   R0, (R10)
+        cmp     R5
+        MASK_SIGNED_BRANCH $06, WorldCoarseMinY
+        nop
+        move    R5, R0
+WorldCoarseMinY:
+        cmp     R6
+        MASK_SIGNED_BRANCH $07, WorldCoarseMaxY
+        nop
+        move    R6, R0
+WorldCoarseMaxY:
+        loop
+        nop
+        bra     WorldCoarseStore
+        nop
+WorldCoarseUnknown:
+        GSU_ABSOLUTE_GOTO WorldBoundsBuildDepth
+
+.macro MASK_COARSE_CLAMP register, negative, limit
+  .if negative
+        move    R1, #0
+        with    R1
+        sub     R2
+  .else
+        move    R1, R2
+  .endif
+        with    register
+        add     R1
+        bpl     :+
+        nop
+        move    register, #0
+:
+        iwt     R1, #limit
+        with    register
+        cmp     R1
+        bcc     :+
+        nop
+        move    register, R1
+:
+.endmacro
+
+WorldCoarseStore:
+        move    R2, #4
+        iwt     R1, #512
+        with    R7
+        cmp     R1
+        bcs     WorldCoarsePaddingReady
+        nop
+        move    R2, #5
+        iwt     R1, #256
+        with    R7
+        cmp     R1
+        bcs     WorldCoarsePaddingReady
+        nop
+        move    R2, #8
+        iwt     R1, #128
+        with    R7
+        cmp     R1
+        bcs     WorldCoarsePaddingReady
+        nop
+        ibt     R2, #16
+WorldCoarsePaddingReady:
+        MASK_COARSE_CLAMP R3, 1, BSP_VIEW_WIDTH-1
+        MASK_COARSE_CLAMP R4, 0, BSP_VIEW_WIDTH-1
+        MASK_COARSE_CLAMP R5, 1, BSP_VIEW_HEIGHT-1
+        MASK_COARSE_CLAMP R6, 0, BSP_VIEW_HEIGHT-1
+        WORLD_BOUNDS_ADDRESS
+        moveb   (R10), R3
+        inc     R10
+        moveb   (R10), R4
+        inc     R10
+        moveb   (R10), R5
+        inc     R10
+        moveb   (R10), R6
+        GSU_ABSOLUTE_GOTO WorldMaskScanReload
+.endif

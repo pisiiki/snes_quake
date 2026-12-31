@@ -32,23 +32,87 @@
 next:
 .endmacro
 
+.ifdef PLAYABLE_PICKUP_CELLS
+.pushseg
+.segment "BSP_CPU_PICKUP_PALETTE"
+PickupCells:
+        .incbin "Data/PlayablePickupCells.bin"
+.assert * - PickupCells = 257, error, "Expected 16x16 pickup cells and one padding byte"
+.popseg
+.endif
+
 QuakeCShellTouch:
         lda     f:QC_INPUT_MENU_OPEN
         ora     f:QC_INPUT_RELEASE_GATE
         beq     :+
         rts
-:       .repeat QC_SHELL_COUNT, I
+:
+.ifdef PLAYABLE_PICKUP_CELLS
+        ; High nibbles of the same rebased Q4 eye used by each exact scan.
+        lda     a:w_from+2
+        xba
+        .repeat 4
+        lsr
+        .endrepeat
+        and     #15
+        pha
+        lda     a:w_from+1
+        and     #$f0
+        ora     1,s
+        tax
+        pla
+        lda     f:PickupCells,x
+        pha
+        lsr
+        bcs     :+
+        jmp     PickupAfterShells
+:
+.endif
+.ifdef QC_E1M2_NAIL_COUNT
+        lda     f:QuakeCShellMask
+        pha
+.endif
+        .repeat QC_SHELL_COUNT, I
         QC_SHELL_ITEM I
         .endrepeat
+.ifdef QC_E1M2_NAIL_COUNT
+        ; Some shell boxes occupy the upper visibility words, outside
+        ; the resident world's low-word key. Refresh even at a fixed eye.
+        pla
+        cmp     f:QuakeCShellMask
+        beq     :+
+        lda     f:control_revision
+        inc
+        sta     f:control_revision
+        lda     f:pickup_pixels_dirty
+        inc
+        sta     f:pickup_pixels_dirty
+:
+.endif
+.ifdef PLAYABLE_PICKUP_CELLS
+PickupAfterShells:
+.endif
 .ifdef QC_HEALTH_COUNT
 .ifdef QC_ARMOR_COUNT
         jsl     ArmorTouch
 .endif
-.ifdef QC_NAIL_COUNT
+.if .defined(QC_NAIL_COUNT) || .defined(QC_E1M2_NAIL_COUNT)
+.ifdef PLAYABLE_PICKUP_CELLS
+        lda     1,s
+        bit     #4
+        beq     :+
+.endif
         jsl     NailPickupTouch
-        jsl     SuperShotgunTouch
+:       jsl     SuperShotgunTouch
+.endif
+.ifdef PLAYABLE_PICKUP_CELLS
+        pla
+        lsr
+        lsr
+        bcc     :+
 .endif
         jsl     QuakeCHealthTouch
+:
 .ifdef QC_POWERUP_COUNT
         jsl     PowerupTouch
 .endif

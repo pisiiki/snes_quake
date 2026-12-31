@@ -13,6 +13,16 @@ WEAPON_CODE_ROM_BANK = ^WeaponBlitX2 & $7F
 SelectRenderWeapon:
         RW_assume a16i16
         stz     render_weapon_frame
+.ifdef QC_INTERMISSION_COUNT
+        lda     f:intermission_phase
+        cmp     #2
+        bne     :+
+.ifdef PANEL_CHR_SEEK
+        sta     staging_death_view     ; Suppress next-selector overlap for the lower pass.
+.endif
+        jmp     @Done
+:
+.endif
 .ifdef PLAYABLE_MAP_ID
         lda     f:ShotgunPlayer+QC_FIELD_HEALTH
         beq     @HiddenByDeath
@@ -21,17 +31,12 @@ SelectRenderWeapon:
         jmp     SelectRenderWeaponComplete
 :
 .endif
-.ifdef QC_INTERMISSION_COUNT
-        lda     f:intermission_phase
-        cmp     #2
-        bne     :+
-        jmp     @Done
-:
-.endif
+.if RENDERER_TELEMETRY
         lda     render_coverage_mode
         beq     :+
         jmp     @Done
 :
+.endif
         lda     render_camera+10
         and     #$00FF
         cmp     #2
@@ -41,19 +46,6 @@ SelectRenderWeapon:
         bne     :+
         rts
 :
-        ldx     render_demo_pose
-        cpx     #$FFFF
-        beq     @Fly
-        cpx     #BSP_WEAPON_POSE_COUNT
-        bcc     :+
-        rts
-:
-        txa
-        asl
-        tax
-        lda     f:QuakeBSPWeaponPoses,x
-        bra     @Selected
-@Fly:
 .if BSP_QUAKEC_GAMEPLAY
 .ifdef QC_QUEUED_INPUT
   .ifdef PLAYABLE_WEAPON_OBJ
@@ -106,23 +98,12 @@ SelectRenderWeapon:
         tax
         lda     f:QuakeBSPWeaponLiveFrames,x
         and     #$00FF
-        bra     @Selected
 .else
         rts
 .endif
-        lda     weapon_idle_frame
-        bne     @Selected
-        lda     f:QuakeBSPWeaponPoses
-        and     #$00FF
-        tax
-        lda     f:QuakeBSPWeaponIdleFrames,x
-        and     #$00FF
 @Selected:
 .ifdef QC_SSG_SOUND
         pha
-        lda     render_demo_pose
-        cmp     #$ffff
-        bne     :+
         lda     f:axe_selected
         bne     :+
         lda     f:ShotgunPlayer+QC_FIELD_WEAPON
@@ -137,9 +118,6 @@ SelectRenderWeapon:
 .endif
         sta     render_weapon_frame
 .if .defined(PLAYABLE_MAP_ID) && .defined(QC_QUEUED_INPUT) && BSP_PLAYER_WALK
-        lda     render_demo_pose
-        inc
-        bne     @Done
         jsl     LiveWeaponBob
         ora     render_weapon_frame
         sta     render_weapon_frame
@@ -366,17 +344,22 @@ SelectUploadWeaponPalette:
         tax
         lda     slot_weapon_frame,x
         and     #$00FF
+.ifdef PLAYABLE_WEAPON_OBJ
+        tax
+        lda     f:QuakeBSPWeaponFlash,x
+        and     #$00FF
+.else
         asl
         asl
         asl
         tax
         lda     f:QuakeBSPWeaponDescriptors+4,x
+.endif
         asl
         sta     upload_palette_mode
         rts
 
 .segment "LORAM"
-weapon_idle_frame:      .res 2
 .ifndef PLAYABLE_WEAPON_OBJ
 weapon_undo_count:      .res 2
 .endif

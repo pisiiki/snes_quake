@@ -58,6 +58,10 @@ T4MixedSamplerResident:
         sm      (TEXTURE_SAMPLE_ROUTINE), R1
         iwt     R1, #T4MixedResidentInteriorSpanLoop
         sm      (TEXTURE_ERR_T), R1
+.if .defined(PLAYABLE_MAP_ID) && (.defined(QUAKE_MSU_WORLD_KEEP) || .defined(PLAYABLE_SIGNED_LIGHTMAP_INTERPOLATION)) && ((BSP_RENDER_SCALE = 2) || (BSP_RENDER_SCALE = 3))
+        iwt     R1, #T4MixedResidentBilinearSpanLoop
+        sm      (TEXTURE_STEP_T), R1
+.endif
         GSU_ABSOLUTE_GOTO T4SelectSampleRoutineDoneROM
 T4MixedSamplerUnchanged:
         move    R0, #1
@@ -214,16 +218,14 @@ T4MixedSamplerTemplate:
 T4MixedTemplateTNegative:
         moves   R6, R6
         bpl     T4MixedTemplateTHigh
-        nop
-T4MixedTemplateTAdd:
         with    R6
+T4MixedTemplateTAdd:
         add     R1
         bmi     T4MixedTemplateTAdd
-        nop
+        with    R6
 T4MixedTemplateTHigh:
-        move    R0, R6
+        to      R0
 T4MixedTemplateTSubtract:
-        with    R0
         sub     R1
         bmi     T4MixedTemplateTDone
         nop
@@ -250,11 +252,21 @@ T4MixedTemplateTDone:
         umult   R1
         add     R5
         lm      R4, (TEXTURE_ROM_ADDRESS)
+        to      R14                     ; gsu-lint: allow-r14-rom-buffer
         add     R4
-        GSU_SET_ROM_BUFFER_ADDRESS R0
         jmp     R11
         getb
-        .res 4, $01
+.if .defined(PLAYABLE_MAP_ID) && (.defined(QUAKE_MSU_WORLD_KEEP) || .defined(PLAYABLE_SIGNED_LIGHTMAP_INTERPOLATION)) && ((BSP_RENDER_SCALE = 2) || (BSP_RENDER_SCALE = 3))
+T4MixedResidentBilinearTail = T4TextureSampleMixedResident + (* - T4MixedSamplerTemplate)
+T4MixedTemplateBilinearTail:
+        move    R12, R0
+        iwt     R1, #$00F0
+        .byte   $05, .lobyte(LightmapSampleBlockBilinearCached - (T4MixedResidentBilinearTail + 7))
+        nop
+.assert LightmapSampleBlockBilinearCached >= (T4MixedResidentBilinearTail + 7) && (LightmapSampleBlockBilinearCached - (T4MixedResidentBilinearTail + 7)) <= 127, lderror, "Mixed bilinear tail branch out of range"
+.else
+        .res    8, $01
+.endif
 T4MixedTemplateInterior:
         move    R8, R5
         move    R9, R6
@@ -298,3 +310,5 @@ T4MaterialSamplerHelpersEnd:
 .assert * - T4RestorePower2SamplerThunk = 41, error, "Material sampler cold route changed"
 .assert * - GSU_SelectVisibility <= GSU_CODE_CAPACITY, lderror, "Material sampler route exceeds GSUCODE"
 .popseg
+.include "quake/t4/BrushCachedMixedSpan.sgs"
+.include "quake/t4/BrushStageRow.sgs"

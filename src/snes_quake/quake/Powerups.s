@@ -43,7 +43,9 @@ PowerupTouch:
         bpl     :++
 :       rtl
 :       PowerupPickup 0, QC_FIELD_SUPER_DAMAGE_FINISHED, quad_warn_next, quad_warning_pulses, 1
+.if QC_POWERUP_COUNT > 1
         PowerupPickup 1, QC_FIELD_RADSUIT_FINISHED, suit_warn_next, suit_warning_pulses, 4
+.endif
 @Done:  rtl
 
 ; A selects a regular health box (1 small, 2 large) or playable armor.
@@ -54,6 +56,10 @@ PowerupHealthSound:
         lda     f:$002002
         cmp     #$2d53                  ; MSU signature 'S-'.
         bne     @Fallback
+.ifdef QC_CASTLE_EMITTERS
+        jsl     CastleInterruptible
+        bcs     @Available
+.endif
 .if .defined(PLAYABLE_MAP_ID) && .defined(QC_ARMOR_COUNT)
         ldx     a:.loword(quad_msu_pending)
         bne     @Fallback
@@ -69,6 +75,7 @@ PowerupHealthSound:
         bit     #$50
         RW      a16
         bne     @Fallback
+@Available:
         pla
 .if .defined(PLAYABLE_MAP_ID) && .defined(QC_ARMOR_COUNT)
         cmp     #GAMEPLAY_PICKUP_ARMOR
@@ -231,7 +238,9 @@ PowerupTick:
 .endif
 .endif
         PowerupTimer QC_FIELD_SUPER_DAMAGE_FINISHED, quad_warn_next, quad_warning_pulses, QC_POWERUP_0_ITEM_HIGH, 2
+.if QC_POWERUP_COUNT > 1
         PowerupTimer QC_FIELD_RADSUIT_FINISHED, suit_warn_next, suit_warning_pulses, QC_POWERUP_1_ITEM_HIGH, 5
+.endif
         ; WaterMove sees the current time and the newly expired item.
         jml     WalkLiquidEffects
 
@@ -373,7 +382,7 @@ PowerupFaceUpload:
         rtl
 PowerupFaceSources:
         .repeat 3, I
-        .faraddr HUD_ATLAS+.ident(.sprintf("HUD_FACE_ROW_%d", I))-$9000
+        .faraddr HUD_DEFAULT_FACE_ICON+192*I
         .endrepeat
         .repeat 3, I
         .faraddr HUD_QUAD_FACE+192*I

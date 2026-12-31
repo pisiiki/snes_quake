@@ -1,5 +1,6 @@
 #include "gameplay_internal.hpp"
 #include "gameplay_start_torches.hpp"
+#include <bit>
 
 namespace quake_bsp_reference {
 namespace {
@@ -57,7 +58,9 @@ GameplayAssets load_gameplay_assets(const fs::path& path)
         if (relative.is_absolute() || relative.has_parent_path() || name.empty())
             throw std::runtime_error("invalid gameplay payload path");
         const auto expected = row.at("bytes").get<std::size_t>();
-        if (expected > 1024 * 1024)
+        // The castle pose extension can occupy at most 128 virtual MSU halfbanks.
+        const std::size_t limit = name == "QuakeBSPCastlePixels.bin" ? 128 * 32768 : 1024 * 1024;
+        if (expected > limit)
             throw std::runtime_error("gameplay payload exceeds bound");
         const auto checksum = row.at("sha256").get<std::string>();
         if (checksum.size() != 64)
@@ -126,12 +129,13 @@ GameplayInput gameplay_input_from_json(const Json& value)
     return result;
 }
 
-GameplaySession::GameplaySession(std::vector<GameplayAssets> maps, std::string map) :
+GameplaySession::GameplaySession(std::vector<GameplayAssets> maps, std::string map, bool reference_visuals) :
 impl_(std::make_unique<Impl>())
 {
     if (maps.empty())
         throw std::runtime_error("no gameplay asset maps");
     impl_->maps = std::move(maps);
+    impl_->reference_visuals = reference_visuals;
     impl_->reset(map, 1);
 }
 GameplaySession::~GameplaySession() = default;
@@ -155,12 +159,42 @@ void GameplaySession::reset(std::string_view map, std::uint8_t skill)
 }
 void GameplaySession::set_initial_pose(std::array<std::int16_t, 3> eye_q4, std::uint8_t yaw,
                                        std::int16_t pitch, std::optional<std::int16_t> health_q6,
-                                       std::optional<std::array<unsigned, 2>> armor, bool quad, std::optional<unsigned> shells)
+                                       std::optional<std::array<unsigned, 2>> armor, bool quad, std::optional<unsigned> shells,
+                                       std::optional<std::array<unsigned, 3>> weapons, const ActorOrigins& actors,
+                                       std::span<const InitialGrenade> grenades, std::optional<unsigned> rockets,
+                                       std::optional<std::uint16_t> discovered_secrets, bool spike_lamps)
 {
     if (impl_->video || impl_->services || impl_->qc_ticks || impl_->initial_pose_set)
         throw std::runtime_error("gameplay initial pose requires an unused reset state");
+    if (spike_lamps)
+    {
+        if (!impl_->constant("QC_TRAP_WAIT") || impl_->skill_active < 2)
+            throw std::runtime_error("initialSpikeLamps requires E1M2 Hard or Nightmare");
+        impl_->spike_lamps = 1;
+    }
+    if (discovered_secrets)
+    {
+        if (impl_->secrets.empty() || impl_->secrets.size() > 16 || (*discovered_secrets >> impl_->secrets.size()))
+            throw std::runtime_error("initialSecretMask includes unknown secret triggers");
+        impl_->secret_mask = *discovered_secrets;
+        impl_->found_secrets = gw(std::popcount(*discovered_secrets));
+    }
     if (pitch < -64 || pitch > 64)
         throw std::runtime_error("gameplay initial pitch is outside native bounds");
+    for (const auto& [slot, origin] : actors)
+    {
+        const auto actor = std::size_t(slot) * 512;
+        if (actor < std::size_t(impl_->constant("QC_GRUNT")) || actor >= std::size_t(impl_->constant("QC_GRUNT_DROP"))
+            || !impl_->field(actor, "MODEL") || gs(impl_->field(actor, "HEALTH")) <= 0)
+            throw std::runtime_error("initial fixture needs a live monster slot");
+        // Relink bounds without advancing AI or touching any patrol waypoints.
+        for (unsigned axis = 0; axis < 3; ++axis)
+        {
+            impl_->field(actor, "ORIGIN", axis) = gw(origin[axis]);
+            impl_->field(actor, "ABSMIN", axis) = gw(origin[axis] + impl_->field(actor, "MINS", axis) - 8);
+            impl_->field(actor, "ABSMAX", axis) = gw(origin[axis] + impl_->field(actor, "MAXS", axis) + 8);
+        }
+    }
     impl_->camera = eye_q4;
     impl_->yaw = yaw;
     impl_->pitch = gw(pitch);
@@ -170,6 +204,12 @@ void GameplaySession::set_initial_pose(std::array<std::int16_t, 3> eye_q4, std::
             throw std::runtime_error("initial shell count exceeds stock capacity");
         impl_->field(512, "AMMO_SHELLS") = gw(*shells * 64);
         impl_->field(512, "CURRENTAMMO") = gw(*shells * 64);
+    }
+    if (rockets)
+    {
+        if (*rockets > 100 || !impl_->constant("QC_FIELD_AMMO_ROCKETS"))
+            throw std::runtime_error("initial rockets require a supported stock count from zero to 100");
+        impl_->field(512, "AMMO_ROCKETS") = gw(*rockets * 64);
     }
     if (health_q6)
         impl_->field(512, "HEALTH") = gw(*health_q6);
@@ -184,6 +224,19 @@ void GameplaySession::set_initial_pose(std::array<std::int16_t, 3> eye_q4, std::
         auto& items = impl_->field(512, "ITEMS");
         items = gw((items & 0x1fff) | impl_->constant(kind ? "QC_ARMOR_1_BIT" : "QC_ARMOR_0_BIT"));
     }
+    if (weapons)
+    {
+        const auto [owned, selected, nails] = *weapons;
+        if ((!impl_->constant("QC_CAMPAIGN_ITEMS") && !impl_->constant("QC_NAIL_COUNT")) ||
+            !(owned & 1u) || owned > 7 || (selected != 1 && selected != 2 && selected != 4) ||
+            !(owned & selected) || nails > 200)
+            throw std::runtime_error("invalid stock weapon fixture");
+        auto& items = impl_->field(512, "ITEMS");
+        items = gw((items & ~0xf07u) | owned | (selected == 4 ? 0x200 : 0x100));
+        impl_->field(512, "AMMO_NAILS") = gw(nails * 64);
+        impl_->field(512, "WEAPON") = gw(selected * 64);
+        impl_->field(512, "CURRENTAMMO") = impl_->player(selected == 4 ? "AMMO_NAILS" : "AMMO_SHELLS");
+    }
     if (quad)
     {
         if (!impl_->constant("QC_POWERUP_COUNT"))
@@ -193,12 +246,37 @@ void GameplaySession::set_initial_pose(std::array<std::int16_t, 3> eye_q4, std::
         impl_->field(512, "SUPER_DAMAGE_FINISHED") =
             gw(impl_->clock + impl_->constant("QC_POWERUP_0_SECONDS") * 64);
     }
+    if (grenades.size() > impl_->nails.size())
+        throw std::runtime_error("initial grenade count exceeds projectile capacity");
+    for (std::size_t i = 0; i < grenades.size(); ++i)
+    {
+        const auto& g = grenades[i];
+        const auto actor = g.owner_slot * 512;
+        if (!impl_->constant("QC_OGRE_FIRST") || actor < impl_->constant("QC_OGRE_FIRST") ||
+            actor >= impl_->constant("QC_GRUNT_DROP") || gs(impl_->field(gw(actor), "HEALTH")) <= 0 ||
+            impl_->metadata().at("stockGrunts").at((actor - impl_->constant("QC_GRUNT")) / 512).at("model") != "progs/ogre.mdl" ||
+            !g.life || g.life > 50)
+            throw std::runtime_error("initial grenade requires a living Ogre and a 1..50 tick fuse");
+        impl_->nails[i] = {g.origin_q3, g.delta_q5, {}, gw(g.life), gw(actor)};
+    }
     impl_->walk = GameplayWalk{};
     impl_->initial_pose_set = true;
 }
 void GameplaySession::video_tick(const GameplayInput& input)
 {
     impl_->video_tick(input);
+}
+void GameplaySession::begin_deferred_video()
+{
+    if (!impl_->queued_input || impl_->menu_open || service_phase() != "service.end")
+        throw std::runtime_error("deferred controls require a queued gameplay return");
+    impl_->advance_video_clock();
+    if (!impl_->restart_pending)
+        impl_->decay_flash();
+}
+void GameplaySession::finish_deferred_video(const GameplayInput& input)
+{
+    impl_->video_tick(input, std::nullopt, true);
 }
 void GameplaySession::tape_video_tick(std::span<const GameplayInput> samples)
 {
@@ -219,6 +297,24 @@ bool GameplaySession::always_run() const
 void GameplaySession::set_always_run(bool enabled)
 {
     impl_->always_run = enabled;
+}
+bool GameplaySession::god_mode() const
+{
+    return impl_->god_mode;
+}
+void GameplaySession::set_god_mode(bool enabled)
+{
+    impl_->god_mode = enabled;
+    if (!enabled)
+        return;
+    impl_->damage_flash = 0;
+    // Leave the death camera without reloading the level or its texture cache.
+    if (gs(impl_->player("HEALTH")) <= 0)
+    {
+        impl_->field(512, "HEALTH") = 100 * 64;
+        impl_->respawn_armed = false;
+        ++impl_->revision;
+    }
 }
 void GameplaySession::set_skill(std::uint8_t skill)
 {
@@ -297,6 +393,14 @@ std::vector<GameplaySound> GameplaySession::take_sounds()
     return std::exchange(impl_->pending_sounds, {});
 }
 
+Vec3 GameplaySession::Impl::sound_position_q3(const GamePoint& position) const
+{
+    const auto& world = assets().manifest.at("worldOrigin");
+    return {world.at(0).get<double>() + position[0] / 8.0,
+            world.at(1).get<double>() + position[1] / 8.0,
+            world.at(2).get<double>() + position[2] / 8.0};
+}
+
 void GameplaySession::Impl::play_sound(std::string_view name, GameWord entity, std::uint8_t channel,
                                         std::uint8_t volume, std::uint8_t attenuation,
                                         std::optional<Vec3> position)
@@ -305,21 +409,29 @@ void GameplaySession::Impl::play_sound(std::string_view name, GameWord entity, s
         return;
     if (!position && entity != 512)
     {
-        const auto& world = assets().manifest.at("worldOrigin");
         if (std::size_t(entity) + 512 <= edicts.size() * sizeof(GameWord))
         {
-            position = Vec3{
-                world.at(0).get<double>() + gs(field(entity, "ORIGIN", 0)) / 8.0,
-                world.at(1).get<double>() + gs(field(entity, "ORIGIN", 1)) / 8.0,
-                world.at(2).get<double>() + gs(field(entity, "ORIGIN", 2)) / 8.0
-            };
+            GamePoint source{};
+            for (unsigned axis = 0; axis < 3; ++axis)
+            {
+                source[axis] = gs(field(entity, "ORIGIN", axis));
+                if (constant("QC_CASTLE_EMITTERS"))
+                {
+                    const auto center = (gs(field(entity, "MINS", axis)) + gs(field(entity, "MAXS", axis))) >> 1;
+                    source[axis] = gs(source[axis] + center - (axis == 2 ? 22 * 8 : 0));
+                }
+            }
+            position = sound_position_q3(source);
         }
         else
+        {
+            const auto& world = assets().manifest.at("worldOrigin");
             position = Vec3{
                 world.at(0).get<double>() + camera[0] / 16.0,
                 world.at(1).get<double>() + camera[1] / 16.0,
                 world.at(2).get<double>() + camera[2] / 16.0
             };
+        }
     }
     pending_sounds.push_back({std::string(name), entity, channel, volume, attenuation, position.value_or(Vec3{})});
 }
@@ -337,8 +449,10 @@ void GameplaySession::Impl::reset(std::string_view map, unsigned skill)
     const auto index = std::size_t(found - maps.begin());
     const auto use_queue = queued_input;
     const auto live_sound = collect_sound;
+    const auto visuals = reference_visuals;
     const auto next_sound_generation = sound_generation + 1;
     const auto run_enabled = always_run;
+    const auto protected_player = god_mode;
     const auto render_technique = technique;
     auto retained = std::move(maps);
     // A queued respawn can reset the map inside the current service continuation.
@@ -347,18 +461,27 @@ void GameplaySession::Impl::reset(std::string_view map, unsigned skill)
     checkpoint_hook = std::move(observer);
     queued_input = use_queue;
     collect_sound = live_sound;
+    reference_visuals = visuals;
     sound_generation = next_sound_generation;
     always_run = run_enabled;
+    god_mode = protected_player;
     technique = render_technique;
     maps = std::move(retained);
     map_index = index;
-    if (constant("QC_E1M3_GOLD_KEY") || constant("QC_E1M1_PLATFORM_FIRST") || constant("QC_E1M4_LIFTS"))
+    if (constant("QC_E1M2_MOTION") || constant("QC_E1M3_GOLD_KEY") ||
+        constant("QC_E1M1_PLATFORM_FIRST") || constant("QC_E1M4_LIFTS"))
     {
         const auto& movers = metadata().at("stockExitMachinery").at("movers");
         for (std::size_t i = 0; i < movers.size(); ++i)
         {
             const auto& mover = movers.at(i);
             exit_offsets_q4.at(i) = mover.at("positionsQ4").front().get<int>();
+            if (mover.contains("extraAxes"))
+            {
+                auto slot = mover.at("extraOffset").get<std::size_t>();
+                for (const auto& lane : mover.at("extraAxes"))
+                    exit_offsets_q4.at(slot++) = lane.at("trajectoryQ4").front().get<int>();
+            }
             if (mover.contains("secondTrajectoryQ4"))
                 exit_offsets_q4.at(movers.size() + i) = mover.at("secondTrajectoryQ4").front().get<int>();
         }
@@ -370,6 +493,13 @@ void GameplaySession::Impl::reset(std::string_view map, unsigned skill)
             ordinary_offset.at(i) = doors[i].at("startQ4").get<int>();
     }
     skill_selected = skill_active = skill & 3;
+    if (constant("QC_TRAP_WAIT") && skill_active < 2)
+    {
+        const auto& machinery = metadata().at("stockExitMachinery");
+        const auto wall = machinery.at("spikeTrap").at("wallSlot").get<std::size_t>();
+        exit_poses.at(wall) = 1;
+        exit_offsets_q4.at(wall) = machinery.at("movers").at(wall).at("positionsQ4").at(1).get<int>();
+    }
     globals = words(bytes("QuakeBSPQuakeCGlobals.bin"));
     edicts.assign(std::size_t(constant("QC_EDICT_BYTES")) / 2, 0);
     const auto& initial = bytes("QuakeBSPQuakeCEdicts.bin");
@@ -407,13 +537,24 @@ void GameplaySession::Impl::reset(std::string_view map, unsigned skill)
         for (std::size_t i = 0; i < count; i += 2)
             e(0, target + i) = game_u16(initial, source + i);
     }
-    shell_mask = gw((std::uint32_t{1} << unsigned(constant("QC_SHELL_COUNT"))) - 1);
+    const auto pickup_mask = [&](const char* family, std::int64_t count) {
+        if (count < 0 || count > 32)
+            throw std::runtime_error("gameplay pickup count exceeds its mask");
+        if (!count)
+            return 0u;
+        const auto& boxes = metadata().at(family).at("boxes");
+        if (boxes.size() != static_cast<std::size_t>(count))
+            throw std::runtime_error("gameplay pickup count differs from its manifest");
+        std::uint32_t mask = 0;
+        const auto excluded = 0x100u << std::min(skill_active, 2u);
+        for (std::size_t i = 0; i < boxes.size(); ++i)
+            if (!(boxes.at(i).value("spawnflags", 0u) & excluded))
+                mask |= 1u << i;
+        return mask;
+    };
+    shell_mask = gw(pickup_mask("stockShells", constant("QC_SHELL_COUNT")));
     const auto health_count = constant("QC_HEALTH_COUNT");
-    if (health_count < 0 || health_count > 16 ||
-        (health_count && assets().manifest.at("metadata").at("gameplay").at("stockHealth").at("boxes").size() !=
-            static_cast<std::size_t>(health_count)))
-        throw std::runtime_error("gameplay health pickup count differs from its manifest");
-    health_mask = gw((std::uint32_t{1} << unsigned(health_count)) - 1);
+    health_mask = pickup_mask("stockHealth", health_count);
     health_sound = 0;
     pickup_notice_rows = {};
     pickup_notice_life = {};
@@ -433,7 +574,12 @@ void GameplaySession::Impl::reset(std::string_view map, unsigned skill)
     nail_effect_rng = 0x4a3d;
     nail_impact_sound = 0;
     nail_frame = nail_next_frame = nail_shots = nail_actor_hits = nail_world_hits = 0;
-    nail_mask = constant("QC_NAIL_COUNT") ? gw((2u << constant("QC_NAIL_COUNT")) - 1) : 0;
+    const auto nail_count = constant("QC_NAIL_COUNT", constant("QC_E1M2_NAIL_COUNT"));
+    if (nail_count > 15)
+        throw std::runtime_error("nail pickups exceed native visibility mask");
+    nail_mask = gw(pickup_mask("stockNailgun", nail_count));
+    if (constant("QC_NAIL_COUNT"))
+        nail_mask |= gw(1ull << nail_count);
     if (health_count)
         field(512, "MAX_HEALTH") = 100 * 64;
     clock = gw(constant("QC_GRUNT_START_TIME", 128));
@@ -676,7 +822,7 @@ bool GameplaySession::Impl::request_respawn()
     return true;
 }
 
-void GameplaySession::Impl::video_tick(const GameplayInput& input, std::optional<std::span<const GameplayInput>> tape)
+void GameplaySession::Impl::advance_video_clock()
 {
     ++video;
     if (pickup_bonus_ticks)
@@ -687,23 +833,38 @@ void GameplaySession::Impl::video_tick(const GameplayInput& input, std::optional
             pickup_notice_rows[i] = 0;
             ++pickup_notice_revision;
         }
-    cycle_weapon = false;
-    const auto triggered = gw(input.joypad & ~previous_buttons);
-    previous_buttons = input.joypad;
     if (!menu_open)
     {
         sky_phase_q24 =
-            (sky_phase_q24 + std::uint64_t(constant("BSP_SKY_FLY_CLOCK_PHASE_STEP_Q16", 8723)) * 256 +
-             std::uint64_t(constant("BSP_SKY_FLY_CLOCK_FRACTION_STEP_Q8", 196))) &
+            (sky_phase_q24 + std::uint64_t(constant("BSP_SKY_LIVE_CLOCK_PHASE_STEP_Q16", 8723)) * 256 +
+             std::uint64_t(constant("BSP_SKY_LIVE_CLOCK_FRACTION_STEP_Q8", 196))) &
             ((std::uint64_t{1} << 36) - 1);
         turbulence_phase_q24 = static_cast<std::uint32_t>(
-            (turbulence_phase_q24 + std::uint64_t(constant("BSP_TURBULENCE_FLY_CLOCK_PHASE_STEP_Q16", 21809)) * 256 +
-             std::uint64_t(constant("BSP_TURBULENCE_FLY_CLOCK_FRACTION_STEP_Q8", 106))) &
+            (turbulence_phase_q24 + std::uint64_t(constant("BSP_TURBULENCE_LIVE_CLOCK_PHASE_STEP_Q16", 21809)) * 256 +
+             std::uint64_t(constant("BSP_TURBULENCE_LIVE_CLOCK_FRACTION_STEP_Q8", 106))) &
             0x7fffffff
         );
         alias_phase_q32 += static_cast<std::uint32_t>(constant("BSP_ALIAS_ROTATION_STEP_Q32", 0x012ee897));
         ++start_torch_clock;
     }
+}
+
+void GameplaySession::Impl::decay_flash()
+{
+    if (damage_flash)
+        --damage_flash;
+    else if (flash)
+        --flash;
+}
+
+void GameplaySession::Impl::video_tick(
+    const GameplayInput& input, std::optional<std::span<const GameplayInput>> tape, bool controls_only)
+{
+    if (!controls_only)
+        advance_video_clock();
+    cycle_weapon = false;
+    const auto triggered = gw(input.joypad & ~previous_buttons);
+    previous_buttons = input.joypad;
     if (restart_pending && !queued_input)
         return;
     menu(input, triggered);
@@ -714,10 +875,8 @@ void GameplaySession::Impl::video_tick(const GameplayInput& input, std::optional
             latch_input({.menu = true});
         return;
     }
-    if (damage_flash)
-        --damage_flash;
-    else if (flash)
-        --flash;
+    if (!controls_only)
+        decay_flash();
     if (restart_pending && !queued_input)
         return;
     if (!queued_input)
@@ -903,12 +1062,13 @@ Json GameplaySession::Impl::state() const
             {"emitters", emitters}, {"projectiles", projectiles}
         };
     }
-    if (constant("QC_BACKPACK_COUNT"))
+    if (const auto count = constant("QC_CASTLE_PACK_COUNT", constant("QC_BACKPACK_COUNT")))
     {
         auto& packs = result["quakec"]["backpacks"] = Json::array();
-        for (int i = 0; i < constant("QC_BACKPACK_COUNT"); ++i)
+        const auto first = constant("QC_SOLDIER_FIRST", constant("QC_GRUNT"));
+        for (int i = 0; i < count; ++i)
         {
-            const auto actor = gw(constant("QC_GRUNT") + 512 * i);
+            const auto actor = gw(first + 512 * i);
             if (!e(actor, pack_life) || (e(actor, pack_life) & 0x8000))
                 continue;
             GamePoint origin{}, velocity{};
@@ -917,8 +1077,14 @@ Json GameplaySession::Impl::state() const
                 origin[axis] = gs(e(actor, pack_origin + axis * 2));
                 velocity[axis] = gs(e(actor, pack_velocity + axis * 2));
             }
-            packs.push_back({{"soldierSlot", actor / 512}, {"originQ3", origin},
-                {"velocityQ3", velocity}, {"shellsQ6", e(actor, pack_shells)}, {"lifeQ6", e(actor, pack_life)}});
+            const bool castle = constant("QC_CASTLE_PACK_COUNT") != 0;
+            const bool rocket_pack = castle && actor >= constant("QC_OGRE_FIRST");
+            auto& row = packs.emplace_back(Json{
+                {castle ? "sourceSlot" : "soldierSlot", actor / 512}, {"originQ3", origin},
+                {"velocityQ3", velocity}, {"shellsQ6", rocket_pack ? 0 : e(actor, pack_ammo)},
+                {"lifeQ6", e(actor, pack_life)}});
+            if (castle)
+                row["rocketsQ6"] = rocket_pack ? e(actor, pack_ammo) : 0;
         }
     }
     if (constant("QC_PICKUP_NOTICES"))
@@ -939,6 +1105,8 @@ Json GameplaySession::Impl::state() const
                 effect["particleOrigin"].push_back(gs(e(box, constant("QC_EXPLOSION_EMITTER") + 2 * axis)));
         }
     }
+    if (constant("QC_OGRE_SPRAY"))
+        result["quakec"]["ogreEffects"] = ogre_effect_state();
     if (constant("QC_GIB_FIRST_ROW"))
     {
         auto& gibs = result["quakec"]["gibs"] = Json::array();
@@ -970,10 +1138,13 @@ Json GameplaySession::Impl::state() const
         result["player"]["armorValue"] = player("ARMORVALUE");
         result["player"]["armorType"] = player("ARMORTYPE");
     }
-    if (constant("QC_IMPACT_ROW"))
+    if (constant("QC_STOCK_AIM"))
     {
         result["shotgun"]["aimTarget"] = last_aim_target;
         result["shotgun"]["aimQ6"] = last_aim;
+    }
+    if (constant("QC_IMPACT_ROW"))
+    {
         auto& bursts = result["shotgun"]["bursts"] = Json::array();
         for (std::size_t i = 0; i < combat_impacts.size(); ++i)
         {
@@ -996,17 +1167,24 @@ Json GameplaySession::Impl::state() const
     }
     if (constant("QC_NAIL_COUNT") || constant("QC_CAMPAIGN_ITEMS"))
     {
-        if (constant("QC_NAIL_COUNT"))
+        if (constant("QC_NAIL_COUNT") || constant("QC_E1M2_NAIL_COUNT"))
             result["quakec"]["nailMask"] = nail_mask;
         if (constant("QC_SSG_ROW"))
             result["quakec"]["superShotgunVisible"] = super_shotgun_visible;
         result["player"]["ammoNails"] = player("AMMO_NAILS");
         result["player"]["weapon"] = player("WEAPON");
         result["nailgun"] = {{"frame", nail_frame}, {"shots", nail_shots}, {"actorHits", nail_actor_hits},
+                             {"count", std::count_if(nails.begin(), nails.end(), [](const auto& shot) { return shot.life != 0; })},
                              {"worldHits", nail_world_hits}, {"impactSound", nail_impact_sound}, {"projectiles", Json::array()}};
-        for (const auto& nail : nails)
+        for (std::size_t slot = 0; slot < nails.size(); ++slot)
+        {
+            const auto& nail = nails[slot];
             if (nail.life)
-                result["nailgun"]["projectiles"].push_back({{"originQ3", nail.origin}, {"life", nail.life}, {"yaw", nail.yaw}});
+                result["nailgun"]["projectiles"].push_back({
+                    {"slot", slot}, {"life", nail.life}, {"yaw", nail.yaw},
+                    {"originQ3", nail.origin}, {"deltaQ5", nail.delta},
+                    {"remainder", nail.remainder}, {"settled", nail.settled}});
+        }
     }
     if (constant("QC_POWERUP_COUNT"))
     {
@@ -1018,13 +1196,16 @@ Json GameplaySession::Impl::state() const
         if (constant("QC_POWERUP_COUNT") >= 2)
         {
             result["player"]["suitFinished"] = player("RADSUIT_FINISHED");
+            result["quakec"]["suitWarnNext"] = suit_warn_next;
+            result["quakec"]["suitWarningPulses"] = suit_warning_pulses;
+        }
+        if (!liquid_nodes.empty())
+        {
             result["walk"]["waterLevel"] = water_level;
             result["walk"]["waterType"] = liquid_type;
             result["walk"]["airTicks"] = air_ticks;
             result["walk"]["drownDamage"] = drown_damage;
             result["walk"]["slimeDamageNext"] = slime_damage_next;
-            result["quakec"]["suitWarnNext"] = suit_warn_next;
-            result["quakec"]["suitWarningPulses"] = suit_warning_pulses;
         }
     }
     if (constant("QC_HEALTH_COUNT"))
@@ -1069,6 +1250,46 @@ Json GameplaySession::Impl::state() const
         }
         if (constant("QC_E1M2_GROUP_COUNT"))
             result["quakec"][constant("QC_E1M3_GOLD_KEY") ? "goldKey" : "silverKey"] = e1m2_key;
+        if (constant("QC_E1M2_MOTION"))
+        {
+            const auto count = constant("QC_EXIT_MOVER_COUNT");
+            auto& qc = result["quakec"];
+            if (constant("QC_CASTLE_SHOT_TERMINAL"))
+                qc["switchPhase"] = castle_button;
+            if (constant("QC_CASTLE_PANEL_TERMINAL"))
+                qc["secretPanel"] = castle_panel;
+            if (constant("QC_TRAP_WAIT"))
+                qc["spikeTrap"] = {{"reset", spike_reset}, {"volleys", spike_volleys}, {"lamps", spike_lamps}};
+            if (const auto base = constant("QC_CASTLE_AMBUSH"))
+            {
+                Json active = Json::array();
+                for (int i = 0; i < 4; ++i)
+                {
+                    const auto row = base + 6 + 10*i;
+                    if (const auto life = e(0, row + 2))
+                        active.push_back({{"portal", i}, {"owner", e(0, row)}, {"lifeQ6", life},
+                            {"sourceQ3", {gs(e(0, row + 4)), gs(e(0, row + 6)), gs(e(0, row + 8))}}});
+                }
+                qc["ambushes"] = {{"deathUse", e(0, base)}, {"armedQ6", {e(0, base + 2), e(0, base + 4)}},
+                                  {"active", std::move(active)}};
+            }
+            if (constant("QC_CASTLE_LIFT"))
+            {
+                qc["liftPhase"] = lift_phase;
+                qc["liftWaitQ6"] = lift_wait;
+                qc["liftHeightQ5"] = lift_height_q5;
+            }
+            if (constant("QC_CASTLE_AUTO_FIRST"))
+            {
+                qc["doorPhases"] = castle_door_phase;
+                qc["doorWaitQ6"] = castle_door_wait;
+                qc["doorCooldownQ6"] = castle_door_cooldowns;
+            }
+            const auto offsets = std::max(count, constant("QC_CASTLE_OFFSET_COUNT"));
+            qc["moverOffsetsQ4"] = std::vector<int>(exit_offsets_q4.begin(), exit_offsets_q4.begin() + offsets);
+            qc["moverPoses"] = std::vector<GameWord>(exit_poses.begin(), exit_poses.begin() + count);
+            qc["moverAges"] = std::vector<GameWord>(castle_mover_age.begin(), castle_mover_age.begin() + count);
+        }
         if (constant("QC_E1M3_GOLD_KEY"))
         {
             auto& qc = result["quakec"];
@@ -1094,10 +1315,13 @@ Json GameplaySession::Impl::state() const
     if (!secrets.empty())
     {
         result["foundSecrets"] = found_secrets;
+        result["secretMask"] = secret_mask;
         result["totalSecrets"] = secrets.size();
     }
     if (hub_clue_edict)
         result["hubClueCooldownQ6"] = hub_clue_cooldown;
+    if (constant("QC_FIEND_FIRST"))
+        result["quakec"]["killedMonsters"] = globals.at(constant("QC_GLOBAL_KILLED_MONSTERS") / 2) / 64;
     for (auto actor = constant("QC_GRUNT"); actor < constant("QC_GRUNT_DROP"); actor += 512)
     {
         auto read = [&](std::string_view name, unsigned axis = 0) {
@@ -1118,9 +1342,30 @@ Json GameplaySession::Impl::state() const
               {"nextthink", "NEXTTHINK"},
               {"think", "THINK"},
               {"enemy", "ENEMY"},
+              {"oldEnemy", "OLDENEMY"},
+              {"goalEntity", "GOALENTITY"},
+              {"idealYaw", "IDEAL_YAW"},
+              {"attackState", "ATTACK_STATE"},
               {"attackFinished", "ATTACK_FINISHED"},
               {"flags", "FLAGS"}})
             row[key] = read(name);
+        if (constant("QC_PATROL_TOKEN"))
+        {
+            row["moveTarget"] = read("MOVETARGET");
+            row["pauseTime"] = read("PAUSETIME");
+        }
+        if (constant("QC_FIEND_FIRST"))
+        {
+            row["velocityQ3"] = {gs(read("VELOCITY", 0)), gs(read("VELOCITY", 1)), gs(read("VELOCITY", 2))};
+            row["touch"] = read("TOUCH");
+        }
+        if (actor >= constant("QC_SCRAG_FIRST", 65536) && !(e(actor, gib_records + gib_row) & 0x8000) &&
+            e(actor, scrag_ticks))
+            row["pendingSpikes"] = {
+                {"ticks", e(actor, scrag_ticks)}, {"enemy", e(actor, scrag_enemy)},
+                {"centerQ3", {gs(e(actor, scrag_center)), gs(e(actor, scrag_center + 2)), gs(e(actor, scrag_center + 4))}},
+                {"rightQ6", {gs(e(actor, scrag_right)), gs(e(actor, scrag_right + 2))}}
+            };
         result["grunts"].push_back(std::move(row));
     }
     if (constant("QC_AXE_FUNCTION"))
@@ -1152,10 +1397,10 @@ GameplayRenderSnapshot GameplaySession::Impl::snapshot(bool consume_weapon)
 {
     GameplayRenderSnapshot result;
     result.map = assets().map;
-    static constexpr std::array<std::string_view, 13> notify_rows = {
+    static constexpr std::array<std::string_view, 14> notify_rows = {
         "", "You got the shells", "You got the nails", "You got the nailgun", "You got armor",
         "You receive 15 health", "You receive 25 health", "You receive 100 health", "You got the Quad Damage",
-        "You got the Biosuit", "You get 5 shells", "You got the Double-barrelled", "Shotgun"
+        "You got the Biosuit", "You get 5 shells", "You got the Double-barrelled", "Shotgun", "You get 2 rockets"
     };
     result.eye_q4 = camera;
     result.death_view = gs(player("HEALTH")) <= 0;
@@ -1212,6 +1457,8 @@ GameplayRenderSnapshot GameplaySession::Impl::snapshot(bool consume_weapon)
     result.entities_enabled = entities_enabled;
     result.brush_row = brush_row;
     result.switched_lights = static_cast<std::uint8_t>(ordinary_lights | (t3_trigger_state & 16U));
+    if (constant("QC_TRAP_WAIT"))
+        result.switched_lights = spike_lamps ? 0 : 1;
     if (constant("QC_FLUORESCENT_STYLE"))
     {
         constexpr std::string_view pattern = "mmamammmmammamamaaamammma";
@@ -1220,6 +1467,7 @@ GameplayRenderSnapshot GameplaySession::Impl::snapshot(bool consume_weapon)
     }
     result.surface_time = double(sky_phase_q24) / (8. * 16777216.);
     result.start_texture_clock = start_torch_clock;
+    result.castle_visuals = reference_visuals && assets().map == "e1m2";
     result.sky_phase_q24 = sky_phase_q24;
     result.turbulence_phase_q24 = turbulence_phase_q24;
     result.alias_phase_q32 = alias_phase_q32;
@@ -1237,6 +1485,26 @@ GameplayRenderSnapshot GameplaySession::Impl::snapshot(bool consume_weapon)
             const auto& mover = movers.at(i);
             result.exit_rows[i] = mover.at(mover.contains("visualRows") ? "visualRows" : "poseRows")
                                       .at(exit_poses[i]).get<GameWord>();
+        }
+        if (result.castle_visuals)
+        {
+            // E1M2 buttons latch at the end of their stroke. The stationary
+            // shoot switch instead fires its delayed target callback.
+            const auto& groups = meta.at("stockExitMachinery").at("groups");
+            for (std::size_t i = 0; i < groups.size(); ++i)
+            {
+                const auto& group = groups.at(i);
+                if (group.contains("shotModel") && (exit_targets & (1U << i)))
+                    result.pressed_buttons.push_back(group.at("shotModel").get<std::uint8_t>());
+                for (const auto& member : group.at("movers"))
+                {
+                    const auto slot = member.get<std::size_t>();
+                    const auto& mover = movers.at(slot);
+                    if (mover.at("renderEntity") == group.at("triggerEntity") &&
+                        castle_mover_age.at(slot) >= mover.at("ticksQ6").get<int>())
+                        result.pressed_buttons.push_back(mover.at("inlineModel").get<std::uint8_t>());
+                }
+            }
         }
         if (constant("QC_SECRET_DOOR_COUNT"))
         {
@@ -1266,7 +1534,8 @@ GameplayRenderSnapshot GameplaySession::Impl::snapshot(bool consume_weapon)
         if (constant("QC_GIB_FIRST_ROW") && (e(actor, gib_records + gib_row) & 0x8000))
         {
             pose.sprite_row = unsigned(e(actor, gib_records + gib_row) & 0xff);
-            pose.model = i < std::size_t(constant("QC_BACKPACK_COUNT")) ? "progs/h_guard.mdl" : "progs/h_dog.mdl";
+            const auto head = *pose.sprite_row - unsigned(constant("QC_GIB_FIRST_ROW"));
+            pose.model = meta.at("stockOverkill").at(head).at("head").get<std::string>();
             pose.mdl_frame = 0;
         }
         pose.yaw = static_cast<std::uint8_t>(field(actor, "ANGLES", 1) / 90);
@@ -1312,25 +1581,29 @@ GameplayRenderSnapshot GameplaySession::Impl::snapshot(bool consume_weapon)
         add_weapon_pickup(meta.at("stockNailgun").at("gun"), nail_mask & (1u << constant("QC_NAIL_COUNT")));
     if (constant("QC_SSG_ROW"))
         add_weapon_pickup(meta.at("stockSuperShotgun").at("pickup"), super_shotgun_visible);
-    for (int index = 0; index < constant("QC_BACKPACK_COUNT"); ++index)
-    {
-        const auto actor = gw(constant("QC_GRUNT") + index * 512);
-        if (!e(actor, pack_life) || (e(actor, pack_life) & 0x8000))
-            continue;
-        GameplayActorPose pose;
-        pose.entity = std::uint16_t(0x4000 + index);
-        pose.slot = actor / 512;
-        pose.model = "progs/backpack.mdl";
-        pose.visible = true;
-        pose.sprite_row = static_cast<unsigned>(constant("QC_BACKPACK_ROW"));
-        pose.yaw = static_cast<std::uint8_t>(constant("QC_ARMOR_COUNT") ? armor_angle_step * 256 / 72 : alias_phase_q32 >> 24);
-        for (unsigned axis = 0; axis < 3; ++axis)
+    const auto append_packs = [&](std::int64_t first, std::int64_t count, std::size_t maximum) {
+        for (int index = 0; index < count && result.actors.size() < maximum; ++index)
         {
-            pose.origin_q3[axis] = gs(e(actor, pack_origin + 2 * axis));
-            pose.render_origin_q2[axis] = gs(game_asr(int(pose.origin_q3[axis]) - (axis == 2 ? 176 : 0) + 16, 5));
+            const auto actor = gw(first + index * 512);
+            if (!e(actor, pack_life) || (e(actor, pack_life) & 0x8000))
+                continue;
+            GameplayActorPose pose;
+            pose.entity = std::uint16_t(0x4000 + index);
+            pose.slot = actor / 512;
+            pose.model = "progs/backpack.mdl";
+            pose.visible = true;
+            pose.sprite_row = static_cast<unsigned>(constant("QC_BACKPACK_ROW"));
+            pose.yaw = static_cast<std::uint8_t>(constant("QC_ARMOR_COUNT") ? armor_angle_step * 256 / 72 : alias_phase_q32 >> 24);
+            for (unsigned axis = 0; axis < 3; ++axis)
+            {
+                pose.origin_q3[axis] = gs(e(actor, pack_origin + 2 * axis));
+                pose.render_origin_q2[axis] = gs(game_asr(int(pose.origin_q3[axis]) - (axis == 2 ? 176 : 0) + 16, 5));
+            }
+            result.actors.push_back(std::move(pose));
         }
-        result.actors.push_back(std::move(pose));
-    }
+    };
+    if (constant("QC_BACKPACK_COUNT"))
+        append_packs(constant("QC_GRUNT"), constant("QC_BACKPACK_COUNT"), result.actors.size() + roster.size());
     unsigned zombie_index = 0;
     if (meta.contains("staticAmbientMdls"))
         for (const auto& actor : meta.at("staticAmbientMdls"))
@@ -1370,6 +1643,7 @@ GameplayRenderSnapshot GameplaySession::Impl::snapshot(bool consume_weapon)
             }
             result.actors.push_back(std::move(pose));
         }
+    const auto missile_limit = result.actors.size() + nails.size();
     if (constant("QC_NAIL_COUNT") || constant("QC_CAMPAIGN_ITEMS"))
         for (std::size_t i = 0; i < nails.size(); ++i)
         {
@@ -1378,15 +1652,23 @@ GameplayRenderSnapshot GameplaySession::Impl::snapshot(bool consume_weapon)
                 continue;
             GameplayActorPose pose;
             pose.entity = gw(0x6000 + i);
-            pose.model = "progs/spike.mdl";
+            const bool wizard = nail.yaw >= constant("QC_SCRAG_FIRST", 65536);
+            const bool grenade = !wizard && nail.yaw >= constant("QC_OGRE_FIRST", 65536);
+            pose.model = wizard ? "progs/w_spike.mdl" : grenade ? "progs/grenade.mdl" : "progs/spike.mdl";
             pose.visible = true;
-            pose.sprite_row = static_cast<unsigned>(constant("QC_SPIKE_ROW"));
+            const auto row = wizard ? "QC_WIZ_SPIKE_ROW" : grenade ? "QC_GRENADE_ROW" : "QC_SPIKE_ROW";
+            pose.sprite_row = static_cast<unsigned>(constant(row));
             pose.yaw = static_cast<std::uint8_t>(nail.yaw);
             pose.origin_q3 = nail.origin;
             for (unsigned axis = 0; axis < 3; ++axis)
                 pose.render_origin_q2[axis] = gs(game_asr(int(nail.origin[axis]) - (axis == 2 ? 176 : 0) + 16, 5));
             result.actors.push_back(std::move(pose));
         }
+
+    if (constant("QC_CASTLE_PACK_COUNT"))
+        append_packs(constant("QC_SOLDIER_FIRST"), constant("QC_CASTLE_PACK_COUNT"), missile_limit);
+    if (constant("QC_CASTLE_AMBUSH"))
+        ambush_poses(result, missile_limit);
 
     if (const auto box = constant("QC_EXPLOBOX"); box && e(box, constant("QC_FIELD_MODEL")) == constant("QC_EXPLOSION_MODEL"))
     {
@@ -1412,7 +1694,7 @@ GameplayRenderSnapshot GameplaySession::Impl::snapshot(bool consume_weapon)
     };
     if (constant("QC_GIB_FIRST_ROW"))
     {
-        const auto max_poses = transient_capacity();
+        const auto max_poses = constant("QC_CASTLE_PACK_COUNT") ? missile_limit : transient_capacity();
         if (const auto box = constant("QC_EXPLOBOX"); box && e(box, constant("QC_EXPLOSION_LIFE")))
         {
             const auto cloud_frame = constant("QC_EXPLOSION_PHASES") - (e(box, constant("QC_EXPLOSION_LIFE")) + 1) / 2;
@@ -1438,6 +1720,8 @@ GameplayRenderSnapshot GameplaySession::Impl::snapshot(bool consume_weapon)
         for (std::size_t i = 0; i < roster.size(); ++i)
         {
             const auto actor = gw(constant("QC_GRUNT") + i * 512);
+            if (!(e(actor, gib_records + gib_row) & 0x8000))
+                continue;
             for (unsigned piece = 1; piece <= 3; ++piece)
             {
                 const unsigned record = gib_records + gib_size * piece;
@@ -1447,7 +1731,8 @@ GameplayRenderSnapshot GameplaySession::Impl::snapshot(bool consume_weapon)
                 pose.entity = std::uint16_t(0x5000 + i * 3 + piece - 1);
                 pose.slot = actor / 512;
                 pose.sprite_row = e(actor, record + gib_row);
-                pose.model = "progs/gib" + std::to_string(*pose.sprite_row - constant("QC_GIB_FIRST_ROW") - 1) + ".mdl";
+                const auto fragment = *pose.sprite_row - constant("QC_GIB_FIRST_ROW") - constant("QC_GIB_HEADS", 2);
+                pose.model = "progs/gib" + std::to_string(fragment + 1) + ".mdl";
                 pose.visible = true;
                 pose.yaw = std::uint8_t(e(actor, record + gib_angles + 2) / 90);
                 for (unsigned axis = 0; axis < 3; ++axis)
@@ -1459,32 +1744,34 @@ GameplayRenderSnapshot GameplaySession::Impl::snapshot(bool consume_weapon)
             }
         }
     }
-    if (constant("QC_TELEPORT_FOG_ROW") && !hub_teleporters.empty() && hub_teleport_cooldown >= 24)
-    {
-        const auto max_poses = transient_capacity();
+    if (constant("QC_OGRE_SPRAY"))
+        ogre_effect_poses(result, missile_limit);
+    const auto teleport_fog = [&](unsigned base_row, std::size_t max_poses) {
         const auto frame = unsigned(((45 - hub_teleport_cooldown) * 20 + 16) / 64);
         for (unsigned part = 0; part < 6 && result.actors.size() < max_poses; ++part)
         {
             GameplayActorPose pose;
             const bool end = part >= 3;
-            pose.entity = std::uint16_t(0x5800 + part);
+            pose.entity = std::uint16_t((result.castle_visuals ? 0x5820 : 0x5800) + part);
             pose.model = "effects/te_teleport.spr";
             pose.mdl_frame = static_cast<std::uint16_t>(3 * frame + part % 3);
-            pose.sprite_row = unsigned(constant("QC_TELEPORT_FOG_ROW")) + pose.mdl_frame;
+            pose.sprite_row = base_row + pose.mdl_frame;
             pose.visible = true;
-            const auto eye = end ? hub_teleporters.front().destination : teleport_departure_eye;
+            const auto& eye = end ? teleport_arrival_eye : teleport_departure_eye;
             for (unsigned axis = 0; axis < 3; ++axis)
             {
-                const int q4 = eye[axis] + ((end && axis == 0) ? 32 * 16 : 0) - (axis == 2 ? 22 * 16 : 0);
-                pose.origin_q3[axis] = gs(game_asr(q4, 1));
+                const int q4 = eye[axis] - (axis == 2 ? 22 * 16 : 0);
+                pose.origin_q3[axis] = gs(game_asr(result.castle_visuals ? eye[axis] : q4, 1));
                 pose.render_origin_q2[axis] = gs(game_asr(q4 + 32, 6));
             }
             result.actors.push_back(std::move(pose));
         }
-    }
+    };
+    if (constant("QC_TELEPORT_FOG_ROW") && !hub_teleporters.empty() && hub_teleport_cooldown >= 24)
+        teleport_fog(unsigned(constant("QC_TELEPORT_FOG_ROW")), transient_capacity());
     if (active_impacts)
     {
-        const auto capacity = transient_capacity();
+        const auto capacity = constant("QC_CASTLE_PACK_COUNT") ? missile_limit : transient_capacity();
         for (std::size_t i = 0; i < combat_impacts.size() && result.actors.size() < capacity; ++i)
         {
             const auto& burst = combat_impacts[i];
@@ -1502,6 +1789,10 @@ GameplayRenderSnapshot GameplaySession::Impl::snapshot(bool consume_weapon)
             result.actors.push_back(std::move(pose));
         }
     }
+    // Spare desktop tokens only. Preserve the native priority of ambushes,
+    // missiles and impacts even when their shared pose budget is full.
+    if (result.castle_visuals && constant("QC_CASTLE_FOG_ROW") && hub_teleport_cooldown >= 24)
+        teleport_fog(unsigned(constant("QC_CASTLE_FOG_ROW")), 128);
     auto add_brush = [&](const Json& row) {
         BrushEntityState brush;
         brush.entity = static_cast<std::uint16_t>(row.value("entity", row.value("entity_number", 0)));

@@ -200,7 +200,7 @@ def generate(example, *, check=False):
     data = Path(example) / 'Data'
     textures, levels, colors, bindings = load_materials(data)
     payload = encode_header(len(textures), levels, colors, bindings)
-    sync_generated_outputs({HEADER: payload}, data / 'Fly3x', check=check)
+    sync_generated_outputs({HEADER: payload}, data / 'X3', check=check)
     return dict(textureCount=len(textures), encodedLevels=[0xC0 + level for level in levels],
                 uniformEntries=sum(color != UNKNOWN for color in colors),
                 fallbackEntries=sum(color == UNKNOWN for color in colors),

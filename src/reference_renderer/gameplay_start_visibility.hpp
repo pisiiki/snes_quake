@@ -16,6 +16,10 @@ class GameplayStartVisibility
         const auto& metadata = payloads.at("QuakeBSPMetadata.json");
         const auto world = Json::parse(metadata).at("world");
         const auto& pvs = world.at("packing").at("face_pvs");
+        if (pvs.contains("camera_leaf_union") && pvs.at("camera_leaf_union").contains("liquidContactRows"))
+            for (const auto& entry : pvs.at("camera_leaf_union").at("liquidContactRows"))
+                contact_rows_.emplace(entry.at("packedLeaf").get<std::size_t>(),
+                                      entry.at("sourceLeaves").get<std::vector<std::size_t>>());
         root_ = world.at("root_node").get<std::int16_t>();
         row_bytes_ = (face_count + 7) / 8;
         directory_ = payloads.at(pvs.at("directory_file").get<std::string>());
@@ -33,7 +37,7 @@ class GameplayStartVisibility
 
     std::int16_t root() const { return root_; }
 
-    std::vector<std::uint8_t> row(std::size_t leaf) const
+    std::vector<std::uint8_t> row(std::size_t leaf, bool contact = false) const
     {
         if (leaf >= directory_.size() / 8)
             fail("START view leaf escapes its visibility directory");
@@ -73,6 +77,13 @@ class GameplayStartVisibility
             faces += std::popcount(byte);
         if (faces != read_u16(directory_, record + 4))
             fail("START visibility face count changed during decoding");
+        if (contact && contact_rows_.contains(leaf))
+            for (const auto source : contact_rows_.at(leaf))
+            {
+                const auto extra = row(source);
+                for (std::size_t i = 0; i < row_bytes_; ++i)
+                    decoded[i] |= extra[i];
+            }
         return decoded;
     }
 
@@ -80,6 +91,7 @@ class GameplayStartVisibility
     // The owning GameplayAssets stay alive with the renderer.
     std::span<const std::uint8_t> directory_, guards_;
     std::vector<std::span<const std::uint8_t>> chunks_;
+    std::map<std::size_t, std::vector<std::size_t>> contact_rows_;
     std::int16_t root_{};
     std::size_t row_bytes_{};
     std::uint8_t first_bank_{};

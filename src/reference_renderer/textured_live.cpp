@@ -1,4 +1,6 @@
 #include "textured_live.hpp"
+#include "frame_textures.hpp"
+#include "mip_demand.hpp"
 #include "world.hpp"
 #include "geometry.hpp"
 #include "turbulence.hpp"
@@ -122,7 +124,6 @@ interpolate_textured_frustum_edge(const TexturedViewVertex& inside, const Textur
 }
 } // namespace
 
-namespace {
 std::vector<TexturedViewVertex> clip_textured_frustum(std::span<const TexturedViewVertex> polygon)
 {
     std::vector<TexturedViewVertex> input(polygon.begin(), polygon.end());
@@ -165,7 +166,6 @@ std::vector<TexturedViewVertex> clip_textured_frustum(std::span<const TexturedVi
     }
     return input;
 }
-} // namespace
 
 namespace {
 int normalize_texture_q4(int value, int dimension)
@@ -189,15 +189,27 @@ int normalize_texture_q4(int value, int dimension)
 } // namespace
 
 namespace {
-std::uint8_t sample_packed_texture(const MipTexture& texture, int s_q4, int t_q4)
+std::uint8_t sample_packed_texture(PackedTextureRaster& result, const SourceWorld& world, const MipTexture& texture,
+                                   std::size_t pixel, unsigned requested)
 {
-    const auto s = static_cast<std::size_t>(s_q4 >> 4);
-    const auto t = static_cast<std::size_t>(t_q4 >> 4);
+    // Resolve the image once, before applying either material's sampling rules.
+    auto* capture = FrameTextureCapture::active;
+    const auto* row = capture ? capture->record(pixel, result.current_texture_id, texture, requested) : nullptr;
+    const int displayed = row ? row->displayed_mip : static_cast<int>(texture.sampled_level(requested));
+    result.displayed_mips[pixel] = static_cast<std::int8_t>(displayed);
+    if (displayed < 0)
+        return row->flat_color;
+    const auto mip_level = static_cast<unsigned>(displayed);
+    if (texture.turbulent)
+        return sample_quake_turbulent_texture(texture, result.absolute_s_q4[pixel], result.absolute_t_q4[pixel],
+                                               result.turbulence_phase, world.turbulence_table, mip_level);
+    const auto s = static_cast<std::size_t>(result.s_q4[pixel] >> 4);
+    const auto t = static_cast<std::size_t>(result.t_q4[pixel] >> 4);
     if (s >= texture.width || t >= texture.height)
     {
         fail("normalized packed texture coordinate escaped its miptex");
     }
-    return texture.level_zero.at(t * texture.width + s);
+    return texture.sample(s, t, mip_level);
 }
 } // namespace
 
@@ -376,16 +388,7 @@ void draw_packed_texture_span_affine(
             result.absolute_s_q4[pixel] = static_cast<std::int16_t>(absolute_s);
             result.absolute_t_q4[pixel] = static_cast<std::int16_t>(absolute_t);
             result.depth_q6[pixel] = depth_sample;
-            const auto texel =
-                texture.turbulent
-                    ? sample_quake_turbulent_texture(
-                          texture,
-                          absolute_s,
-                          absolute_t,
-                          result.turbulence_phase,
-                          world.turbulence_table
-                      )
-                    : sample_packed_texture(texture, s, t);
+            const auto texel = sample_packed_texture(result, world, texture, pixel, 0);
             result.indices[pixel] = texel;
             const auto source_lightmap_level = sample_packed_bsp_lightmap_level(
                 world,
@@ -442,7 +445,8 @@ void draw_packed_texture_span_projective(
     std::int16_t right_s_q4,
     std::int16_t right_t_q4,
     std::int16_t left_depth_q6,
-    std::int16_t right_depth_q6
+    std::int16_t right_depth_q6,
+    unsigned mip_level
 )
 {
     ++result.stats.span_calls;
@@ -533,16 +537,7 @@ void draw_packed_texture_span_projective(
             result.indices[pixel] = result.face_colors[face];
             continue;
         }
-        const auto texel =
-            texture.turbulent
-                ? sample_quake_turbulent_texture(
-                      texture,
-                      absolute_s_sample,
-                      absolute_t_sample,
-                      result.turbulence_phase,
-                      world.turbulence_table
-                  )
-                : sample_packed_texture(texture, s, t);
+        const auto texel = sample_packed_texture(result, world, texture, pixel, mip_level);
         result.indices[pixel] = texel;
         const auto source_lightmap_level =
             sample_packed_bsp_lightmap_level(world, face, absolute_s_sample, absolute_t_sample);
@@ -562,17 +557,22 @@ void raster_packed_texture_polygon(
     PackedTextureRaster& result,
     const SourceWorld& world,
     std::span<const TexturedViewVertex> view_polygon,
-    const MipTexture& texture,
+    std::size_t texture_id,
     std::uint16_t face,
     TextureRasterMode mode,
     bool world_polygon
 )
 {
+    const auto& texture = world.packed_textures.at(texture_id);
     const auto clipped = clip_textured_frustum(view_polygon);
     if (clipped.size() < 3)
     {
         return;
     }
+    result.current_texture_id = texture_id;
+    unsigned mip_level = 0;
+    if (mode == TextureRasterMode::projective_block8_mipmaps && world_polygon)
+        mip_level = packed_mip_level(clipped, world.texture_infos.at(world.face_texture_infos.at(face)));
     std::vector<TexturedFixedPoint> polygon;
     polygon.reserve(clipped.size());
     for (const auto& point : clipped)
@@ -668,7 +668,7 @@ void raster_packed_texture_polygon(
         return TexturedFixedPoint{
             wrap_i16(first.x_q7 + (((second.x_q7 - first.x_q7) * factor_q10) >> 10)),
             sample_y_q7,
-            mode == TextureRasterMode::projective_block8
+            mode != TextureRasterMode::affine
                 ? perspective_interpolate_i16(
                       first.s_q4,
                       second.s_q4,
@@ -678,7 +678,7 @@ void raster_packed_texture_polygon(
                       1024
                   )
                 : interpolate_affine(first.s_q4, second.s_q4),
-            mode == TextureRasterMode::projective_block8
+            mode != TextureRasterMode::affine
                 ? perspective_interpolate_i16(
                       first.t_q4,
                       second.t_q4,
@@ -688,7 +688,7 @@ void raster_packed_texture_polygon(
                       1024
                   )
                 : interpolate_affine(first.t_q4, second.t_q4),
-            mode == TextureRasterMode::projective_block8
+            mode != TextureRasterMode::affine
                 ? perspective_interpolate_depth(first.depth_q6, second.depth_q6, factor_q10, 1024)
                 : interpolate_affine(first.depth_q6, second.depth_q6),
         };
@@ -765,7 +765,8 @@ void raster_packed_texture_polygon(
                 right.s_q4,
                 right.t_q4,
                 left.depth_q6,
-                right.depth_q6
+                right.depth_q6,
+                mip_level
             );
         }
     };
@@ -847,6 +848,7 @@ PackedTextureRaster render_packed_texture_pipeline(
     result.absolute_t_q4.resize(kLogicalPixels);
     result.depth_q6.assign(kLogicalPixels, std::numeric_limits<std::int16_t>::max());
     result.turbulent_pixels.resize(kLogicalPixels);
+    result.displayed_mips.resize(kLogicalPixels);
     result.turbulence_phase = quake_turbulence_phase(surface_time);
     for (const auto face : packet.source_faces)
     {
@@ -876,7 +878,7 @@ PackedTextureRaster render_packed_texture_pipeline(
                  coordinates[index].t_q4}
             );
         }
-        raster_packed_texture_polygon(result, world, polygon, world.packed_textures[texture_id], face, mode, true);
+        raster_packed_texture_polygon(result, world, polygon, texture_id, face, mode, true);
     }
     std::set<std::uint16_t> unique_faces;
     for (const auto face : result.faces)
@@ -1072,6 +1074,7 @@ Json liquid_lighting_inspection(const ReferenceFrame& frame, RenderMode mode)
     int pixels = 0;
     int affected = 0;
     int warped_pixels = 0;
+    bool level_zero_only = true;
     const bool warp = mode.liquid_turbulence == LiquidTurbulence::SnesQ4;
     const auto& albedo = warp ? frame.turbulent_texture_indices : frame.texture_indices;
     const auto& lightmapped = warp ? frame.turbulent_lightmap_texture_indices : frame.lightmap_texture_indices;
@@ -1096,6 +1099,8 @@ Json liquid_lighting_inspection(const ReferenceFrame& frame, RenderMode mode)
             continue;
         }
         ++pixels;
+        if (!frame.displayed_mips.empty() && frame.displayed_mips.at(pixel) != 0)
+            level_zero_only = false;
         affected += albedo.at(pixel) != lightmapped.at(pixel) ? 1 : 0;
         warped_pixels += frame.texture_indices.at(pixel) != frame.turbulent_texture_indices.at(pixel) ? 1 : 0;
         if (!runs.empty() && runs.back()[0].get<std::size_t>() + runs.back()[1].get<std::size_t>() == compact_pixel)
@@ -1116,7 +1121,8 @@ Json liquid_lighting_inspection(const ReferenceFrame& frame, RenderMode mode)
         {"width", width},
         {"height", height},
         {"layout", "compact-row-major"},
-        {"sampling", warp ? "source-exact-uv-snes-q4" : "source-level-zero-unwarped"},
+        {"sampling", warp ? "source-exact-uv-snes-q4" :
+                     level_zero_only ? "source-level-zero-unwarped" : "source-displayed-mip-unwarped"},
         {"turbulencePolicy", warp ? "snes-q4" : "none"},
         {"turbulenceApplied", mode.textures && warp},
         {"surfaceTime", frame.surface_time},

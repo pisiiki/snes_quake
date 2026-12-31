@@ -16,6 +16,55 @@ _VEC_BOTH_SCALAR_OUT = {2, 11}
 _VEC_BOTH_VEC_OUT = {7, 9}
 
 
+_PARM_SLOTS = frozenset((8, 14, 20, 26, 32, 38, 44, 50))
+_STORE_OPS = frozenset((31, 32, 33, 34, 35, 36))
+
+
+def _branch_targets(records: tuple, lo: int, hi: int) -> set[int]:
+    targets: set[int] = set()
+    for index in range(lo, hi):
+        token, a, b, _ = records[index]
+        if token == 0xFFFF or token & 1:
+            continue
+        op = token // 2
+        if op == 61 and a % 8 == 0:
+            targets.add(a // 8)
+        elif op in (49, 50) and b % 8 == 0:
+            targets.add(b // 8)
+    return targets
+
+
+def _indirect_field_offset(
+    records: tuple,
+    lo: int,
+    k: int,
+    callee_global: int,
+    globals_data: bytes,
+    writable_globals: set[int],
+    branch_targets: set[int],
+) -> int | None:
+    """Resolve `LOAD_FNC e.fld -> callee_global` directly or across OFS_PARM stores."""
+    probe = k - 1
+    while probe >= lo:
+        if (probe + 1) in branch_targets:
+            return None
+        token, _, b, c = records[probe]
+        if token == 0xFFFF or token & 1:
+            return None
+        op = token // 2
+        if op == 29 and c == callee_global:
+            if b not in writable_globals and b % 2 == 0 and b + 2 <= len(globals_data):
+                return _WORD.unpack_from(globals_data, b)[0]
+            return None
+        if op in _STORE_OPS and b in _PARM_SLOTS:
+            width = 6 if op == 32 else 2
+            if not (b <= callee_global < b + width):
+                probe -= 1
+                continue
+        return None
+    return None
+
+
 def _add_words(target: set[int], offset: int, count: int, valid: set[int]) -> None:
     for delta in range(0, count, 2):
         word = offset + delta
@@ -64,6 +113,14 @@ def _statement_rw(records: tuple, index: int, local_words: set[int],
     if 51 <= op <= 59:
         _add_words(rd, a, 2, local_words)
         return rd, wr, [index + 1]
+    if op == 71:
+        _add_words(rd, a, 6, local_words)
+        _add_words(rd, c, 2, local_words)
+        return rd, wr, []
+    if op == 70:
+        for word in (a, b, c):
+            _add_words(rd, word, 2, local_words)
+        return rd, wr, []
     if op == 60:
         _add_words(rd, a, 2, local_words)
         _add_words(rd, b, 2, local_words)
@@ -189,6 +246,7 @@ def _collect_field_function_targets(
     # 2. Scan initial edicts (flat prefix, monster roster, entrance tail) for all fields.
     # Collect the set of fields actually read by indirect LOAD_FNC + CALL sites.
     called_fields: set[int] = set()
+    all_branch_targets = _branch_targets(records, 0, len(records))
     for k, (token, a, _, _) in enumerate(records):
         if token == 0xFFFF or token & 1 or not 51 <= token // 2 <= 59:
             continue
@@ -196,10 +254,11 @@ def _collect_field_function_targets(
             fid, = _WORD.unpack_from(globals_data, a)
             if 0 < fid < len(descriptors):
                 continue
-        if k > 0 and records[k - 1][0] == 2 * 29 and records[k - 1][3] == a:
-            fld_off = records[k - 1][2]
-            if fld_off not in writable_globals and fld_off % 2 == 0 and fld_off + 2 <= len(globals_data):
-                called_fields.add(_WORD.unpack_from(globals_data, fld_off)[0])
+        fld = _indirect_field_offset(
+            records, 0, k, a, globals_data, writable_globals, all_branch_targets
+        )
+        if fld is not None:
+            called_fields.add(fld)
 
     qc_grunt = edict_constants["QC_GRUNT"]
     entrance_off = edict_constants["QC_ENTRANCE_INIT_OFFSET"]
@@ -281,6 +340,7 @@ def elide_nonrecursive_quakec_locals(
     non_tail_indirect: set[int] = set()
     for fid, (lo, hi) in ranges.items():
         callees: set[int] = set()
+        script_targets = _branch_targets(records, lo, hi)
         for k in range(lo, hi):
             token, a, b, c = records[k]
             if token == 0xFFFF or token & 1:
@@ -299,7 +359,9 @@ def elide_nonrecursive_quakec_locals(
                 owner = local_owner.get(oper)
                 if owner is not None and owner != fid:
                     disqualified.add(owner)
-            if 51 <= op <= 59:
+            if op in (70, 71) and c:
+                a = c  # Packed callbacks also contribute to recursion.
+            if 51 <= op <= 59 or (op in (70, 71) and c):
                 if a not in writable_globals and a % 2 == 0 and a + 2 <= len(globals_data):
                     callee_id, = _WORD.unpack_from(globals_data, a)
                     if 0 < callee_id < len(descriptors):
@@ -309,14 +371,13 @@ def elide_nonrecursive_quakec_locals(
                         continue
                 if _returns_zero_immediately(records, k + 1, lo, hi):
                     continue
-                if (field_targets is not None and k > lo
-                        and records[k - 1][0] == 2 * 29 and records[k - 1][3] == a):
-                    fld_off = records[k - 1][2]
-                    if fld_off not in writable_globals and fld_off % 2 == 0 and fld_off + 2 <= len(globals_data):
-                        fld, = _WORD.unpack_from(globals_data, fld_off)
-                        if fld not in opaque_fields:
-                            callees.update(field_targets.get(fld, ()))
-                            continue
+                if field_targets is not None and k > lo:
+                    fld = _indirect_field_offset(
+                        records, lo, k, a, globals_data, writable_globals, script_targets
+                    )
+                    if fld is not None and fld not in opaque_fields:
+                        callees.update(field_targets.get(fld, ()))
+                        continue
                 non_tail_indirect.add(fid)
         direct_calls[fid] = callees
 

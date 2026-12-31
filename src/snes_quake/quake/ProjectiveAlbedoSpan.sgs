@@ -170,6 +170,63 @@ TextureIntersectActiveEdgeProjectiveX:
         add     R5
         lm      R11, (TEXTURE_EDGE_RETURN)
         ret
+        nop
+  .if (BSP_RENDER_SCALE = 2) && .defined(PLAYABLE_EMPTY_COMPOSED) && .defined(PLAYABLE_PAIRED_WORLD_CODE) && .defined(PLAYABLE_PAIRED_CACHED_SHORT_SPANS) && .defined(PLAYABLE_PAIRED_TEXEL_REUSE) && (BSP_COMPOSED_CACHE_SELECTED_FACE_COUNT = 0) && .defined(PLAYABLE_SHORT_LIGHTMAP_CARRY) && .defined(PLAYABLE_PAIRED_FAST_INTERPOLATION) && .defined(BSP_WORLD_LIGHTMAP_CLOSED_GRID_PROVEN) && (BSP_WORLD_LIGHTMAP_CLOSED_GRID_PROVEN <> 0)
+; First non-empty row launcher for chunk 2+ of an already-paired T4 world face;
+; enters WorldPairedCache once so PairedT4NextRow handles remaining rows cached.
+T4ReplayPairedFirstRow:
+        movew   R1, (R10)
+        inc     R10
+        inc     R10
+        movew   R3, (R10)
+        inc     R10
+        from    R3
+        sub     R1
+        bmi     @PairedEmpty
+        inc     R10
+        iwt     R5, #GSU_TEXTURE_COORD_MAP_OFFSET
+        with    R5
+        add     R2
+        moveb   R0, (R5)
+        sm      (CONVEX_FORWARD_PTR), R10
+        sm      (CONVEX_RASTER_Y), R2
+        sm      (TEXTURE_LIGHTMAP_FAST_ROUTINE), R4
+        sm      (TEXTURE_SPAN_X), R1
+        sm      (TEXTURE_SPAN_END_X), R3
+        sm      (TEXTURE_PLOT_Y), R0
+        GSU_ABSOLUTE_GOTO WorldPairedCache
+@PairedEmpty:
+        dec     R4
+        bne     T4ReplayPairedFirstRow
+        inc     R2
+        GSU_ABSOLUTE_GOTO T4ReplayBufferedExit
+  .elseif (BSP_RENDER_SCALE = 3) && PACKET_SELECTOR_FAN_CACHE && .defined(PLAYABLE_MAP_ID)
+; Relocated out of PacketProjectionColdTail.i so inlined X3 ROM reciprocal fits before $0920.
+PacketProjectionLocalNonValidCold:
+        dec     R0
+        beq     PacketProjectionCachedBehind
+        nop
+    .if PACKET_BATCH_SELECTOR
+        GSU_ABSOLUTE_GOTO PacketBatchFanApplyFar
+    .else
+        GSU_ABSOLUTE_GOTO PacketProjectionApplyFar
+    .endif
+PacketProjectionCachedBehind:
+        from    R2
+        add     R2
+        iwt     R2, #PROJECTED
+        with    R2
+        add     R0
+        movew   R6, (R2)
+        from    R6
+        to      R2
+        add     R6
+    .if PACKET_BATCH_SELECTOR
+        GSU_ABSOLUTE_GOTO PacketBatchFanBehindWithFlag
+    .else
+        GSU_ABSOLUTE_GOTO PacketProjectionBehindWithFlag
+    .endif
+  .endif
 .else
         TextureAlbedoEdgeFraction
         sm      (CONVEX_FACTOR), R3
@@ -481,7 +538,7 @@ TextureLightmapOneAxisSample:
         and     R1
         iwt     R2, #128
         lm      R4, (LIGHTMAP_BLOCK_UL)
-.if (.defined(QUAKE_MSU_WORLD_KEEP) || .defined(PLAYABLE_SIGNED_LIGHTMAP_INTERPOLATION)) && (BSP_RENDER_SCALE = 2)
+.if (.defined(QUAKE_MSU_WORLD_KEEP) || .defined(PLAYABLE_SIGNED_LIGHTMAP_INTERPOLATION)) && ((BSP_RENDER_SCALE = 2) || (BSP_RENDER_SCALE = 3))
         GSU_ABSOLUTE_GOTO LightmapSampleHorizontalInterpolated, shared_delay
         with    R5
 .else
@@ -548,7 +605,7 @@ TextureLightmapBlock8Setup:
 TextureDivideQ12Lookup:
 TextureDivideQ12HotMirrorStart:
         iwt     R4, #GSU_DIVIDE_Q12_HOT_MIRROR_LOOKUP_ENTRIES+1
-  .if .defined(PLAYABLE_MAP_ID) && ((PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID))
+  .if .defined(PLAYABLE_MAP_ID) && ((PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID))
         from    R2
         sub     R4
         bcs     TextureDivideQ12HotMirrorMissCached
@@ -579,7 +636,7 @@ TextureDivideQ12HotMirrorStart:
         inc     R4
         inc     R4
         movew   R13, (R4)
-  .if .defined(PLAYABLE_MAP_ID) && ((PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID))
+  .if .defined(PLAYABLE_MAP_ID) && ((PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID))
         ; The explicitly addressed loads leave R0 at zero.
         inc     R0
   .else
@@ -601,25 +658,29 @@ TextureDivideQ12LoadedCold:
         move    R6, R13
         from    R8
         lmult
-        ; floor(product/32768) = high*2 + low bit 15.
+        ; LMULT leaves bit 15 of the low product in carry. The sign of
+        ; (R4 - numerator) XOR R4 compares its low 15 bits with R8.
+  .if .defined(PLAYABLE_MAP_ID) && ((PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID))
+        rol
+        with    R3
+        add     R0
+        from    R4
+        sub     R8
+        xor     R4
+        bpl     ClassifyClipOutcodeReturn
+        nop
+        GSU_ABSOLUTE_GOTO TextureDivideQ12CorrectionCold
+  .else
         with    R4
         add     R4
         rol
         with    R3
         add     R0
-  .if .defined(PLAYABLE_MAP_ID) && ((PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID))
-        ; R4 holds twice the low-15-bit residual. If the recovered residual
-        ; covers the numerator, rounding the reciprocal up did not change q.
-        from    R4
-        lsr
-        sub     R8
-        bcs     ClassifyClipOutcodeReturn
-        nop
-        GSU_ABSOLUTE_GOTO TextureDivideQ12CorrectionCold
-  .elseif .defined(PLAYABLE_Q12_QUOTIENT_PROOF)
+    .ifdef PLAYABLE_Q12_QUOTIENT_PROOF
         GSU_ABSOLUTE_GOTO TextureDivideQ12CheckEstimate
-  .else
+    .else
         GSU_ABSOLUTE_GOTO TextureDivideQ12CorrectionCold
+    .endif
   .endif
 .else
 TextureLightmapBlock8SetupOrdinary:
@@ -637,25 +698,24 @@ TextureLightmapBlock8SetupOrdinary:
 TextureLightmapBlock8SetupShared:
         sm      (TEXTURE_COORD_RETURN), R3
         iwt     R6, #$2000
-        iwt     R11, #$E000
         lm      R1, (TEXTURE_SPAN_S)
         from    R5
         sub     R1
         move    R5, R1
+        to      R7
         lmult
-        move    R7, R0
         move    R9, R4
-        to      R1
-        and     R11
+        ; Fractional carries are multiples of $2000. The signed step lies
+        ; in [0,$0FFF] or [$F000,$FFFF], the same carry bucket as 0/$E000.
+        move    R1, R7
         lm      R2, (TEXTURE_SPAN_T)
         from    R10
         sub     R2
+        to      R8
         lmult
         move    R6, R2
-        move    R8, R0
         move    R3, R4
-        to      R2
-        and     R11
+        move    R2, R8
         move    R12, #8
 TextureBuildCoordinateOrdinaryStart:
         iwt     R10, #GSU_TEXTURE_BLOCK_COORDS_OFFSET+4

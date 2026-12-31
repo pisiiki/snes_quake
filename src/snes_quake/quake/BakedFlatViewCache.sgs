@@ -16,12 +16,12 @@
         iwt     R5, #PACKET_VIEW_CACHE
   .if !alias_depth
         sm      (CONVEX_INPUT_PTR), R8
-        iwt     R13, #Vertex
+        iwt     R13, #.loword(Vertex)
         sm      (CONVEX_COUNT), R12
   .else
         move    R9, #0
         sm      (TEXTURE_CUR_S), R9
-        iwt     R13, #Vertex
+        iwt     R13, #.loword(Vertex)
         sm      (TEXTURE_CUR_T), R9
   .endif
 Vertex:
@@ -83,8 +83,17 @@ FlatX3WorldScreenClipped:
         sm      (TEXTURE_FACE_RETURN), R0
         iwt     R1, #BakedFaceSampler
         sm      (TEXTURE_SAMPLE_ROUTINE), R1
+  .ifdef START_X3_BAKED_GENERAL
         move    R10, R11
         lm      R12, (CONVEX_SCREEN_COUNT)
+  .else
+        from    R10
+        sub     R11
+        lsr
+        with    R12
+        add     R0
+        move    R10, R11
+  .endif
 .endif
 BakedLoadE1M1X3FlatContourBody:
         BakedCopyFlatViewCache 0, 1

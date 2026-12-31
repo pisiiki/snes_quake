@@ -1,12 +1,33 @@
 .ifndef __QUAKE_VIEW_DOT_ARITHMETIC_I__
 __QUAKE_VIEW_DOT_ARITHMETIC_I__ = 1
 
+.macro BSP_VIEW_LOAD_COEFFICIENT coefficient, site
+  .ifblank site
+        lm R6, (coefficient)
+  .else
+    .if .defined(VISIBILITY_STREAM_REMAP) && PACKET_BATCH_SELECTOR
+        .assert (.loword(site + 1) & 1) = 0, lderror, "Unaligned view coefficient"
+        iwt R6, #0
+    .else
+        lm R6, (coefficient)
+    .endif
+  .endif
+.endmacro
+
+.macro BSP_VIEW_DOT_FIRST axis, coefficient, site
+        ; LMULT can write the high word straight to the accumulator.
+        BSP_VIEW_LOAD_COEFFICIENT coefficient, site
+        from axis
+        to R7
+        lmult
+        move R12, R4
+.endmacro
 .macro BSP_VIEW_DOT_SAVE
         move R12, R4
         move R7, R0
 .endmacro
-.macro BSP_VIEW_DOT_PRODUCT axis, coefficient
-        lm R6, (coefficient)
+.macro BSP_VIEW_DOT_PRODUCT axis, coefficient, site
+        BSP_VIEW_LOAD_COEFFICIENT coefficient, site
         from axis
         lmult
 .endmacro

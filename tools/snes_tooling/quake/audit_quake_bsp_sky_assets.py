@@ -1102,7 +1102,7 @@ def build_report(
     else:
         markers = ()
 
-    if world_metadata.get("target", {}).get("mode") == "fly":
+    if world_metadata.get("target", {}).get("mode") == "map":
         from types import SimpleNamespace
         replay = SimpleNamespace(frames=(), source_pose_count=0, stride=10)
     else:
@@ -1152,9 +1152,9 @@ def build_report(
                 "source": "unpaused NTSC VBlank phase oracle",
                 "claimsExactServerTime": False,
                 "videoHz": sky.SNES_NTSC_FRAMES_PER_SECOND,
-                "fractionBits": sky.FLY_CLOCK_FRACTION_BITS,
-                "phaseStepQ16": sky.FLY_CLOCK_PHASE_STEP_Q16,
-                "fractionStepQ8": sky.FLY_CLOCK_FRACTION_STEP_Q8,
+                "fractionBits": sky.LIVE_CLOCK_FRACTION_BITS,
+                "phaseStepQ16": sky.LIVE_CLOCK_PHASE_STEP_Q16,
+                "fractionStepQ8": sky.LIVE_CLOCK_FRACTION_STEP_Q8,
             },
         },
         "skyTexture": {

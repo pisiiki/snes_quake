@@ -55,6 +55,55 @@ PlayableArchiveExpectedEnd:
 .assert PlayableArchiveExpectedEnd-PlayableArchiveExpected = 20, error, "Playable binding must be 16 bytes"
 PlayableMsuSignature:
         .byte "S-MSU1"
+
+; LEVEL follows campaign order, but the draft and handoff keep stable IDs.
+; The installed registry is a prefix of E1M1, E1M3, START, E1M2, E1M4.
+PlayableMenuNextMapById:
+.if PLAYABLE_MAP_COUNT >= 4
+        .byte PLAYABLE_E1M2_MAP_ID
+.else
+        .byte PLAYABLE_E1M3_MAP_ID
+.endif
+.if PLAYABLE_MAP_COUNT = 5
+        .byte PLAYABLE_E1M4_MAP_ID
+.elseif PLAYABLE_MAP_COUNT >= 3
+        .byte PLAYABLE_START_MAP_ID
+.else
+        .byte PLAYABLE_E1M1_MAP_ID
+.endif
+.if PLAYABLE_MAP_COUNT >= 3
+        .byte PLAYABLE_E1M1_MAP_ID
+.endif
+.if PLAYABLE_MAP_COUNT >= 4
+        .byte PLAYABLE_E1M3_MAP_ID
+.endif
+.if PLAYABLE_MAP_COUNT = 5
+        .byte PLAYABLE_START_MAP_ID
+.endif
+PlayableMenuPreviousMapById:
+.if PLAYABLE_MAP_COUNT >= 3
+        .byte PLAYABLE_START_MAP_ID
+.else
+        .byte PLAYABLE_E1M3_MAP_ID
+.endif
+.if PLAYABLE_MAP_COUNT >= 4
+        .byte PLAYABLE_E1M2_MAP_ID
+.else
+        .byte PLAYABLE_E1M1_MAP_ID
+.endif
+.if PLAYABLE_MAP_COUNT = 5
+        .byte PLAYABLE_E1M4_MAP_ID
+.elseif PLAYABLE_MAP_COUNT >= 3
+        .byte PLAYABLE_E1M3_MAP_ID
+.endif
+.if PLAYABLE_MAP_COUNT >= 4
+        .byte PLAYABLE_E1M1_MAP_ID
+.endif
+.if PLAYABLE_MAP_COUNT = 5
+        .byte PLAYABLE_E1M3_MAP_ID
+.endif
+.assert PlayableMenuPreviousMapById-PlayableMenuNextMapById = PLAYABLE_MAP_COUNT, error, "LEVEL next table size"
+.assert *-PlayableMenuPreviousMapById = PLAYABLE_MAP_COUNT, error, "LEVEL previous table size"
 .segment "CODE"
 ; Pure queue operation shared by foreground portal and NMI menu wrappers.
 ; A is an explicit registry ID; zero remains the valid E1M1 destination.
@@ -81,21 +130,18 @@ PlayableRequestMapLong:
 
 PlayableMenuPreviousMap:
         RW_assume a16i16
-        lda     runtime_menu_draft_map
-        bne     :+
-        lda     #PLAYABLE_MAP_COUNT
-:
-        dec
+        ldx     runtime_menu_draft_map
+        RW      a8
+        lda     f:PlayableMenuPreviousMapById,x
         bra     PlayableMenuStoreMap
 
 PlayableMenuNextMap:
         RW_assume a16i16
-        lda     runtime_menu_draft_map
-        inc
-        cmp     #PLAYABLE_MAP_COUNT
-        bcc     PlayableMenuStoreMap
-        lda     #0
+        ldx     runtime_menu_draft_map
+        RW      a8
+        lda     f:PlayableMenuNextMapById,x
 PlayableMenuStoreMap:
+        ; The draft is initialized from a 16-bit ID with a zero high byte.
         sta     runtime_menu_draft_map
         jmp     RefreshRuntimeMenuOAM
 
@@ -142,7 +188,7 @@ PlayableInitMenuPreferences:
         sta     runtime_walk
   .endif
 .else
-        lda     #1
+        lda     #0                      ; Easy until a menu or START trigger selects another skill.
         sta     quake_skill_selected
 .endif
         lda     #RUNTIME_MENU_TECHNIQUE_TEXTURED_LIGHTMAP
@@ -151,8 +197,8 @@ PlayableInitMenuPreferences:
         sta     dynamic_brushes_enabled
         lda     #BSP_RENDER_ENTITIES_SUPPORTED
         sta     mdl_entities_enabled
-        lda     #RUNTIME_MENU_PLAYBACK_FLY
-        sta     fly_playback_mode
+        lda     #VIEWPORT_X2
+        sta     viewport_mode
         lda     f:PLAYABLE_HANDOFF
         cmp     #PLAYABLE_HANDOFF_MAGIC0
         bne     @NoHandoff
@@ -221,8 +267,8 @@ PlayableInitMenuPreferences:
         pla
         bit     #(PLAYABLE_HANDOFF_RENDER_X3 >> 8)
         beq     @Clear
-        lda     #RUNTIME_MENU_PLAYBACK_FLY3X
-        sta     fly_playback_mode
+        lda     #VIEWPORT_X3
+        sta     viewport_mode
 @Clear:
         lda     #0
         sta     f:PLAYABLE_HANDOFF
@@ -290,8 +336,8 @@ PlayableServiceSwitch:
         ora     dynamic_brushes_enabled
         xba
         ora     technique
-        ldx     fly_playback_mode
-        cpx     #RUNTIME_MENU_PLAYBACK_FLY3X
+        ldx     viewport_mode
+        cpx     #VIEWPORT_X3
         bne     :+
         ora     #PLAYABLE_HANDOFF_RENDER_X3
 :
@@ -364,7 +410,7 @@ PlayableClearFxRam:
         lda     #$FFFE
         mvn     #$71, #$71
         plb
-.if PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID
+.if PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID || PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID
         jsr     CampaignWrite
 .endif
         RW_pull
@@ -388,10 +434,9 @@ PlayableCopyInlineExtended:
         adc     #7
         sta     1,s                     ; RTL skips all eight inline bytes.
         RW      a8
-        lda     3,s                     ; Descriptor's actual program bank.
         phb
-        pha
-        plb
+        phk
+        plb                             ; Module DB reaches LoRAM/MMIO mirrors.
         lda     playable_archive_busy
         beq     :+
         lda     #5
@@ -420,30 +465,23 @@ PlayableCopyInlineExtended:
         plx
         RW      a8
 @KernelReady:
-        lda     a:$0000,x
-        sta     playable_archive_seek
-        inx
-        lda     a:$0000,x
-        sta     playable_archive_seek+1
-        inx
-        lda     a:$0000,x
-        sta     playable_archive_seek+2
-        inx
-        lda     a:$0000,x
-        sta     PlayableCopyDestination
-        inx
-        lda     a:$0000,x
-        sta     PlayableCopyDestination+1
-        inx
-        lda     a:$0000,x
-        sta     PlayableCopyDestination+2
-        inx
+        lda     4,s                     ; Descriptor's actual program bank (may be HiROM).
+        pha
+        plb
         RW      a16
         lda     a:$0000,x
-        sta     playable_copy_remaining
-        sta     PlayableCopyLength
-        plb
-        phb
+        sta     f:playable_archive_seek
+        lda     a:$0002,x
+        RW      a8
+        sta     f:playable_archive_seek+2
+        xba
+        sta     f:PlayableCopyDestination
+        RW      a16
+        lda     a:$0004,x
+        sta     f:PlayableCopyDestination+1
+        lda     a:$0006,x
+        sta     f:playable_copy_remaining
+        sta     f:PlayableCopyLength
         phk
         plb                             ; Module DB reaches LoRAM/MMIO mirrors.
         RW      a8
@@ -490,7 +528,7 @@ PlayableCopyKernelEnd:
 .assert PlayableCopyKernelAfterStore - PlayableCopyKernelStore = 4, error, "Checked copy store operand changed"
 .assert PlayableCopyKernelAfterLimit - PlayableCopyKernelLimit = 3, error, "Checked copy length operand changed"
 
-.if .defined(PLAYABLE_FINE_FOOTING_SEEK) || .defined(PLAYABLE_LIGHTMAP_COLORMAP_SEEK) || .defined(PLAYABLE_MAP_SOUND_SEEK)
+.if .defined(PLAYABLE_FINE_FOOTING_SEEK) || .defined(PLAYABLE_LIGHTMAP_COLORMAP_SEEK) || .defined(PLAYABLE_MAP_SOUND_SEEK) || .defined(PLAYABLE_SMPCODE_SEEK)
 ; A16 entry/return, caller already owns the module DB mirror. Boot's
 ; static overlays initialized the checked LoRAM copy kernel.
 PlayableSeekExclusiveLong:

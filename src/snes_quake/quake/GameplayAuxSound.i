@@ -44,7 +44,9 @@ GAMEPLAY_TRANSFER_BULK_RUN = $60    ; Above the libSFX direct-page driver.
 INDUSTRIAL_FOREGROUND_CAPACITY = 2907
 GAMEPLAY_STREAM_WEAPON = $fe         ; Replace only the weapon-channel BRR slot.
 GAMEPLAY_SAMPLE_IPL = $ff            ; Reload the level-specific audio slot.
+GAMEPLAY_PCM_TELEPORT_FIRST = 16     ; misc/r_tele1.wav .. r_tele5.wav
 GAMEPLAY_PCM_NAIL_FIRE = 23          ; Full-bandwidth player Nailgun, separate from SPC impact playback.
 GAMEPLAY_PCM_ARMOR_PICKUP = 24       ; Centered stock pickup on the player's item channel.
+GAMEPLAY_PCM_KEY_PICKUP = 48         ; Centered stock silver key pickup (misc/medkey.wav).
 GAMEPLAY_PICKUP_ARMOR = 3            ; Selector for the shared health/armor dispatch.
 .endif

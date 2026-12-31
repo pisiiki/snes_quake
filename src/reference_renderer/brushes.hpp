@@ -141,7 +141,8 @@ ReferenceFrame render_source_reference_with_brushes(
     std::size_t sample_index,
     double server_time,
     bool flat,
-    bool enabled
+    bool enabled,
+    bool mipmaps = false
 );
 
 ReferenceFrame render_source_reference_with_brushes(
@@ -153,7 +154,8 @@ ReferenceFrame render_source_reference_with_brushes(
     std::size_t sample_index,
     bool flat,
     bool enabled,
-    std::optional<double> surface_time = std::nullopt
+    std::optional<double> surface_time = std::nullopt,
+    bool mipmaps = false
 );
 
 bool run_brush_reference_self_test();

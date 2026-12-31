@@ -1,5 +1,5 @@
 ; Decode/normalize immutable phase exactly once per surviving-sky compositor.
-; This helper is x2 only. Live Fly retains its existing native Q24 time oracle;
+; This helper is x2 only. Gameplay retains its existing native Q24 time oracle;
 ; demo and saved-frame replay supply the complete independent binary32 phase.
 SkyFloatPreparePhase:
         sm      (SF_PHASE_RETURN), R11

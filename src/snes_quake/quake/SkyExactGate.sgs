@@ -71,6 +71,8 @@ SkyCheckColorEnvelope:
         bne     @Different
         nop
 @ProvedSame:
+        move    R0, #1
+        sm      (SF_CHUNK_EXACT), R0
         .repeat 11, reg
           lm    R3+reg, (SF_GATE_REGS+reg*2)
         .endrepeat
@@ -183,4 +185,5 @@ SkyExactRestartChunk:
         sm      (SKY_CHUNK_X), R0
         move    R0, #1
         sm      (SF_CHUNK_EXACT), R0
-        GSU_ABSOLUTE_GOTO SkyReloadChunkPixels
+        GSU_ABSOLUTE_GOTO SkyReloadChunkPixels, shared_delay
+        cache

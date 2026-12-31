@@ -19,9 +19,9 @@ import zlib
 import numpy as np
 
 from snes_tooling import Workspace
+from snes_tooling.workspace import primary_checkout
 from snes_tooling.quake.quake_assets import decode_positions
 from snes_tooling.quake.quake_mdl_conversion import convert_master, CONVERSION_VERSION
-from snes_tooling.shared.host_resources import physical_core_count
 
 HEADER = struct.Struct('<4sHHhhHH32s32s')
 
@@ -40,7 +40,7 @@ class MdlBakeContext:
                           for n, shift in enumerate((0, 5, 10)))
                       for i in range(0, 768, 3))
         root = cache_root or os.environ.get('SNES_MDL_BAKE_CACHE') or (
-            Workspace.discover().root / 'tmp/cache/quake-mdl-bakes')
+            primary_checkout(Workspace.discover().root) / 'tmp/cache/quake-mdl-bakes')
         return cls(words, str(Path(root).resolve()))
 
     def for_model(self, model):
@@ -239,12 +239,16 @@ def converted_billboard(model, frame, view, density, model_id, context):
     return BillboardSprite(width, height, left, top, pixels, ww, wh, model_id, frame, view)
 
 
-def _retain_model(task):
-    name, model, context, density = task
-    context = context.for_model(model)
+# Preserve per-frame cache keys and manifest order; schedule long models in
+# independent blocks instead of pinning every frame to one process.
+FRAMES_PER_JOB = 8
+
+
+def _retain_model_chunk(task):
+    model, context, density, first, end = task
     records = []
     conversions = []
-    for frame in range(len(model.frames)):
+    for frame in range(first, end):
         for view in range(8):
             bundle = load_master(model, frame, view, context)
             pixels, left, top, digest = bundle
@@ -255,19 +259,41 @@ def _retain_model(task):
             conversions.append(dict(frame=frame, view=view, sha256=converted_sha,
                                     masterSha256=digest, width=encoded.shape[1], height=encoded.shape[0],
                                     **metrics))
-    return dict(name=name, modelSha256=context.model_key, sourceFrames=len(model.frames),
-                rasterizerSha256=rasterizer_key(), masters=records, conversions=conversions)
+    return records, conversions
 
 
 def retain_complete_bakes(models, context, *, density=1, workers=None):
     from snes_tooling.quake.quake_billboard_assets import SprModel
-    tasks = [(name, model, context, density) for name, model in sorted(models.items()) if not isinstance(model, SprModel)]
-    count = min(workers or physical_core_count(), len(tasks))
-    if count > 1:
-        with ProcessPoolExecutor(max_workers=count) as pool:
-            records = list(pool.map(_retain_model, tasks))
-    else:
-        records = list(map(_retain_model, tasks))
+    from snes_tooling.quake.quake_mdl_schedule import client_chunks, worker_count
+
+    records = []
+    work = []
+    for name, model in sorted(models.items()):
+        if isinstance(model, SprModel):
+            continue
+        model_context = context.for_model(model)
+        count = len(model.frames)
+        index = len(records)
+        records.append(dict(name=name, modelSha256=model_context.model_key, sourceFrames=count,
+                            rasterizerSha256=rasterizer_key(), masters=[], conversions=[]))
+        for first in range(0, count, FRAMES_PER_JOB):
+            work.append((index, count, (model, model_context, density, first,
+                                        min(count, first + FRAMES_PER_JOB))))
+    # Submit the largest models first to reduce the tail. Restore the original
+    # frame/view order for the two byte-bound inventories below.
+    work.sort(key=lambda item: (-item[1], item[0], item[2][3]))
+    jobs = [job for _, _, job in work]
+    count = min(workers or worker_count(), len(jobs))
+    chunks = client_chunks(jobs) if jobs and workers is None else None
+    if chunks is None:
+        if count > 1:
+            with ProcessPoolExecutor(max_workers=count) as pool:
+                chunks = list(pool.map(_retain_model_chunk, jobs))
+        else:
+            chunks = list(map(_retain_model_chunk, jobs))
+    for (index, _, _), (masters, conversions) in zip(work, chunks, strict=True):
+        records[index]['masters'].extend(masters)
+        records[index]['conversions'].extend(conversions)
     converted_records = [dict(name=r['name'], modelSha256=r['modelSha256'],
                               sourceFrames=r['sourceFrames'], conversions=r.pop('conversions')) for r in records]
     inventory = dict(schema='quake-mdl-quarter-unit-masters-v1', worldUnitsPerSample=.25,
@@ -278,7 +304,7 @@ def retain_complete_bakes(models, context, *, density=1, workers=None):
     path = Path(context.cache_root)/'inventories'/f'{digest}.json'
     path.parent.mkdir(parents=True, exist_ok=True)
     if not path.exists():
-        path.write_bytes(payload)
+        publish_bake(path, payload)
     converted = dict(schema=CONVERSION_VERSION, masterInventorySha256=digest,
                      converterSha256=converter_key(context.palette_words, density),
                      worldUnitsPerStoredTexel=density, models=converted_records)
@@ -286,7 +312,7 @@ def retain_complete_bakes(models, context, *, density=1, workers=None):
     converted_digest = hashlib.sha256(converted_payload).hexdigest()
     converted_path = Path(context.cache_root)/'inventories'/f'{converted_digest}.json'
     if not converted_path.exists():
-        converted_path.write_bytes(converted_payload)
+        publish_bake(converted_path, converted_payload)
     return dict(schema=inventory['schema'], worldUnitsPerSample=.25,
                 modelCount=inventory['modelCount'], frameCount=inventory['frameCount'],
                 masterCount=inventory['masterCount'], inventorySha256=digest,

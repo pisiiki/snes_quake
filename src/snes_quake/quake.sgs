@@ -1,19 +1,30 @@
-; SuperFX flat-span renderer for the E1M3 BSP scene.
+; Standalone builds retain the diagnostic 4bpp renderer.
+.ifndef GSU_RENDERER_TELEMETRY
+GSU_RENDERER_TELEMETRY = 1
+.endif
 
 .include "libSFX.i"
 .include "GSU_Cache.i"
 .include "GSU_Primitives.i"
 .include "MemoryMap.i"
-.ifdef E1M1_FLY_LARGE_PACKET
+.ifdef E1M1_LARGE_PACKET
 PLAYABLE_SIGNED_LIGHTMAP_INTERPOLATION = 1
 PLAYABLE_LIGHTMAP_ZERO_T = 1
 .endif
 .include "quake/Viewport.i"
+.if .defined(PLAYABLE_MAP_ID) && (BSP_RENDER_SCALE = 3)
+  .ifndef PLAYABLE_SIGNED_LIGHTMAP_INTERPOLATION
+PLAYABLE_SIGNED_LIGHTMAP_INTERPOLATION = 1
+  .endif
+  .ifndef PLAYABLE_LIGHTMAP_ZERO_T
+PLAYABLE_LIGHTMAP_ZERO_T = 1
+  .endif
+.endif
 ; The fast sampler keeps separate S/T masks in both E1M1 view scales.
-.if (.defined(E1M1_FLY_LARGE_PACKET) && (BSP_RENDER_SCALE = 2)) || (.defined(PLAYABLE_E1M1_X3_WORLD_CLIP) && (BSP_RENDER_SCALE = 3))
+.if (.defined(E1M1_LARGE_PACKET) && (BSP_RENDER_SCALE = 2)) || (.defined(PLAYABLE_E1M1_X3_WORLD_CLIP) && (BSP_RENDER_SCALE = 3))
 PLAYABLE_RECTANGULAR_POT_SAMPLER = 1
 .endif
-.include "Data/Fly3x/WorldLightmapProof.i"
+.include "Data/X3/WorldLightmapProof.i"
 .include "Data/QuakeBSPWeaponSpritesMask.i"
 
 ; Prefer the GSU's shorter equivalent encoding whenever a direct word access
@@ -79,6 +90,9 @@ Next:
   .ifdef PLAYABLE_SWITCHED_LIGHTS
         jal     DecodeSwitchedGridCount
         nop
+  .elseif .defined(CASTLE_LIGHT_STRIDE)
+        jal     CastleGridCount
+        nop
   .else
         lm      R6, (LIGHTMAP_HEIGHT)
         with    R0
@@ -125,8 +139,19 @@ Next:
   .endif
 .endmacro
 
-.if .defined(QUAKE_MSU_WORLD_KEEP) || .defined(PLAYABLE_LAZY_WORLD_LIGHTMAP)
+; When paired world rendering handles world spans on start/e1m1, keeping
+; TextureDivideQ12Lookup and TextureDivideQ12LoadedCached in the lightmap cache
+; outperforms caching MsuLightmapBlock8Cache.
+.if .defined(QUAKE_MSU_WORLD_KEEP)
 QUAKE_CACHED_LIGHTMAP_BLOCK8 = 1
+.elseif .defined(PLAYABLE_LAZY_WORLD_LIGHTMAP)
+  .ifdef PLAYABLE_MAP_ID
+    .if (!.defined(PLAYABLE_PAIRED_WORLD_CODE)) || .defined(PLAYABLE_SAME_T_LIGHTMAP_BLOCK) || ((PLAYABLE_MAP_ID <> PLAYABLE_START_MAP_ID) && (PLAYABLE_MAP_ID <> PLAYABLE_E1M1_MAP_ID))
+QUAKE_CACHED_LIGHTMAP_BLOCK8 = 1
+    .endif
+  .elseif (!.defined(PLAYABLE_PAIRED_WORLD_CODE)) || .defined(PLAYABLE_SAME_T_LIGHTMAP_BLOCK)
+QUAKE_CACHED_LIGHTMAP_BLOCK8 = 1
+  .endif
 .endif
 
 .ifdef PLAYABLE_LAZY_WORLD_LIGHTMAP
@@ -161,6 +186,25 @@ PAIR_PIXEL_REPEAT = 1
 .if .defined(PLAYABLE_PAIRED_WORLD_CODE) && ((BSP_RENDER_SCALE = 2) || ((BSP_RENDER_SCALE = 3) && .defined(PLAYABLE_E1M1_SHADED_PROJECTOR))) && .defined(PLAYABLE_PAIRED_CACHED_SHORT_SPANS) && .defined(PLAYABLE_PAIRED_TEXEL_REUSE) && (BSP_COMPOSED_CACHE_SELECTED_FACE_COUNT = 0) && .defined(PLAYABLE_SHORT_LIGHTMAP_CARRY) && .defined(PLAYABLE_PAIRED_FAST_INTERPOLATION) && .defined(BSP_WORLD_LIGHTMAP_CLOSED_GRID_PROVEN) && (BSP_WORLD_LIGHTMAP_CLOSED_GRID_PROVEN <> 0)
 PAIR_CACHED_T4_LOOP = 1
 .endif
+.if .defined(PLAYABLE_PAIRED_CARRY_TABLE) && .defined(PAIR_CACHED_T4_LOOP) && .defined(PLAYABLE_EMPTY_COMPOSED) && !.defined(PAIR_PIXEL_REPEAT)
+PAIR_CARRY_BITS = 1
+.endif
+.ifdef PLAYABLE_MAP_ID
+  .if (BSP_RENDER_SCALE = 2) && .defined(PLAYABLE_EMPTY_COMPOSED) && .defined(PLAYABLE_PAIRED_WORLD_CODE) && ((PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID))
+PLAYABLE_ALIAS_MASK_DEPTH_CACHE = 1
+  .elseif .defined(PLAYABLE_E1M1_MAP_ID) && (BSP_RENDER_SCALE = 3)
+PLAYABLE_ALIAS_MASK_DEPTH_CACHE = .defined(PLAYABLE_EMPTY_COMPOSED) && .defined(PLAYABLE_PAIRED_WORLD_CODE) && ((PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID))
+  .else
+PLAYABLE_ALIAS_MASK_DEPTH_CACHE = .defined(PLAYABLE_EMPTY_COMPOSED) && .defined(PLAYABLE_PAIRED_WORLD_CODE) && .defined(QC_NAIL_COUNT) && (BSP_RENDER_SCALE = 2)
+  .endif
+.else
+PLAYABLE_ALIAS_MASK_DEPTH_CACHE = 0
+.endif
+.if .defined(PLAYABLE_MAP_ID) && .defined(PLAYABLE_E1M2_MAP_ID)
+  .if (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID) && PLAYABLE_ALIAS_MASK_DEPTH_CACHE && .defined(PLAYABLE_BRUSH_STAGE_ROM_BANK) && .defined(PLAYABLE_EMPTY_COMPOSED) && .defined(PLAYABLE_PAIRED_WORLD_CODE)
+PLAYABLE_BRUSH_MASK_POLY_CACHE = 1
+  .endif
+.endif
 .include "quake/TextureRasterAndSampling.sgs"
 ; Keep the shared lightmapped helpers adjacent to their callers. The standalone
 ; albedo span follows them so its independent code cannot perturb that layout.
@@ -187,18 +231,16 @@ ClassifyClipOutcodeReturn:
 .include "quake/TextureTailHelpers.sgs"
 .include "quake/SkyRenderer.sgs"
 .include "quake/t4/Renderer.sgs"
-; Fly-only painter code has a deferred overlay so ordered boot does not copy
-; code it cannot execute. Its run address follows the qualified brush image.
-.include "quake/FlyAliasVisibility.sgs"
-.include "quake/fly_full/Renderer.sgs"
-.include "quake/fly_full/BrushDepthView.sgs"
+; Sprite occlusion and brush helpers share the tail of the brush overlay.
+.include "quake/AliasVisibility.sgs"
+.include "quake/occlusion/BrushHelpers.sgs"
+.include "quake/occlusion/BrushDepthView.sgs"
 .include "quake/t4/Faces.sgs"
 .include "quake/t4/Raster.sgs"
 .include "quake/t4/Projection.sgs"
 .include "quake/t4/ReplayBounds.sgs"
 .include "quake/t4/Sampling.sgs"
 .include "quake/t4/DynamicBrush.sgs"
-.include "quake/fly_full/BrushPVS.sgs"
 .include "quake/DynamicBrushCachedSpan.sgs"
 .include "quake/UntexturedLightmap.sgs"
 ; Append the marker-only replay after established RAM code and cache windows.
@@ -206,10 +248,10 @@ ClassifyClipOutcodeReturn:
 
 ; Both copies assemble at the established RAM overlay addresses. Only their
 ; ROM load images and private symbols differ; the selected image is installed
-; at a fly-resolution transition while the GSU is stopped.
-.include "quake/fly_full/MaskLightmapCold.sgs"
+; at a viewport transition while the GSU is stopped.
+.include "quake/occlusion/MaskLightmapCold.sgs"
 
-.include "Data/Fly3x/quake.sgs.inc"
+.include "Data/X3/quake.sgs.inc"
 .if .defined(PLAYABLE_PAIRED_WORLD_CODE) && ((BSP_RENDER_SCALE = 2) || ((BSP_RENDER_SCALE = 3) && .defined(PLAYABLE_E1M1_SHADED_PROJECTOR)))
 .include "quake/PairedWorldLightmap.sgs"
 .endif
@@ -230,7 +272,9 @@ ClassifyClipOutcodeReturn:
 .include "quake/BrushProjectedReuseROM.sgs"
 
 .if BSP_RENDER_SCALE = 2
+.ifndef PLAYABLE_WEAPON_OBJ
 .include "quake/WeaponBlitX2.sgs"
+.endif
 .ifdef PLAYABLE_FX3_PLANE_DISTANCE
 .include "quake/CollisionFx3.sgs"
 .endif
@@ -247,6 +291,53 @@ ClassifyClipOutcodeReturn:
 .include "quake/DeathView.sgs"
 .endif
 
-.if .defined(PLAYABLE_RESIDENT_WORLD) && (BSP_RENDER_SCALE = 2) && !BSP_ALIAS_LIVE_POSES
+.if .defined(PLAYABLE_RESIDENT_WORLD) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_RESIDENT_WORLD_X3))
+  .if !BSP_ALIAS_LIVE_POSES
 .include "quake/BrushResidentWorld.sgs"
+  .elseif .defined(QC_SECRET_DOOR_COUNT)
+.pushseg
+.segment "GSU_ALIAS_VISIBILITY_CODE"
+.include "quake/BrushLiveResidentWorld.sgs"
+.popseg
+  .endif
+.endif
+.include "quake/FlatX3ColdHelpers.sgs"
+.ifdef BRUSH_REPEAT_MASK
+.include "quake/occlusion/BrushRepeatMask.sgs"
+.endif
+.if .defined(BRUSH_STAGE_COVERAGE) && (BSP_RENDER_SCALE = 2)
+.include "quake/BrushStageCoverage.sgs"
+.endif
+
+.if .defined(PLAYABLE_MAP_ID) && BSP_QUAKEC_GAMEPLAY && (BSP_RENDER_SCALE = 2)
+.segment "GSU_AUX_CODE"
+ClearFreshX2PairSetup:
+        cache
+        iwt     R13, #ClearFreshX2Pair
+ClearFreshX2Pair:
+        movew   (R10), R0
+        inc     R10
+        inc     R10
+        movew   (R10), R0
+        inc     R10
+        loop
+        inc     R10
+        move    R0, #1
+        ramb
+.ifdef PLAYABLE_RESIDENT_WORLD
+        dec     R0
+        sm      (GSU_RESIDENT_WORLD_STATUS), R0
+.endif
+        jmp     R9
+        nop
+.assert (BSP_VIEW_STAGE_BYTES .mod 4) = 0, error, "X2 stage bytes must be 4-byte aligned"
+.assert GSU_OUTPUT_OFFSET = 0, error, "X2 clear assumes GSU_OUTPUT at $0000"
+.endif
+
+.ifdef PLAYABLE_EMPTY_COMPOSED
+  ; Keep both scale variants free of the standalone prelit path, even if a
+  ; future edit restores a handler that no playable caller currently uses.
+  .assert !(.defined(BrushTryRenderComposedWorldFace) || .defined(TextureTryRenderComposedFace)), error, "Playable composed face gate linked"
+  .assert !(.defined(TextureSelectComposedSurface) || .defined(TexturePublishComposedQ12Routes)), error, "Playable composed lookup linked"
+  .assert !(.defined(TextureComposedSpanStart) || .defined(TextureComposedCoordinateStateSetup)), error, "Playable composed span linked"
 .endif

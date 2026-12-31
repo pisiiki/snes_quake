@@ -1,0 +1,881 @@
+; Single-window cache-resident technique-4 dynamic-brush row stager.
+; Fuses Y-range metadata filtering, active-edge walking, exact shaded edge
+; intersection (with constant-depth shortcut and zero intermediate S/T/depth
+; RAM spills), horizontal ordering/clipping, stage-record emission, and
+; disjoint-hull classification inside one 512-byte GSU ROM cache window.
+; Empty or all-clipped rows advance directly inside the same resident cache.
+
+.if (BSP_RENDER_SCALE = 2) && .defined(PLAYABLE_BRUSH_STAGE_ROM_BANK)
+T4_BRUSH_STAGE_EXPECTED_BANK = PLAYABLE_BRUSH_STAGE_ROM_BANK
+
+.assert (GSU_BRUSH_ROW_STAGE_OFFSET & 3) = 0, error, "T4BrushStageRowROM requires 4-byte aligned stage records"
+.assert (GSU_BRUSH_ROW_STAGE_RECORD_BYTES & 3) = 0, error, "T4BrushStageRowROM requires 4-byte aligned stage stride"
+.assert BRUSH_ARB_STAGE_MIN_X = 4 && BRUSH_ARB_STAGE_MAX_X = 6, error, "Stage X offsets drifted"
+.assert BRUSH_ARB_STAGE_LEFT_S = 8 && BRUSH_ARB_STAGE_RIGHT_S = 10, error, "Stage S offsets drifted"
+.assert BRUSH_ARB_STAGE_LEFT_T = 12 && BRUSH_ARB_STAGE_RIGHT_T = 14, error, "Stage T offsets drifted"
+.assert BRUSH_ARB_STAGE_LEFT_DEPTH = 16 && BRUSH_ARB_STAGE_RIGHT_DEPTH = 18, error, "Stage depth offsets drifted"
+
+; Low-RAM (<$200) scratch dead during row staging (3-byte lms/sms).
+BS_SAVED_R1     = TEXTURE_EDGE_RETURN
+BS_SAVED_R10    = TEXTURE_PROJECT_RETURN
+BS_SAVED_R12    = TEXTURE_COORD_RETURN
+BS_CUR_PTR      = TEXTURE_COORD_PTR
+BS_VIEW_MAX_X   = TEXTURE_CLIP_RETURN
+
+.assert BS_SAVED_R1 < $0200 && BS_SAVED_R10 < $0200 && BS_SAVED_R12 < $0200 && BS_CUR_PTR < $0200 && BS_VIEW_MAX_X < $0200, error, "T4BrushStageRowROM scratch escaped short RAM"
+
+.pushseg
+.segment "GSU_BRUSH_STAGE_ROM_CODE"
+
+GSU_CACHE_KERNEL_BEGIN T4BrushStageRowROM
+        GSU_ABSOLUTE_GOTO T4BrushStageInitRowCold
+
+T4BrushStageFilterLoop:
+        cmp     R1
+        bcc     @FilterAdv
+        lob
+        sub     R2
+        bcs     @FilterAdv
+        nop
+        from    R8
+        sub     #BRUSH_ARB_META_Y_RANGE
+        movew   (R9), R0
+        inc     R9
+        inc     R9
+@FilterAdv:
+        with    R8
+        add     R4
+        loop
+        movew   R0, (R8)
+        from    R9
+        sub     R10
+        to      R12
+        lsr
+        bne     T4BrushStageCandLoop
+        nop
+        GSU_ABSOLUTE_GOTO T4BrushStageEmptyRowCold
+
+T4BrushStageCandLoop:
+        movew   R2, (R10)
+        sm      (BRUSH_ARB_STAGE_CURSOR), R10
+        sm      (BRUSH_ARB_STAGE_REMAINING), R12
+        sm      (BRUSH_ARB_CANDIDATE_CURSOR), R2
+        movew   R0, (R2)
+        inc     R2
+        inc     R2
+        movew   R1, (R2)
+        inc     R2
+        inc     R2
+        movew   R10, (R2)
+        inc     R2
+        inc     R2
+        movew   R3, (R2)
+        sm      (TEXTURE_EDGE_WALK_SCREEN_START), R0
+        sm      (CONVEX_SCREEN_END_PTR), R1
+        sm      (CONVEX_REVERSE_PTR), R3
+        lm      R3, (BRUSH_ARB_STAGE_WRITE_PTR)
+        sm      (BS_CUR_PTR), R3
+        ; Forward edge fast check (R0=screen_start, R1=screen_end, R10=fwd_ptr).
+        to      R9
+        from    R10
+        add     #TEXTURE_SHADE_SCREEN_RECORD_BYTES
+        from    R9
+        cmp     R1
+        bne     @FwdCmp
+        nop
+        move    R9, R0
+@FwdCmp:
+        link    #3
+        bra     T4BrushStageWalkSampleY
+        nop
+        bmi     T4BrushStageIntersectEdge
+        nop
+        GSU_ABSOLUTE_GOTO T4BrushStageFwdStepCold
+
+T4BrushStageForwardDone:
+        inc     R10
+        inc     R10
+        sm      (BS_CUR_PTR), R10
+        lm      R10, (CONVEX_REVERSE_PTR)
+        move    R9, R10
+        lm      R0, (TEXTURE_EDGE_WALK_SCREEN_START)
+        sub     R10
+        bne     @RevSub
+        nop
+        lm      R9, (CONVEX_SCREEN_END_PTR)
+@RevSub:
+        with    R9
+        sub     #TEXTURE_SHADE_SCREEN_RECORD_BYTES
+        link    #3
+        bra     T4BrushStageWalkSampleY
+        nop
+        bmi     T4BrushStageIntersectEdge
+        nop
+        GSU_ABSOLUTE_GOTO T4BrushStageRevStepCold
+
+T4BrushStageWalkSampleY:
+        from    R9
+        to      R8
+        add     #2
+        movew   R1, (R8)
+        lm      R0, (CONVEX_SAMPLE_Y)
+        to      R2
+        sub     R1
+        ret
+        nop
+
+; Exact T4 shaded edge intersection (R0=sampleY, R2=sampleY-lowerY, R10=upper,
+; R9=lower). Writes {X, S, T, depth} directly to (BS_CUR_PTR)+{0,4,8,12}.
+T4BrushStageIntersectEdge:
+        inc     R10
+        inc     R10
+        movew   R5, (R10)
+        move    R12, R9
+        to      R8
+        sub     R5
+        from    R8
+        to      R2
+        sub     R2
+        with    R10
+        add     #6
+        movew   R5, (R10)
+        move    R9, R2
+        link    #3
+        bra     T4BrushStageMirrorDiv
+        nop
+        ; Mask R3 to promoted Q10 and scale * 8 into R6 (<= $7FE0, nonnegative).
+        ibt     R0, #$FC
+        and     R3
+        add     R0
+        add     R0
+        to      R6
+        add     R0
+        from    R10
+        to      R1
+        sub     #8
+        movew   R2, (R1)
+        move    R10, R12
+        movew   R7, (R10)
+        with    R7
+        sub     R2
+        BSP_SIGNED_MUL_SCALED8_SHIFT12 R7
+        add     R2
+        lm      R9, (BS_CUR_PTR)
+        movew   (R9), R0
+        ; Perspective factor (R5=upper depth, R6=factor<<3, R1=upper, R10=R12=lower).
+        from    R5
+        lmult
+        rol
+        move    R8, R0
+        with    R10
+        add     #8
+        movew   R7, (R10)
+        with    R7
+        sub     R5
+        beq     T4BrushStageGoConstDepth
+        nop
+        link    #3
+        bra     T4BrushStageTrunc12
+        nop
+        from    R5
+        sub     R0
+        to      R2
+        add     R7
+        from    R8
+        sub     R2
+        beq     T4BrushStageUnityJump
+        nop
+T4BrushStagePerspDiv:
+        move    R9, R2
+        link    #3
+        bra     T4BrushStageMirrorDiv
+        nop
+        from    R3
+        add     R3
+        add     R0
+        to      R6
+        add     R0
+@ScaledDepth:
+        link    #3
+        bra     T4BrushStageTrunc12
+        nop
+        to      R2
+        add     R5
+        bra     T4BrushStageScaledST
+        nop
+T4BrushStageGoConstDepth:
+        GSU_ABSOLUTE_GOTO T4BrushStageConstDepthCold
+T4BrushStageUnityJump:
+        GSU_ABSOLUTE_GOTO T4BrushStageUnityCold
+
+T4BrushStageTrunc12:
+        from    R7
+        lmult
+        rol
+        bpl     @TruncDone
+        nop
+        with    R4
+        add     R4
+        beq     @TruncDone
+        nop
+        inc     R0
+@TruncDone:
+        ret
+        nop
+
+; Placed mid-kernel so both ScreenDiv and PerspDiv reach it with 2B BRA.
+T4BrushStageMirrorDiv:
+        iwt     R4, #GSU_DIVIDE_Q12_HOT_MIRROR_FULL_ENTRIES+1
+        from    R2
+        sub     R4
+        bcs     T4BrushStageMirrorMissJump
+        from    R2
+        add     R2
+        add     R0
+        iwt     R4, #GSU_DIVIDE_Q12_HOT_MIRROR_OFFSET-GSU_DIVIDE_Q12_RECIPROCAL_ENTRY_BYTES
+        with    R4
+        add     R0
+        sub     R0
+        ramb
+        movew   R6, (R4)
+        inc     R4
+        inc     R4
+        movew   R13, (R4)
+        inc     R0
+        ramb
+T4BrushStageDivLoaded:
+        from    R8
+        lmult
+        move    R3, R4
+        move    R6, R13
+        from    R8
+        lmult
+        rol
+        with    R3
+        add     R0
+        from    R4
+        sub     R8
+        xor     R4
+        bpl     @DivReady
+        nop
+        GSU_ABSOLUTE_GOTO T4BrushStageDivCorrCold
+@DivReady:
+        ret
+        nop
+T4BrushStageMirrorMissJump:
+        GSU_ABSOLUTE_GOTO T4BrushStageMirrorMissCold
+
+T4BrushStageScaledST:
+        from    R1
+        to      R8
+        add     #4
+        from    R12
+        to      R9
+        add     #4
+        lm      R10, (BS_CUR_PTR)
+        movew   R5, (R8)
+        movew   R7, (R9)
+        with    R7
+        sub     R5
+        with    R10
+        add     #12
+        movew   (R10), R2
+        link    #3
+        bra     T4BrushStageTrunc12
+        nop
+        to      R12
+        add     R5
+
+        inc     R8
+        inc     R8
+        movew   R5, (R8)
+        inc     R9
+        inc     R9
+        movew   R7, (R9)
+        with    R7
+        sub     R5
+        with    R10
+        sub     #8
+        movew   (R10), R12
+        link    #3
+        bra     T4BrushStageTrunc12
+        nop
+        to      R12
+        add     R5
+
+        with    R10
+        add     #4
+        movew   (R10), R12
+        with    R10
+        sub     #8
+T4BrushStageEdgeReturnDispatch:
+        from    R10
+        and     #2
+        bne     T4BrushStageReverseDone
+        nop
+        GSU_ABSOLUTE_GOTO T4BrushStageForwardDone
+
+T4BrushStageReverseDone:
+        movew   R7, (R10)
+        dec     R10
+        dec     R10
+        movew   R6, (R10)
+        from    R7
+        sub     R6
+        bpl     T4BrushStageXOrdered
+        nop
+        GSU_ABSOLUTE_GOTO T4BrushStageSwapCold
+T4BrushStageXOrdered:
+        ibt     R0, #59
+        add     R6
+        bpl     @FirstPos
+        add     R0
+        sub     R0
+@FirstPos:
+        to      R1
+        hib
+        ibt     R0, #60
+        from    R7
+        sub     R0
+        bmi     T4BrushStageCandNext
+        add     R0
+        to      R3
+        hib
+        lm      R0, (BS_VIEW_MAX_X)
+        cmp     R3
+        bcs     @LastOk
+        nop
+        move    R3, R0
+@LastOk:
+        from    R3
+        sub     R1
+        bmi     T4BrushStageCandNext
+        nop
+        ; R10 is still stage_rec + 4 (even after T4BrushStageSwapCold).
+        from    R3
+        swap
+        or      R1
+        iwt     R2, #BRUSH_ARB_STAGE_VALID
+        or      R2
+        dec     R10
+        dec     R10
+        movew   (R10), R0
+        lm      R2, (BRUSH_ARB_CANDIDATE_CURSOR)
+        dec     R10
+        dec     R10
+        movew   (R10), R2
+        ibt     R0, #24
+        with    R10
+        add     R0
+        sm      (BRUSH_ARB_STAGE_WRITE_PTR), R10
+        lm      R12, (BRUSH_ARB_STAGE_COUNT)
+        moves   R12, R12
+        bne     T4BrushStageGoHasPrior
+        nop
+        sm      (BRUSH_ARB_STAGE_HULL_MIN_X), R1
+        sm      (BRUSH_ARB_STAGE_HULL_MAX_X), R3
+T4BrushStageCountInc:
+        inc     R12
+        sm      (BRUSH_ARB_STAGE_COUNT), R12
+T4BrushStageCandNext:
+        lm      R10, (BRUSH_ARB_STAGE_CURSOR)
+        lm      R12, (BRUSH_ARB_STAGE_REMAINING)
+        inc     R10
+        dec     R12
+        beq     @RowDone
+        inc     R10
+        GSU_ABSOLUTE_GOTO T4BrushStageCandLoop
+@RowDone:
+        GSU_ABSOLUTE_GOTO T4BrushStageRowDoneCold
+T4BrushStageGoHasPrior:
+        GSU_ABSOLUTE_GOTO T4BrushStageHullCheckCold
+T4BrushStageRowROMEnd:
+GSU_CACHE_KERNEL_END T4BrushStageRowROM
+
+; ---------------------------------------------------------------------------
+; Cold helpers in the same ROM bank (preserve CBR across every non-LJMP hop).
+; ---------------------------------------------------------------------------
+T4BrushStageInitRowCold:
+        sm      (BS_VIEW_MAX_X), R10
+T4BrushStageInitRowLoop:
+        iwt     R0, #GSU_BRUSH_ROW_STAGE_OFFSET+4
+        sm      (BRUSH_ARB_STAGE_WRITE_PTR), R0
+        sub     R0
+        sm      (BRUSH_ARB_STAGE_COUNT), R0
+        sm      (BRUSH_ARB_STAGE_CONTESTED), R0
+.ifdef PLAYABLE_PAIRED_EXPANDED_GRID
+        sm      (TEXTURE_SIGN_SHADE), R0
+.endif
+        ibt     R4, #16
+        lm      R2, (BRUSH_ARB_ROW)
+        from    R2
+        to      R1
+        swap
+        lm      R12, (BRUSH_ARB_METADATA_COUNT)
+        ibt     R0, #GSU_BRUSH_ROW_STAGE_RECORDS+1
+        with    R12
+        cmp     R0
+        bcs     @GoFallback
+        inc     R2
+        iwt     R8, #GSU_BRUSH_ARBITER_METADATA_OFFSET+BRUSH_ARB_META_Y_RANGE
+        iwt     R10, #BRUSH_ROW_FILTER_LIST
+        move    R9, R10
+        movew   R0, (R8)
+        iwt     R13, #.loword(T4BrushStageFilterLoop)
+        GSU_ABSOLUTE_GOTO T4BrushStageFilterLoop
+@GoFallback:
+        GSU_ABSOLUTE_GOTO T4BrushStageFallbackCold
+
+T4BrushStageConstDepthCold:
+        move    R2, R5
+        with    R4
+        add     R4
+        beq     @Done
+        nop
+        with    R6
+        sub     #8
+        iwt     R0, #$F000
+        and     R5
+        bne     @Done
+        nop
+        GSU_ABSOLUTE_GOTO T4BrushStagePerspDiv
+@Done:
+        GSU_ABSOLUTE_GOTO T4BrushStageScaledST
+T4BrushStageDivCorrCold:
+        move    R6, R9
+        from    R3
+        lmult
+        from    R8
+        lob
+        swap
+        add     R0
+        add     R0
+        add     R0
+        add     R0
+        sub     R4
+        bpl     @Done
+        nop
+        dec     R3
+@Done:
+        ret
+        nop
+
+; In-bank ROM Q12 reciprocal lookup on hot-mirror miss: zero LJMP, zero cache
+; flush. Preserves R1, R5, R7, R8, R9, R10, R11, R12; returns R6=hi, R13=lo.
+; R3 is dead (overwritten as output quotient at T4BrushStageDivLoaded).
+T4BrushStageMirrorMissCold:
+        from    R2
+        to      R3
+        sub     #1
+.ifdef PLAYABLE_COMPACT_Q12_RECIPROCALS
+        iwt     R4, #GSU_DIVIDE_Q12_RECIPROCAL_ENTRIES_PER_BANK
+        from    R3
+        sub     R4
+        bcs     @PackedTail
+        nop
+        move    R0, #GSU_DIVIDE_Q12_RECIPROCAL_FIRST_ROM_BANK
+        romb
+        from    R3
+        add     R3
+        add     R0
+        iwt     R4, #GSU_DIVIDE_Q12_RECIPROCAL_ROM_ADDRESS + 2
+        to      R14                     ; gsu-lint: allow-r14-rom-buffer
+        add     R4
+        move    R6, #0
+  .if GSU_DIVIDE_Q12_HOT_MIRROR_FULL_ENTRIES < 4096
+        add     R0
+        bmi     @LowRead
+        getb
+        inc     R6
+@LowRead:
+  .else
+        getb
+  .endif
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        to      R13
+        getbh
+        GSU_ABSOLUTE_GOTO T4BrushStageDivLoaded
+@PackedTail:
+        move    R3, R0
+        move    R0, #GSU_DIVIDE_Q12_RECIPROCAL_FIRST_ROM_BANK + 1
+        with    R3
+        add     R3
+        bmi     @PackedUpper
+        nop
+        romb
+        iwt     R4, #GSU_DIVIDE_Q12_RECIPROCAL_ROM_ADDRESS
+        from    R3
+        to      R14                     ; gsu-lint: allow-r14-rom-buffer
+        or      R4
+        move    R6, #0
+        getb
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        to      R13
+        getbh
+        GSU_ABSOLUTE_GOTO T4BrushStageDivLoaded
+@PackedUpper:
+        inc     R0
+        romb
+        ibt     R4, #14
+        to      R6
+        from    R3
+        and     R4
+        with    R3
+        lsr
+        with    R3
+        lsr
+        iwt     R4, #$0FFC
+        with    R3
+        and     R4
+        iwt     R4, #GSU_DIVIDE_Q12_RECIPROCAL_ROM_ADDRESS
+        with    R3
+        or      R4
+        GSU_SET_ROM_BUFFER_ADDRESS R3
+        BSP_ROM_LOAD_WORD R13
+        BSP_ROM_LOAD_WORD R3
+        moves   R6, R6
+        beq     @DeltaReady
+        nop
+@Shift:
+        with    R3
+        lsr
+        dec     R6
+        bne     @Shift
+        nop
+@DeltaReady:
+        with    R3
+        and     #3
+        with    R13
+        sub     R3
+        move    R6, #0
+        GSU_ABSOLUTE_GOTO T4BrushStageDivLoaded
+.else
+        .error "T4BrushStageRowROM requires PLAYABLE_COMPACT_Q12_RECIPROCALS"
+.endif
+
+T4BrushStageUnityCold:
+        move    R9, R12
+        lm      R10, (BS_CUR_PTR)
+        inc     R9
+        inc     R9
+        move    R12, #3
+        iwt     R13, #.loword(@UnityCopy)
+@UnityCopy:
+        inc     R9
+        inc     R9
+        movew   R0, (R9)
+        with    R10
+        add     #4
+        movew   (R10), R0
+        loop
+        nop
+        with    R10
+        sub     #12
+        GSU_ABSOLUTE_GOTO T4BrushStageEdgeReturnDispatch
+
+T4BrushStageFwdStepCold:
+        lm      R4, (BRUSH_ARB_CANDIDATE_CURSOR)
+        to      R5
+        from    R4
+        add     #BRUSH_ARB_META_LINK_COUNT
+        movew   R0, (R5)
+        hib
+        lsr
+        to      R12
+        lsr
+@FwdLoop:
+        move    R10, R9
+        dec     R12
+        beq     @FwdNoSpan
+        nop
+        to      R9
+        from    R10
+        add     #TEXTURE_SHADE_SCREEN_RECORD_BYTES
+        lm      R0, (CONVEX_SCREEN_END_PTR)
+        sub     R9
+        bne     @FwdSample
+        nop
+        lm      R9, (TEXTURE_EDGE_WALK_SCREEN_START)
+@FwdSample:
+        from    R9
+        to      R8
+        add     #2
+        movew   R1, (R8)
+        lm      R0, (CONVEX_SAMPLE_Y)
+        to      R2
+        sub     R1
+        bpl     @FwdLoop
+        nop
+        with    R4
+        add     #BRUSH_ARB_META_FORWARD
+        movew   (R4), R10
+        GSU_ABSOLUTE_GOTO T4BrushStageIntersectEdge
+@FwdNoSpan:
+        GSU_ABSOLUTE_GOTO T4BrushStageCandNext
+
+T4BrushStageRevStepCold:
+        lm      R4, (BRUSH_ARB_CANDIDATE_CURSOR)
+        to      R5
+        from    R4
+        add     #BRUSH_ARB_META_LINK_COUNT
+        movew   R0, (R5)
+        hib
+        lsr
+        to      R12
+        lsr
+@RevLoop:
+        move    R10, R9
+        dec     R12
+        beq     @RevNoSpan
+        nop
+        move    R9, R10
+        lm      R0, (TEXTURE_EDGE_WALK_SCREEN_START)
+        sub     R10
+        bne     @RevSub
+        nop
+        lm      R9, (CONVEX_SCREEN_END_PTR)
+@RevSub:
+        with    R9
+        sub     #TEXTURE_SHADE_SCREEN_RECORD_BYTES
+        from    R9
+        to      R8
+        add     #2
+        movew   R1, (R8)
+        lm      R0, (CONVEX_SAMPLE_Y)
+        to      R2
+        sub     R1
+        bpl     @RevLoop
+        nop
+        with    R4
+        add     #BRUSH_ARB_META_REVERSE
+        movew   (R4), R10
+        GSU_ABSOLUTE_GOTO T4BrushStageIntersectEdge
+@RevNoSpan:
+        GSU_ABSOLUTE_GOTO T4BrushStageCandNext
+
+T4BrushStageSwapCold:
+        ; Swap 4 word pairs at R10 (stage_rec+4..+18) and swap R6 <-> R7.
+        move    R0, R6
+        move    R6, R7
+        move    R7, R0
+        move    R12, #4
+        iwt     R13, #.loword(@SwapLoop)
+@SwapLoop:
+        movew   R0, (R10)
+        inc     R10
+        inc     R10
+        movew   R1, (R10)
+        movew   (R10), R0
+        dec     R10
+        dec     R10
+        movew   (R10), R1
+        with    R10
+        add     #4
+        loop
+        nop
+        with    R10
+        sub     #15
+        dec     R10
+        GSU_ABSOLUTE_GOTO T4BrushStageXOrdered
+
+T4BrushStageHullCheckCold:
+        lm      R5, (BRUSH_ARB_STAGE_CONTESTED)
+        moves   R5, R5
+        bne     T4BrushStageHullDoneCold
+        nop
+        lm      R4, (BRUSH_ARB_STAGE_HULL_MIN_X)
+        from    R3
+        cmp     R4
+        bcc     @DisjLeft
+        nop
+        lm      R5, (BRUSH_ARB_STAGE_HULL_MAX_X)
+        from    R5
+        cmp     R1
+        bcc     @DisjRight
+        nop
+        bra     T4BrushStageOverlapCold
+        nop
+@DisjLeft:
+        sm      (BRUSH_ARB_STAGE_HULL_MIN_X), R1
+        bra     T4BrushStageHullDoneCold
+        nop
+@DisjRight:
+        sm      (BRUSH_ARB_STAGE_HULL_MAX_X), R3
+T4BrushStageHullDoneCold:
+        GSU_ABSOLUTE_GOTO T4BrushStageCountInc
+
+T4BrushStageOverlapCold:
+        from    R1
+        cmp     R4
+        bcs     @MinOk
+        nop
+        sm      (BRUSH_ARB_STAGE_HULL_MIN_X), R1
+@MinOk:
+        from    R5
+        cmp     R3
+        bcs     @MaxOk
+        nop
+        sm      (BRUSH_ARB_STAGE_HULL_MAX_X), R3
+@MaxOk:
+        iwt     R9, #GSU_BRUSH_ROW_STAGE_OFFSET+2
+        ibt     R2, #20
+        ibt     R7, #$7F
+@OverlapLoop:
+        movew   R0, (R9)
+        to      R4
+        lob
+        hib
+        to      R5
+        and     R7
+        from    R3
+        sub     R4
+        bcc     @OverlapAdv
+        nop
+        from    R5
+        sub     R1
+        bcc     @OverlapAdv
+        nop
+        move    R0, #1
+        sm      (BRUSH_ARB_STAGE_CONTESTED), R0
+        bra     @OverlapDone
+        nop
+@OverlapAdv:
+        with    R9
+        add     R2
+        dec     R12
+        bne     @OverlapLoop
+        nop
+@OverlapDone:
+        lm      R12, (BRUSH_ARB_STAGE_COUNT)
+        GSU_ABSOLUTE_GOTO T4BrushStageCountInc
+
+T4BrushStageEmptyRowCold:
+        lm      R0, (BRUSH_ARB_ROW)
+        lm      R1, (BRUSH_ARB_GROUP_MAX_Y)
+        cmp     R1
+        beq     @GroupDone
+        inc     R0
+        sm      (BRUSH_ARB_ROW), R0
+        sm      (CONVEX_RASTER_Y), R0
+        iwt     R10, #GSU_TEXTURE_COORD_MAP_OFFSET
+        with    R10
+        add     R0
+        moveb   R1, (R10)
+        sm      (TEXTURE_PLOT_Y), R1
+        swap
+        lsr
+        ibt     R2, #64
+        add     R2
+        sm      (CONVEX_SAMPLE_Y), R0
+        GSU_ABSOLUTE_GOTO T4BrushStageInitRowLoop
+@GroupDone:
+        ibt     R12, #$70
+        iwt     R10, #BrushArbiterRowsDone
+        from    R10
+        ljmp    R12
+        nop
+
+T4BrushStageFallbackCold:
+        sub     R0
+        sm      (BRUSH_ARB_ROW_STAGE_MODE), R0
+        ibt     R12, #$70
+        iwt     R10, #BrushArbiterSelectGeneralRow
+        from    R10
+        ljmp    R12
+        nop
+
+T4BrushStageRowDoneCold:
+        lm      R0, (BRUSH_ARB_STAGE_COUNT)
+        add     #0
+        beq     T4BrushStageEmptyRowCold
+        nop
+        lm      R1, (BRUSH_ARB_STAGE_CONTESTED)
+        moves   R1, R1
+        bne     @ExitContested
+        nop
+        sm      (BRUSH_ARB_STAGE_REMAINING), R0
+        move    R1, #2
+        sm      (BRUSH_ARB_ROW_STAGE_MODE), R1
+        iwt     R0, #BrushArbiterDrawDisjointSpan
+        sm      (BRUSH_ARBITER_DRAW_ROUTINE), R0
+        iwt     R10, #GSU_BRUSH_ROW_STAGE_OFFSET
+        sm      (BRUSH_ARB_STAGE_CURSOR), R10
+        movew   R0, (R10)
+        sm      (BRUSH_ARB_CANDIDATE_CURSOR), R0
+        inc     R10
+        inc     R10
+        movew   R0, (R10)
+        to      R1
+        lob
+        sm      (TEXTURE_SPAN_X), R1
+        hib
+        ibt     R1, #$7F
+        and     R1
+        sm      (TEXTURE_SPAN_END_X), R0
+        inc     R10
+        inc     R10
+        movew   R0, (R10)
+        sm      (CONVEX_MIN_X), R0
+        inc     R10
+        inc     R10
+        movew   R0, (R10)
+        sm      (CONVEX_MAX_X), R0
+        inc     R10
+        inc     R10
+        movew   R0, (R10)
+        sm      (TEXTURE_LEFT_S), R0
+        inc     R10
+        inc     R10
+        movew   R0, (R10)
+        sm      (TEXTURE_RIGHT_S), R0
+        inc     R10
+        inc     R10
+        movew   R0, (R10)
+        sm      (TEXTURE_LEFT_T), R0
+        inc     R10
+        inc     R10
+        movew   R0, (R10)
+        sm      (TEXTURE_RIGHT_T), R0
+        inc     R10
+        inc     R10
+        movew   R0, (R10)
+        sm      (TEXTURE_LEFT_SHADE), R0
+        inc     R10
+        inc     R10
+        movew   R0, (R10)
+        sm      (TEXTURE_RIGHT_SHADE), R0
+        ibt     R12, #$70
+        iwt     R10, #BrushArbiterCandidateSpanPresent
+        from    R10
+        ljmp    R12
+        nop
+@ExitContested:
+        .assert .loword(T4BrushStageContestedRet) = .loword(F3_T4BrushStageContestedRet), lderror, "X3 contested return drifted from X2"
+        .assert .loword(BrushArbiterRowsDone) = .loword(F3_BrushArbiterRowsDone), lderror, "X3 BrushArbiterRowsDone drifted from X2"
+        .assert .loword(BrushArbiterSelectGeneralRow) = .loword(F3_BrushArbiterSelectGeneralRow), lderror, "X3 BrushArbiterSelectGeneralRow drifted from X2"
+        .assert .loword(BrushArbiterDrawDisjointSpan) = .loword(F3_BrushArbiterDrawDisjointSpan), lderror, "X3 BrushArbiterDrawDisjointSpan drifted from X2"
+        .assert .loword(BrushArbiterCandidateSpanPresent) = .loword(F3_BrushArbiterCandidateSpanPresent), lderror, "X3 BrushArbiterCandidateSpanPresent drifted from X2"
+        iwt     R0, #T4BrushStageContestedRet
+        sm      (BRUSH_ARB_STAGE_RETURN), R0
+        ibt     R12, #$70
+        lm      R0, (BS_VIEW_MAX_X)
+        ibt     R1, #127
+        cmp     R1
+        bne     @ContestedX3
+        nop
+        iwt     R10, #BrushArbiterStageContested
+        bra     @ContestedGo
+        nop
+@ContestedX3:
+        iwt     R10, #F3_BrushArbiterStageContested
+@ContestedGo:
+        from    R10
+        ljmp    R12
+        nop
+T4BrushStageRowExitEnd:
+
+.assert (^T4BrushStageRowROM & $7F) = T4_BRUSH_STAGE_EXPECTED_BANK, lderror, "T4BrushStageRowROM left executable GSU ROM bank"
+.assert (^(T4BrushStageRowExitEnd-1) & $7F) = T4_BRUSH_STAGE_EXPECTED_BANK, lderror, "T4BrushStageRowExitEnd left executable GSU ROM bank"
+.popseg
+
+.endif

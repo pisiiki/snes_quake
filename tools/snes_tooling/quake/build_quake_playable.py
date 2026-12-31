@@ -2,14 +2,14 @@
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from dataclasses import replace
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import shutil
-from struct import iter_unpack, pack
+from struct import iter_unpack, pack, unpack_from
 import subprocess
 import sys
 import time
@@ -41,7 +41,9 @@ from snes_tooling.quake.quake_playable_walk_hull import (
     prepare_compact_point_hull, prepare_inline_walk_hull,
 )
 from snes_tooling.quake.quake_compiled_walk_hull import (
-    SHOT_COMPILED_SEGMENT, build_walk_resume_grid, compile_shot_resume, compile_walk_resume,
+    SHOT_COMPILED_SEGMENT, build_walk_resume_grid, compile_e1m2_shot_resume,
+    compile_e1m2_static_tree, compile_shot_resume, compile_walk_resume,
+    e1m2_empty_node_weights,
 )
 from snes_tooling.quake.quake_playable_materials import plan_materials, replace_pixel_spans
 from snes_tooling.quake.quake_playable_alias_budget import (
@@ -51,7 +53,6 @@ from snes_tooling.quake.quake_playable_structural_budget import compact_brush_st
 from snes_tooling.quake.quake_playable_link import prepare_module_files, require_segment_declarations
 from snes_tooling.quake.quake_linked_vector_blocks import VECTOR_BLOCK_ROM_RESERVATION
 from snes_tooling.quake.quake_linked_ai_blocks import ROM_BYTES as AI_BLOCK_BYTES, SEGMENT as AI_BLOCK_SEGMENT
-from snes_tooling.quake.quake_playable_relocation import integer_definitions
 from snes_tooling.quake.quakec_gameplay import sparse_initial
 from snes_tooling.quake.quake_playable_validation import capture_module_manifest
 from snes_tooling.quake.quake_status_hud import build_status_hud
@@ -69,27 +70,31 @@ from snes_tooling.quake.quake_weapon_obj import (
 )
 from snes_tooling.quake.quake_playable_visibility_stream import build_visibility_stream
 from snes_tooling.quake.quake_playable_world_lightmap import (
-    build_resident_lightmaps, build_world_lightmap_plan,
+    build_resident_lightmaps, build_world_lightmap_plan, compact_stream_directory,
     pack_resident_lightmap_banks, select_general_resident_lightmaps,
 )
-from snes_tooling.quake.quake_playable_relocation import compact_face_owners, face_owner_format, index_quakec_functions
-from snes_tooling.quake.quake_playable_raw_contours import build_raw_contours
+from snes_tooling.quake.quake_playable_relocation import (
+    COMPACT_FACE_PLANE_MAPS, compact_face_planes, dense_node_planes, inline_axial_face_flags, restore_dense_node_planes,
+    WORLD_NODE, WORLD_PLANE, compact_face_owners, face_owner_format, index_quakec_functions, integer_definitions,
+)
+from snes_tooling.quake.quake_playable_raw_contours import build_raw_contours, contour_budget
 from snes_tooling.quake.quake_playable_world_coordinates import build_world_affine_uv
 from snes_tooling.quake.quake_playable_texture_budget import (
     prune_unused_world_texture_spans, compact_last_world_texture_span, compact_brush_texture_spans,
 )
 from snes_tooling.shared.processes import python_child_environment
 from snes_tooling.shared.snes_example_build import default_libsfx, project_layout
+from snes_tooling.shared.worktree_guard import require_matching_script_worktree
 
 MAPS = tuple((name, config_for(name)) for name in MAP_NAMES)
 E1M1_LATE_CPU_SEGMENTS = (
     ("BSP_CPU_BRR_INSTALL", 176),
-    ("BSP_CPU_BRR_BULK", 208),
+    ("BSP_CPU_BRR_BULK", 304),
     ("BSP_CPU_POINT_RANKED_SPLIT", 32),
     ("BSP_CPU_WEAPON_BOB", 224),
 )
 POINT_ALIGNED_DIVIDE_SEGMENT = "BSP_CPU_POINT_ALIGNED_DIVIDE"
-POINT_ALIGNED_DIVIDE_BYTES = 15888
+POINT_ALIGNED_DIVIDE_BYTES = 15488 + 4096
 POINT_WIDE_CACHE_SEGMENT = "BSP_CPU_POINT_WIDE_CACHE"
 POINT_WIDE_CACHE_BYTES = 512
 WALK_RESUME_SEGMENT = "BSP_CPU_WALK_RESUME"
@@ -98,11 +103,10 @@ LIFT_COLLISION_SEGMENT = "BSP_CPU_LIFT_COLLISION"
 SHOT_PAIR_SEGMENT = "BSP_CPU_SHOT_PAIR"
 PICKUP_PALETTE_SEGMENT = "BSP_CPU_PICKUP_PALETTE"
 FOOTING_SEGMENT = "BSP_CPU_FOOTING_LOOKUP"
-WORLD_AFFINE_VARIANT_MAPS = {"start", "e1m1", "e1m4"}
+WORLD_AFFINE_VARIANT_MAPS = {"start", "e1m1", "e1m2", "e1m4"}
 RESIDENT_LIGHTMAP_PROFILES = {
     name: Path(f"config/snes_quake/{name}-resident-lightmap-faces.json")
     for name in (
-        "e1m2",
     )
 }
 
@@ -128,6 +132,22 @@ def source_asset_records(data):
         result.append(dict(file=filename, bytes=len(payload), sha256=sha256(payload).hexdigest()))
     return result
 
+def _map_results(tasks, stage):
+    """Report a broken map while the executor drains sibling builds. Preserve map order."""
+    done, pending = wait(tasks, return_when=FIRST_EXCEPTION)
+    if pending:
+        for index, task in enumerate(tasks):
+            if task in done and (error := task.exception()) is not None:
+                lines = str(error).splitlines()
+                # ca65 and ld65 can print an entire command before the first diagnostic.
+                detail = next((line for line in lines if "error:" in line.lower()
+                               or "overflow" in line.lower()), lines[0] if lines else type(error).__name__)
+                print(f"{MAPS[index][0]} {stage} failed, finishing {len(pending)} other builds: {detail[:400]}",
+                      file=sys.stderr, flush=True)
+                break
+    return [task.result() for task in tasks]
+
+
 def _run(command, workspace, example, log):
     env = python_child_environment(workspace.root/"tools", environment=dict(os.environ,
         SNES_WORKSPACE=str(workspace.root), SNES_QUAKE_EXAMPLE=str(example)))
@@ -143,7 +163,7 @@ def _run(command, workspace, example, log):
         raise RuntimeError(f"command failed ({result.returncode}); log={log}\n{tail}")
 
 
-def _check_baseline(example, config, receipt, libsfx, *, allow_dirty=False):
+def _check_baseline(example, config, receipt, libsfx, *, allow_dirty=False, require_current_source=False):
     """Reuse only the existing variant/native/asset contracts, without rewriting provenance."""
     from snes_tooling.quake import build_quake_variant as variant
     from snes_tooling.quake.quake_asset_preflight import require_asset_chain_receipt
@@ -151,11 +171,16 @@ def _check_baseline(example, config, receipt, libsfx, *, allow_dirty=False):
 
     started = time.monotonic()
     example, config, receipt, libsfx = map(Path, (example, config, receipt, libsfx))
-    if not allow_dirty and not variant.source_state()["clean"]:
+    source = variant.source_state()
+    if not allow_dirty and not source["clean"]:
         raise RuntimeError("baseline reuse requires a clean tracked worktree; use --allow-dirty for local iteration")
     document = json.loads(receipt.read_bytes())
     if document.get("schema") != "quake-bsp-variant-build-v1":
         raise ValueError("unsupported source variant receipt")
+    if require_current_source:
+        recorded = document.get("source", {})
+        if not recorded.get("clean") or recorded.get("commit") != source["commit"]:
+            raise ValueError("source variant requires a fresh build at the current commit")
     config, config_sha256 = variant.assets.validated_config_identity(config)
     require_asset_chain_receipt(config)
     variant.assets.require_config_identity(config, config_sha256)
@@ -197,7 +222,8 @@ def _check_baseline(example, config, receipt, libsfx, *, allow_dirty=False):
         elapsedSeconds=round(time.monotonic()-started, 3))
 
 
-def _try_reuse_baseline(workspace, output, name, example, config, receipt, libsfx, allow_dirty):
+def _try_reuse_baseline(workspace, output, name, example, config, receipt, libsfx, allow_dirty,
+                        require_current_source=False):
     log = output / f"{name}-source-reuse.log"
     if not receipt.is_file():
         log.write_text(f"No previous playable source build receipt: {receipt}\n", encoding="utf-8")
@@ -206,9 +232,10 @@ def _try_reuse_baseline(workspace, output, name, example, config, receipt, libsf
     # Asset modules bind SNES_QUAKE_EXAMPLE during import. Each map therefore
     # checks its existing contracts in the same isolated child environment as a build.
     check = ("import json,sys; from snes_tooling.quake.build_quake_playable import _check_baseline; "
-             "print(json.dumps(_check_baseline(*sys.argv[1:5], allow_dirty=sys.argv[5]=='1'))) ")
+             "print(json.dumps(_check_baseline(*sys.argv[1:5], allow_dirty=sys.argv[5]=='1', "
+             "require_current_source=sys.argv[6]=='1')))")
     command = [sys.executable, "-c", check, str(example), str(config), str(receipt), str(libsfx),
-               "1" if allow_dirty else "0"]
+               "1" if allow_dirty else "0", "1" if require_current_source else "0"]
     try:
         _run(command, workspace, example, log)
     except RuntimeError:
@@ -220,86 +247,88 @@ def _try_reuse_baseline(workspace, output, name, example, config, receipt, libsf
 
 
 def baseline(workspace, output, module, libsfx, *, reuse_assets=False, allow_dirty=False,
-             weapon_obj=True, cpu_assembly_only=False, recorded_tape=False):
+             weapon_obj=True, cpu_assembly_only=False, recorded_tape=False, require_current_source=False,
+             renderer_telemetry=False):
     name, config_name = MAPS[module]
     # Stage the same CPU feature for the size probe and relocated link.
     cpu_preamble = b"QC_QUEUED_INPUT = 1\nPLAYABLE_MENU_FONT_PLACEMENT = 1\n"
+    cpu_preamble += f"RENDERER_TELEMETRY = {int(renderer_telemetry)}\n".encode("ascii")
     if recorded_tape:
         cpu_preamble += b"PLAYABLE_RECORDED_TAPE = 1\n"
     if name in INLINE_WALK_MAPS:
         cpu_preamble += b"PLAYABLE_REGISTER_WALK_TRACE = 1\n"
     elif name in COMPACT_POINT_MAPS:
         cpu_preamble += b"PLAYABLE_REGISTER_POINT_TRACE = 1\n"
-    if name in ("start", "e1m1"):
-        cpu_preamble += b"PLAYABLE_E1M1_TERMINAL_SELECTOR_CPU = 1\n"
-    if name == "e1m1":
-        cpu_preamble += b"PLAYABLE_LARGE_DISTANCE_CACHE = 1\nPLAYABLE_FX3_PLANE_DISTANCE = 1\n"
-        cpu_preamble += b"PLAYABLE_E1M1_PREFETCH_GAMEPLAY_CODE = 1\n"
-        cpu_preamble += b"PLAYABLE_E1M1_STATEMENT_BATCH = 1\nPLAYABLE_E1M1_POINT_OBLIQUE = 1\nPLAYABLE_POINT_MOVING_RANK = 1\n"
-        cpu_preamble += b"PLAYABLE_E1M1_LOCAL_COPY_END = 1\nPLAYABLE_E1M1_ACTOR_BOUNDS = 1\n"
-        cpu_preamble += b"PLAYABLE_E1M1_TRACE_LAYOUT = 1\n"
+    if name in ("start", "e1m1", "e1m2"):
+        cpu_preamble += b"PLAYABLE_E1M1_TERMINAL_SELECTOR_CPU = 1\nPLAYABLE_E1M1_PREFETCH_GAMEPLAY_CODE = 1\n"
         cpu_preamble += b"PLAYABLE_E1M1_DUE_REFILL_WAIT = 256\n"
-    cpu_preamble += b"PLAYABLE_PAIRED_WORLD_CODE = 1\n"
-    cpu_preamble += b"PLAYABLE_SELECTOR_COOP = 1\n"
-    cpu_preamble += b"PLAYABLE_COORDINATE_COOP = 1\n"
+    if name in ("e1m1", "e1m2"):
+        cpu_preamble += b"PLAYABLE_FX3_PLANE_DISTANCE = 1\nPLAYABLE_E1M1_ACTOR_BOUNDS = 1\n"
+        cpu_preamble += b"PLAYABLE_E1M1_STATEMENT_BATCH = 1\nPLAYABLE_E1M1_LOCAL_COPY_END = 1\n"
+    if name == "e1m2":
+        cpu_preamble += b"PLAYABLE_E1M1_LAZY_QC_OPERANDS = 1\nPLAYABLE_E1M2_OBLIQUE_OPT = 1\nPLAYABLE_GRUNT_DP = 1\n"
+    if name == "e1m1":
+        cpu_preamble += b"PLAYABLE_LARGE_DISTANCE_CACHE = 1\nPLAYABLE_E1M1_TRACE_LAYOUT = 1\n"
+        cpu_preamble += b"PLAYABLE_E1M1_POINT_OBLIQUE = 1\nPLAYABLE_POINT_MOVING_RANK = 1\n"
+    cpu_preamble += b"PLAYABLE_PAIRED_WORLD_CODE = 1\nPLAYABLE_SELECTOR_COOP = 1\nPLAYABLE_COORDINATE_COOP = 1\n"
     gsu_preamble = b"PLAYABLE_WORLD_AFFINE_UV_CODE = 1\n"
-    if name in ("start", "e1m1"):
+    gsu_preamble += f"GSU_RENDERER_TELEMETRY = {int(renderer_telemetry)}\n".encode("ascii")
+    if name in ("start", "e1m1", "e1m2"):
         gsu_preamble += b"PLAYABLE_E1M1_TERMINAL_SELECTOR = 1\n"
+        gsu_preamble += b"PLAYABLE_E1M1_X3_WORLD_CLIP = 1\nPLAYABLE_WORLD_AFFINE_UV_DESCRIPTOR_CODE = 1\n"
+        gsu_preamble += b"PLAYABLE_E1M1_CULL_STREAMED_ALIAS = 1\n"
+    if name in ("e1m1", "e1m2"):
+        gsu_preamble += b"PLAYABLE_FX3_PLANE_DISTANCE = 1\n"
+    if name in ("start", "e1m1"):
+        gsu_preamble += b"PLAYABLE_T4_DEFER_EDGE_ADVANCE = 1\n"
     brush_fragment = b"PLAYABLE_FLAT_BRUSH_FRAGMENT = 1\nPLAYABLE_FLAT_BRUSH_FRAGMENT_SELECTOR = 1\n"
     cpu_preamble += brush_fragment
     gsu_preamble += brush_fragment
-    if name in ("start", "e1m2", "e1m3", "e1m4"):
+    if name in ("start", "e1m1", "e1m2", "e1m3", "e1m4"):
         gsu_preamble += b"PLAYABLE_Q12_QUOTIENT_PROOF = 1\n"
     if name == "e1m4":
         gsu_preamble += b"PLAYABLE_Q12_COMPACT_RETURN = 1\n"
-    if name == "e1m1":
-        gsu_preamble += b"PLAYABLE_FX3_PLANE_DISTANCE = 1\nPLAYABLE_E1M1_X3_WORLD_CLIP = 1\n"
-        gsu_preamble += b"PLAYABLE_WORLD_AFFINE_UV_DESCRIPTOR_CODE = 1\n"
-        gsu_preamble += b"PLAYABLE_E1M1_CULL_STREAMED_ALIAS = 1\n"
-        gsu_preamble += b"PLAYABLE_T4_DEFER_EDGE_ADVANCE = 1\n"
-    if name == "start":
-        gsu_preamble += b"PLAYABLE_E1M1_X3_WORLD_CLIP = 1\n"
-        gsu_preamble += b"PLAYABLE_WORLD_AFFINE_UV_DESCRIPTOR_CODE = 1\n"
-        gsu_preamble += b"PLAYABLE_START_CULL_STREAMED_ALIAS = 1\n"
-        gsu_preamble += b"PLAYABLE_T4_DEFER_EDGE_ADVANCE = 1\n"
     gsu_preamble += b"PLAYABLE_E1M1_T4_RIGHT_STAGE_CODE = 1\n"
     if name in ("start", "e1m1", "e1m2"):
         gsu_preamble += b"PLAYABLE_ENDPOINT_RANGE_CHECK = 1\n"
     gsu_preamble += b"PLAYABLE_PAIRED_WORLD_CODE = 1\n"
-    if name in ("e1m2", "e1m3", "e1m4") and weapon_obj:
+    if name in ("start", "e1m1", "e1m2", "e1m3", "e1m4") and weapon_obj:
         resident_world = b"PLAYABLE_RESIDENT_WORLD = 1\n"
+        if name in ("start", "e1m1", "e1m2"):
+            resident_world += b"PLAYABLE_RESIDENT_WORLD_X3 = 1\n"
         cpu_preamble += resident_world
         gsu_preamble += resident_world
-        if name in ("e1m2", "e1m4"):
+        if name in ("start", "e1m1", "e1m2", "e1m4"):
             snapshot = b"PLAYABLE_RESIDENT_WORLD_SNAPSHOT = 1\n"
             cpu_preamble += snapshot
             gsu_preamble += snapshot
     gsu_preamble += b"PLAYABLE_SELECTOR_FAN_CACHE = 1\n"
     if weapon_obj and name in ("e1m2", "e1m4"):
         cpu_preamble += b"PLAYABLE_POINT_SIGHT_CACHE = 1\nPLAYABLE_KNIGHT_POINT_FRACTIONS = 1\n"
-    if name in ("start", "e1m2"):
+    if name in ("start", "e1m1", "e1m2"):
         cpu_preamble += b"PLAYABLE_LIGHTMAP_REGIONS = 1\n"
     if name in ("start", "e1m2", "e1m3", "e1m4"):
         cpu_preamble += b"PLAYABLE_FAST_WALK_PPU_MUL = 1\n"
-    if name in ("start", "e1m1", "e1m3"):
+    if name in ("start", "e1m1", "e1m2", "e1m3"):
         cpu_preamble += b"PLAYABLE_WALK_FOLD_XY = 1\nPLAYABLE_WALK_THREE_AXIS_DELTA = 1\n"
-    if name in ("e1m2", "e1m3"):
-        min_paired_span = 9 if name == "e1m2" else 17
-        gsu_preamble += f"PLAYABLE_PAIRED_MIN_SPAN_WIDTH = {min_paired_span}\n".encode("ascii")
+    if name == "e1m3":
+        gsu_preamble += b"PLAYABLE_PAIRED_MIN_SPAN_WIDTH = 17\n"
     if name in ("e1m1", "start", "e1m2", "e1m3"):
         cpu_preamble += b"PLAYABLE_RESIDENT_NIBBLE_LIGHTMAPS = 1\n"
         gsu_preamble += b"PLAYABLE_RESIDENT_NIBBLE_LIGHTMAPS = 1\n"
     if name == "e1m4":
         gsu_preamble += b"PLAYABLE_PAIRED_MIN_SPAN_WIDTH = 17\n"
     if name in ("e1m2", "e1m3", "e1m4"):
-        gsu_preamble += b"PLAYABLE_T4_DEFER_EDGE_ADVANCE = 1\nPLAYABLE_PAIRED_FAST_INTERPOLATION = 1\n"
-    if name in ("start", "e1m1"):
-        gsu_preamble += b"PLAYABLE_PAIRED_MIN_SPAN_WIDTH = 5\n"
-        gsu_preamble += b"PLAYABLE_PAIRED_FAST_INTERPOLATION = 1\nPLAYABLE_PAIRED_NO_PIXEL_REPEAT = 1\n"
+        gsu_preamble += b"PLAYABLE_T4_DEFER_EDGE_ADVANCE = 1\n"
+    gsu_preamble += b"PLAYABLE_PAIRED_FAST_INTERPOLATION = 1\n"
+    if name in ("start", "e1m1", "e1m2"):
+        gsu_preamble += b"PLAYABLE_PAIRED_MIN_SPAN_WIDTH = 5\nPLAYABLE_PAIRED_NO_PIXEL_REPEAT = 1\n"
+        cpu_preamble += b"PLAYABLE_PAIRED_CARRY_TABLE = 1\n"
+        gsu_preamble += b"PLAYABLE_PAIRED_CARRY_TABLE = 1\n"
     if name in ("start", "e1m1", "e1m2", "e1m3"):
         gsu_preamble += b"PLAYABLE_PAIRED_EXPANDED_GRID = 1\n"
     gsu_preamble += b"PLAYABLE_PAIRED_TEXEL_REUSE = 1\n"
-    if name in ("start", "e1m1"):
+    if name in ("start", "e1m1", "e1m2"):
         gsu_preamble += b"PLAYABLE_PAIRED_CACHED_SHORT_SPANS = 1\n"
     if name in WORLD_AFFINE_VARIANT_MAPS:
         gsu_preamble += b"PLAYABLE_WORLD_AFFINE_UV_VARIANTS_CODE = 1\n"
@@ -310,7 +339,10 @@ def baseline(workspace, output, module, libsfx, *, reuse_assets=False, allow_dir
         gsu_preamble += brush_affine
     if name in ("e1m2", "e1m4"):
         gsu_preamble += b"PLAYABLE_PACKET_SCREEN_REUSE_CODE = 1\n"
-    example = stage_target(workspace, f"playable-{name}-source", config_name=config_name,
+    target = f"playable-{name}-source"
+    if renderer_telemetry:
+        target = "dev-" + target
+    example = stage_target(workspace, target, config_name=config_name,
                            cache_kernel_manifest="GSUCacheKernels-playable.json",
                            reuse_playable_shader=reuse_assets, cpu_preamble=cpu_preamble,
                            gsu_preamble=gsu_preamble)
@@ -329,7 +361,7 @@ def baseline(workspace, output, module, libsfx, *, reuse_assets=False, allow_dir
         _run(command, workspace, example, output/f"{name}-cpu-assembly.log")
         return json.loads(receipt.read_bytes())
     reused = reuse_assets and _try_reuse_baseline(
-        workspace, output, name, example, config, receipt, libsfx, allow_dirty)
+        workspace, output, name, example, config, receipt, libsfx, allow_dirty, require_current_source)
     if not reused:
         print(f"Building playable {name} source assets", flush=True)
         _run(command, workspace, example, output/f"{name}-source.log")
@@ -359,12 +391,15 @@ def package_binding(workspace, baselines, hud_payload=b"", weapon_payload=b"", *
         "build_quake_playable.py", "quake_playable_archive.py", "quake_playable_layout.py",
         "quake_playable_link.py", "quake_linked_vector_blocks.py", "quake_linked_ai_blocks.py",
         "quake_linked_ai_cfg.py", "quake_linked_local_frames.py", "quake_switchable_lights.py",
-        "quake_playable_relocation.py", "quake_playable_texture_budget.py",
+        "quake_include_scalars.py", "quake_playable_relocation.py", "quake_playable_texture_budget.py",
         "quake_playable_validation.py", "quake_playable_maps.py", "quake_playable_structural_budget.py",
         "quake_playable_materials.py", "quake_playable_sprite_stream.py", "quake_playable_alias_budget.py",
+        "quake_castle_sprites.py",
         "quake_playable_visibility_stream.py", "quake_playable_world_lightmap.py", "quake_playable_walk_hull.py",
         "quake_walk_floor_certificate.py", "quake_point_tail_certificate.py", "quake_playable_footing.py",
-        "quake_point_prefix_certificate.py",
+        "quake_castle_lights.py", "quake_e1m2_trap.py", "quake_mover_lanes.py", "quake_playable_liquids.py",
+        "quake_e1m2_footing.py", "quake_e1m2_walk_floor.py", "quake_e1m2_clear_grid.py", "quake_start_clear_boxes.py", "quake_castle_clear_boxes.py",
+        "quake_point_prefix_certificate.py", "quake_e1m1_sight.py", "quake_e1m1_walk_floor.py",
         "quake_compiled_walk_hull.py", "quake_mover_tail_rom.py", "quake_footing_band.py", "quake_walk_empty_atlas.py",
         "quake_walk_impact_halfspace.py",
         "quake_playable_world_coordinates.py", "quake_status_hud.py", "quake_status_hud_obj.py", "quake_face_colors.py",
@@ -420,20 +455,33 @@ def build_module(workspace, output, module, baseline_row, layout, binding, libsf
         (example/"Data/QuakeIndustrialAmbient.i").write_bytes(layout.industrial_audio.include)
         spc = example/"quake.s700"
         spc.write_bytes(b"PLAYABLE_E1M1_SPC_CARRIER = 1\n" + spc.read_bytes())
-    hud, *hud_offsets = layout.status_hud
-    (example/"Data/QuakeBSPStatusHud.i").write_bytes(hud.assembly(*map(cpu_address, hud_offsets)))
+    hud, graphics_off, maps_off, glyphs_off = layout.status_hud
+    hud_msu = getattr(layout, "status_hud_chr", None)
+    hud_seek = 64 + 2 * hud_msu[1] if hud_msu is not None else None
+    (example/"Data/QuakeBSPStatusHud.i").write_bytes(
+        hud.assembly(cpu_address(graphics_off) if graphics_off is not None else 0,
+                     cpu_address(maps_off), cpu_address(glyphs_off),
+                     graphics_msu_seek=hud_seek)
+    )
     if hasattr(layout, "weapon_obj"):
         from snes_tooling.quake.quake_weapon_obj import assembly_include
         offsets = layout.weapon_obj_offsets
-        if name == "e1m1":
-            offsets = (*offsets[:-1], offsets[-1] + layout.e1m1_message_offset)
-        lines = layout.e1m1_message_lines if name == "e1m1" else 4
+        lines = 4
+        if name in ("e1m1", "e1m2"):
+            offsets = (*offsets[:-1], offsets[-1] + getattr(layout, f"{name}_message_offset"))
+            lines = getattr(layout, f"{name}_message_lines")
         constants = assembly_include(offsets, chr_seek=64 + 2*layout.weapon_obj_chr[1], centerprint_lines=lines)
-        if name == "e1m1":
+        if name in ("e1m1", "e1m2"):
             base = layout.weapon_obj_offsets[-1]
+            pf_msu = getattr(layout, "pickup_font_chr", None)
+            pf_line = (
+                f"PICKUP_FONT_MSU_SEEK = ${64 + 2 * pf_msu[1]:08X}\n"
+                if pf_msu is not None
+                else f"PICKUP_FONT = ${cpu_address(base + layout.pickup_font_offset):06X}\n"
+            )
             constants += (
                 f"PICKUP_ROWS = ${cpu_address(base + layout.pickup_row_offset):06X}\n"
-                f"PICKUP_FONT = ${cpu_address(base + layout.pickup_font_offset):06X}\n"
+                + pf_line +
                 f"PICKUP_FONT_BYTES = {layout.pickup_font_bytes}\n"
                 f"PICKUP_MAP_VRAM = ${PICKUP_MAP_VRAM:04X}\n"
                 f"PICKUP_FONT_VRAM = ${PICKUP_FONT_VRAM:04X}\n"
@@ -470,6 +518,17 @@ def build_module(workspace, output, module, baseline_row, layout, binding, libsf
     _json(output/f"{name}-module-preparation.json", prepared.report)
     return dict(example=example, rom=rom, symbols=rom.with_suffix(".cpu.sym"),
                 segment_files={(module, key): value for key, value in prepared.segment_files.items()})
+
+
+def split_world_planes(nodes, planes):
+    """Keep the original indices of all world nodes, archiving only unreferenced trailing planes."""
+    if len(nodes) % WORLD_NODE.size or len(planes) % WORLD_PLANE.size:
+        raise ValueError("truncated world node or plane record")
+    count = 1 + max((row[0] for row in WORLD_NODE.iter_unpack(nodes)), default=-1)
+    end = count * WORLD_PLANE.size
+    if not 0 < end <= len(planes):
+        raise ValueError("world nodes require a nonempty, complete plane table")
+    return planes[:end], planes[end:]
 
 
 def discard_empty_composed_directory(spans):
@@ -534,12 +593,16 @@ def weapon_display_palettes(source, forward):
     return normal, diagnostic, flash
 
 
-# Reserve native ROM for the E1M4 route. The remaining START grids use MSU-1.
-START_RESIDENT_LIGHTMAP_BYTES = 25600
+# Leave GSU ROM for the castle lift, switched lights and pose directory.
+# Less visible light grids stay in the ordinary cached MSU stream.
+START_RESIDENT_LIGHTMAP_BYTES = 52 * 1024
+E1M2_RESIDENT_LIGHTMAP_BYTES = 64 * 1024
+E1M2_AI_BLOCK_BYTES = 8368  # 8351 bytes with the compiled combat CFG and range entry.
 
 
 def allocate_resident_lightmaps(workspace, layout, baselines, name, *, low, high,
-                                max_bytes=START_RESIDENT_LIGHTMAP_BYTES, bank_bytes=HALFBANK):
+                                max_bytes=START_RESIDENT_LIGHTMAP_BYTES, bank_bytes=HALFBANK,
+                                visibility=None, excluded=()):
     module = MAP_NAMES.index(name)
     directory = (baselines[module]["example"] / "Data/QuakeBSPWorldLightmapDirectory.bin").read_bytes()
     nibbles = name in ("start", "e1m2", "e1m3")
@@ -548,8 +611,9 @@ def allocate_resident_lightmaps(workspace, layout, baselines, name, *, low, high
     else:
         selected = select_general_resident_lightmaps(
             directory, layout.world_lightmap_plans[module],
-            max_bytes=max_bytes, nibbles=nibbles,
+            max_bytes=max_bytes, nibbles=nibbles, visibility=visibility, excluded=excluded,
         )
+    selected = tuple(face for face in selected if face not in excluded)
     plan = build_resident_lightmaps(directory, layout.world_lightmap_plans[module], selected,
                                     nibbles=nibbles)
     offset = layout.allocator.allocate(len(plan.payload), (name, "resident lightmaps"),
@@ -599,21 +663,45 @@ def compact_entrance_edicts(spans, data):
     return packed
 
 
-def compact_e1m4_initial(layout, data):
-    """Reserve only the resident part of the E1M4 initializer."""
-    module = MAP_NAMES.index("e1m4")
+def compact_sparse_initial(layout, name, data):
+    """Stream the one-time sparse QuakeC initializer and roster edicts from MSU-1."""
+    module = MAP_NAMES.index(name)
     key = (module, "BSP_QUAKEC_INIT")
     initial = layout.spans[key]
-    globals_data = (data / "QuakeBSPQuakeCGlobals.bin").read_bytes()
+    sparse_path = data / "QuakeBSPQuakeCInitSparse.bin"
     edicts = (data / "QuakeBSPQuakeCEdicts.bin").read_bytes()
-    fields = (data / "QuakeBSPQuakeCGruntFields.bin").read_bytes()
-    roster_at = integer_definitions((data / "QuakeBSPBrushAssets.i").read_text(encoding="ascii"))["QC_GRUNT"]
-    if not 0 < roster_at < len(edicts) or initial.payload != globals_data + edicts + fields:
-        raise ValueError("E1M4 initial globals, edicts and roster layout changed")
-    packed = sparse_initial(globals_data + edicts[:roster_at])
-    payload = edicts[roster_at:] + fields
+    constants = integer_definitions((data / "QuakeBSPBrushAssets.i").read_text(encoding="ascii"))
+    roster_at = constants["QC_GRUNT"]
+    if name == "e1m4":
+        globals_data = (data / "QuakeBSPQuakeCGlobals.bin").read_bytes()
+        fields = (data / "QuakeBSPQuakeCGruntFields.bin").read_bytes()
+        if not 0 < roster_at < len(edicts) or initial.payload != globals_data + edicts + fields:
+            raise ValueError("E1M4 initial globals, edicts and roster layout changed")
+        packed = sparse_initial(globals_data + edicts[:roster_at])
+        roster_payload = edicts[roster_at:]
+        # Reserve 128 B in BSP_QUAKEC_INIT for the roster MSU-1 stream helpers.
+        payload = fields + bytes(128)
+    else:
+        packed = sparse_path.read_bytes()
+        if module in getattr(layout, "entrance_edicts", {}):
+            entrance_at = constants["QC_ENTRANCE_INIT_OFFSET"]
+            roster_payload = edicts[roster_at:entrance_at] + layout.entrance_edicts[module]
+        else:
+            roster_payload = edicts[roster_at:]
+        prefix = packed + roster_payload
+        if not initial.payload.startswith(prefix):
+            raise ValueError(f"{name.upper()} BSP_QUAKEC_INIT does not begin with sparse initial and roster edicts")
+        # Reserve 224 B in BSP_QUAKEC_INIT for QCE1M4RestoreInitial + roster MSU helpers.
+        payload = initial.payload[len(prefix):] + bytes(224)
     layout.spans[key] = replace(initial, payload=payload)
-    layout.e1m4_sparse_initial = packed
+    if not hasattr(layout, "sparse_initial_payloads"):
+        layout.sparse_initial_payloads = {}
+    layout.sparse_initial_payloads[module] = packed
+    if not hasattr(layout, "roster_initial_payloads"):
+        layout.roster_initial_payloads = {}
+    layout.roster_initial_payloads[module] = roster_payload
+    if name == "e1m4":
+        layout.e1m4_sparse_initial = packed
 
 
 def place_explobox_walk_resume(layout, module, data):
@@ -655,8 +743,8 @@ def place_walk_empty_atlas(layout, module, data):
     return b"".join(blobs)
 
 
-def place_walk_and_shot_compiled(layout, module, data):
-    """Allocate WalkCompiled and ShotCompiled from the largest free FastROM windows."""
+def place_walk_and_shot_compiled(layout, module, data, *, include_shot=True):
+    """Allocate WalkCompiled and optional ShotCompiled from the largest free FastROM windows."""
     constants = integer_definitions((data / "PlayableWalkHull.i").read_text(encoding="ascii"))
     windows = sorted(
         layout.allocator.free_windows(
@@ -671,7 +759,10 @@ def place_walk_and_shot_compiled(layout, module, data):
     # WalkCompiled if no second window can host it.
     second_cap = windows[1][1] if len(windows) > 1 else 0
     shot_offset, shot_cap = windows[0]
-    shot_budget = min(shot_cap, 46_000) if second_cap >= 15_000 else min(max(0, shot_cap - 15_000), 46_000)
+    shot_budget = (
+        (min(shot_cap, 46_000) if second_cap >= 15_000 else min(max(0, shot_cap - 15_000), 46_000))
+        if include_shot else 0
+    )
     shot_binding = b""
     if shot_budget >= 8_000:
         result = compile_shot_resume(
@@ -699,7 +790,7 @@ def place_walk_and_shot_compiled(layout, module, data):
     if not walk_windows:
         raise ValueError("no free FastROM window for WalkCompiled")
     walk_offset, walk_cap = walk_windows[0]
-    walk_budget = min(walk_cap, 48_000)
+    walk_budget = min(walk_cap, 6_224)
     _, walk_program, walk_size = compile_walk_resume(
         (data / "PlayableWalkHull.bin").read_bytes(),
         constants,
@@ -713,6 +804,204 @@ def place_walk_and_shot_compiled(layout, module, data):
     layout.walk_compiled = walk_program
     layout.walk_compiled_bytes = walk_size
     return walk_program + shot_binding
+
+
+def place_e1m1_shot_compiled(layout, module, data):
+    """Allocate E1M1 ShotCompiled from the largest remaining free FastROM window."""
+    constants = integer_definitions((data / "PlayableWalkHull.i").read_text(encoding="ascii"))
+    windows = sorted(
+        layout.allocator.free_windows(
+            low=GSU_ROM_BYTES, high=ROM_BYTES, alignment=16, bank_bytes=0x10000
+        ),
+        key=lambda row: row[1],
+        reverse=True,
+    )
+    if not windows:
+        return b""
+    shot_offset, shot_cap = windows[0]
+    shot_budget = min(shot_cap, 46_000)
+    if shot_budget < 8_000:
+        return b""
+    result = compile_shot_resume(
+        (data / "PlayableShotHull.bin").read_bytes(),
+        constants,
+        (data / "PlayableShotResume.bin").read_bytes(),
+        shot_budget,
+    )
+    if result is None:
+        return b""
+    resume_grid, program, size = result
+    span = Span(module, SHOT_COMPILED_SEGMENT, 0, 0, bytes(size))
+    layout.allocator.reserve(shot_offset, size, span.key)
+    layout.spans[span.key] = span
+    layout.placements[span.key] = Placement(shot_offset, size, "cpu")
+    layout.shot_resume_grid = resume_grid
+    layout.shot_compiled = program
+    return resume_grid + program
+
+
+def place_e1m2_walk_and_shot_compiled(layout, module, data):
+    """Compile E1M2 vertical shot resume + ShotCompiled and WalkCompiled into free FastROM."""
+    constants = integer_definitions((data / "PlayableWalkHull.i").read_text(encoding="ascii"))
+    if "PLAYABLE_WALK_HULL_E1M2_COLD_END" not in constants:
+        return b""
+    from snes_tooling.quake.quake_e1m2_footing import build_e1m2_footing_indexed
+    from snes_tooling.quake.quake_e1m2_walk_floor import build_e1m2_walk_floor_indexed
+
+    footing_payload, footing_info = build_e1m2_footing_indexed(data)
+    walk_floor_payload, walk_floor_info = build_e1m2_walk_floor_indexed(data)
+    binding = footing_payload + walk_floor_payload
+    layout.e1m2_footing = module, footing_payload, footing_info
+    if walk_floor_payload:
+        layout.e1m2_walk_floor = module, walk_floor_payload, walk_floor_info
+    footing_extra = len(footing_payload) + 256
+    walk_floor_extra = (len(walk_floor_payload) + 256) if walk_floor_payload else 0
+    walk_buf = (data / "PlayableWalkHull.bin").read_bytes()
+    shot_buf = (data / "PlayableShotHull.bin").read_bytes()
+    geometry = json.loads((data / "QuakeBSPMetadata.json").read_bytes())
+
+    def largest_window():
+        windows = sorted(
+            layout.allocator.free_windows(
+                low=GSU_ROM_BYTES, high=ROM_BYTES, alignment=16, bank_bytes=0x10000
+            ),
+            key=lambda row: row[1],
+            reverse=True,
+        )
+        return windows[0] if windows else None
+
+    mover_planes_path = data / "PlayableE1M2MoverPlanes.i"
+    mover_planes = (
+        integer_definitions(mover_planes_path.read_text(encoding="ascii"))
+        if mover_planes_path.is_file()
+        else None
+    )
+    walk_mover_cfg = (
+        ("qc_e1m2_threshold_q4", mover_planes["QC_E1M2_Q4_FIRST"], mover_planes["QC_E1M2_Q4_BYTES"])
+        if mover_planes is not None
+        else None
+    )
+    shot_mover_cfg = (
+        ("qc_e1m2_threshold_q3", mover_planes["QC_E1M2_Q3_FIRST"], mover_planes["QC_E1M2_Q3_BYTES"])
+        if mover_planes is not None
+        else None
+    )
+
+    # Place WalkCompiled (static + oblique guards + inlined movers) first,
+    # reserving balanced headroom in the same bank for ShotCompiled + footing.
+    windows = sorted(
+        layout.allocator.free_windows(
+            low=GSU_ROM_BYTES, high=ROM_BYTES, alignment=16, bank_bytes=0x10000
+        ),
+        key=lambda row: row[1],
+        reverse=True,
+    )
+    win = windows[0] if windows else None
+    if win is not None:
+        offset, cap = win
+        second_cap = windows[1][1] if len(windows) > 1 else 0
+        # When ShotCompiled + Footing share this bank, split compiled space ~58/42
+        # so WalkCompiled expands while keeping Footing in the same bank and
+        # preserving any secondary >= 8 KiB window for E1M1 ShotCompiled.
+        if "PLAYABLE_SHOT_HULL_E1M2_COLD_END" in constants and second_cap < 18_000:
+            est_footing = footing_extra + 3_500
+            walk_budget = min(cap, max(16_000, ((cap - est_footing) * 58) // 100))
+        else:
+            walk_budget = min(cap, 36_000)
+        walk_tail = constants.get("PLAYABLE_WALK_HULL_E1M2_TAIL_ROOT")
+        walk_weights = e1m2_empty_node_weights(
+            walk_buf,
+            constants["PLAYABLE_WALK_HULL_ROOT"],
+            constants["PLAYABLE_WALK_HULL_E1M2_COLD_END"],
+            constants["PLAYABLE_WALK_HULL_PLANES"],
+            walk_tail,
+            geometry,
+            4,
+        )
+        # Leave tail_root uncompiled so E1M2_TAIL_ROOT exits to @TestTail
+        # (E1M2TailColumns + 3D TryE1M2WalkBoxes) instead of running all 64 movers,
+        # freeing ~1.6 KiB for extra world-tree nodes.
+        result = compile_e1m2_static_tree(
+            walk_buf,
+            constants["PLAYABLE_WALK_HULL_ROOT"],
+            constants["PLAYABLE_WALK_HULL_E1M2_COLD_END"],
+            constants["PLAYABLE_WALK_HULL_PLANES"],
+            WALK_COMPILED_SEGMENT, "WalkCompiled", "Ordinary", walk_budget,
+            clear_grid_asm=None,
+            mover_config=walk_mover_cfg,
+            tail_root=None,
+            node_weights=walk_weights,
+        )
+        if result is not None:
+            program, size = result
+            span = Span(module, WALK_COMPILED_SEGMENT, 0, 0, bytes(size))
+            layout.allocator.reserve(offset, size, span.key)
+            layout.spans[span.key] = span
+            layout.placements[span.key] = Placement(offset, size, "cpu")
+            layout.e1m2_walk_compiled = (module, program)
+            binding += program
+
+    if "PLAYABLE_SHOT_HULL_E1M2_COLD_END" in constants:
+        windows = sorted(
+            layout.allocator.free_windows(
+                low=GSU_ROM_BYTES, high=ROM_BYTES, alignment=16, bank_bytes=0x10000
+            ),
+            key=lambda row: row[1],
+            reverse=True,
+        )
+        if windows:
+            offset, cap = windows[0]
+            shot_tail = constants.get("PLAYABLE_SHOT_HULL_E1M2_TAIL_ROOT")
+            sf_reserve = 1600 if shot_tail is not None else 0
+            shot_budget = min(cap - sf_reserve, 26_000 - sf_reserve)
+            # Leave E1M2_TAIL_ROOT uncompiled so static-first exits to @TestTail
+            # instead of walking straight into unchained mover nodes.
+            shot_mover_arg = None if shot_tail is not None else shot_mover_cfg
+            shot_stop_nodes = (shot_tail,) if shot_tail is not None else ()
+            res = compile_e1m2_shot_resume(
+                shot_buf, constants, geometry, shot_budget,
+                grid_external=True, clear_grid_asm=None,
+                mover_config=shot_mover_arg,
+                tail_root=None,
+                stop_nodes=shot_stop_nodes,
+            )
+            if res is not None:
+                grid, program, size = res
+                footing_size = len(grid) + footing_extra + walk_floor_extra
+                second_cap = windows[1][1] if len(windows) > 1 else 0
+                keep_local_footing = (second_cap < footing_size) or (second_cap >= 8_000)
+                if keep_local_footing and cap - (size + sf_reserve) < footing_size + 2:
+                    adjusted = min(cap - footing_size - sf_reserve - 16, 26_000 - sf_reserve)
+                    res = (
+                        compile_e1m2_shot_resume(
+                            shot_buf, constants, geometry, adjusted,
+                            grid_external=True, clear_grid_asm=None,
+                            mover_config=shot_mover_arg,
+                            tail_root=None,
+                            stop_nodes=shot_stop_nodes,
+                        )
+                        if adjusted > 0 else None
+                    )
+            if res is not None:
+                grid, program, size = res
+                span_size = size + sf_reserve
+                footing_size = len(grid) + footing_extra + walk_floor_extra
+                span = Span(module, SHOT_COMPILED_SEGMENT, 0, 0, bytes(span_size))
+                layout.allocator.reserve(offset, span_size, span.key)
+                layout.spans[span.key] = span
+                layout.placements[span.key] = Placement(offset, span_size, "cpu")
+                grid_span = Span(module, FOOTING_SEGMENT, 0, 0, bytes(footing_size))
+                local_grid_offset = (offset + span_size + 1) & -2
+                if local_grid_offset + footing_size <= offset + cap:
+                    grid_offset = local_grid_offset
+                    layout.allocator.reserve(grid_offset, footing_size, grid_span.key)
+                else:
+                    grid_offset = layout.allocator.allocate_cpu(footing_size, grid_span.key, alignment=2)
+                layout.spans[grid_span.key] = grid_span
+                layout.placements[grid_span.key] = Placement(grid_offset, footing_size, "cpu")
+                layout.e1m2_shot_compiled = (module, program, grid)
+                binding += grid + program
+    return binding
 
 
 def place_walk_impact_halfspace(layout, module, data):
@@ -767,7 +1056,7 @@ def place_fx3_mover_tail(layout, module, reserved):
     upper = dict(low=GSU_ROM_BYTES, high=ROM_BYTES, alignment=2, bank_bytes=0x10000)
     cpu = Span(module, mover_tail.CPU_SEGMENT, 0, 0, bytes(mover_tail.CPU_BYTES))
     try:
-        cpu_offset = allocator.allocate(mover_tail.CPU_BYTES, cpu.key, **upper)
+        cpu_offset = allocator.allocate_cpu(mover_tail.CPU_BYTES, cpu.key, alignment=2)
     except RomAllocationError:
         return
     layout.fx3_mover_tail = {module: (payload, guard, kernel_rel)}
@@ -783,14 +1072,23 @@ def _resolve_workspace(worktree=None):
     return Workspace.containing(Path(__file__))
 
 
-def build(*, libsfx=None, reuse_assets=False, allow_dirty=False, sources_only=False,
+def playable_output(workspace, renderer_telemetry):
+    return workspace.root / "out/snes_quake" / ("playable-dev" if renderer_telemetry else "playable")
+
+
+def build(*, libsfx=None, reuse_assets=False, allow_dirty=False, sources_only=False, require_current_source=False,
           layout_only=None, cpu_assembly_only=None, weapon_obj=True, tape_boot=None,
-          fx3_mover_tail=True, worktree=None):
+          fx3_mover_tail=True, worktree=None, allow_cross_worktree_script=False, renderer_telemetry=False):
     started = time.monotonic()
+    if require_current_source and allow_dirty:
+        raise ValueError("--require-current-source needs a clean build and conflicts with --allow-dirty")
     tape_boot = read_tape_boot(tape_boot) if tape_boot is not None else None
     workspace = _resolve_workspace(worktree)
+    require_matching_script_worktree(
+        Path(__file__), workspace.root, allow_mismatch=allow_cross_worktree_script
+    )
     if cpu_assembly_only is None:
-        from snes_tooling.quake.quake_fly3x_codegen import preflight_copy_budgets
+        from snes_tooling.quake.quake_x3_codegen import preflight_copy_budgets
 
         preflight_copy_budgets(workspace.root / 'src/snes_quake')
     if not sources_only and cpu_assembly_only is None:
@@ -803,16 +1101,21 @@ def build(*, libsfx=None, reuse_assets=False, allow_dirty=False, sources_only=Fa
                                                 *(slot[0] for slot in walk_empty.SLOTS),
                                                 *(slot[0] for slot in walk_halfspace.SLOTS),
                                                 mover_tail.GSU_SEGMENT, mover_tail.CPU_SEGMENT,
+                                                "GSU_BRUSH_MIXED_ROM_CODE",
+                                                "GSU_BRUSH_SETUP_ROM_CODE",
+                                                "GSU_BRUSH_STAGE_ROM_CODE",
+                                                "F3_GSU_BRUSH_STAGE_ROM_CODE",
                                                 *(name for name, _ in E1M1_LATE_CPU_SEGMENTS)))
-    output = workspace.root/"out/snes_quake/playable"
+    output = playable_output(workspace, renderer_telemetry)
     output.mkdir(parents=True, exist_ok=True)
     libsfx = (libsfx or default_libsfx(workspace.root)).resolve()
     with ThreadPoolExecutor(max_workers=len(MAPS)) as executor:
         tasks = [executor.submit(baseline, workspace, output, module, libsfx,
                  reuse_assets=reuse_assets, allow_dirty=allow_dirty, weapon_obj=weapon_obj,
+                 require_current_source=require_current_source, renderer_telemetry=renderer_telemetry,
                  cpu_assembly_only=cpu_assembly_only is not None, recorded_tape=tape_boot is not None)
                  for module in range(len(MAPS))]
-        baselines = [task.result() for task in tasks]
+        baselines = _map_results(tasks, "source")
     if cpu_assembly_only is not None:
         result = dict(schema="quake-playable-cpu-assembly-v1", passed=True,
             maps={name: row for (name, _), row in zip(MAPS, baselines, strict=True)},
@@ -853,26 +1156,27 @@ def build(*, libsfx=None, reuse_assets=False, allow_dirty=False, sources_only=Fa
         if len(palettes) != 1:
             raise ValueError("playable OBJ modules require a shared scene palette")
         forward, poses, core = build_weapon_assets(weapon, palettes.pop(), fixed=fixed)
-        weapon_payload = weapon[Path(WEAPON_PREFIX + "Data0.bin")]
+        weapon_payload = weapon[Path(WEAPON_PREFIX + ".i")]
         if core != (58, 88, 69, 100):
             raise ValueError("generated weapon no longer covers the assembly occlusion rectangle")
-        obj = (forward, core, *encode_obj_assets(poses))
+        weapon_ids = integer_definitions(weapon_payload.decode("ascii"))
+        obj = (forward, core, *encode_obj_assets(poses, super_idle=weapon_ids.get("BSP_WEAPON_SSG_IDLE")))
     spans, material_plans, visibility_plans, lightmap_plans = [], {}, {}, {}
     sprite_tails = {}
     face_owner_formats = {}
+    compact_planes = {}
+    dense_nodes = {}
+    world_plane_tails = {}
     entrance_edicts = {}
     if obj:
         tilemap = b"".join((0x4000 if y >= 28 else (
             y // 2 * 16 + 15 - x // 2 | (x & 1) << 14 | (y & 1) << 15
         )).to_bytes(2, "little") for y in range(32) for x in range(32))
         flash_palette = (baselines[0]["example"]/"Data/QuakeBSPFlashPalette.bin").read_bytes()
-        # The sizing links encode map-local addresses in the descriptor words.
-        # Final modules all assemble the same generated include against DATA0.
-        shared_frames = len(json.loads(weapon[Path(WEAPON_PREFIX + ".json")])["frames"])
-        e1m1_source_frames = len(json.loads((baselines[0]["example"]/"Data"/(WEAPON_PREFIX + ".json")).read_bytes())["frames"])
-        shared_weapon_table = (next(s.payload for s in baselines[0]["spans"]
-                                    if s.name == "BSP_WEAPON_TABLES")[:-512]
-                               + bytes(24 * (shared_frames - e1m1_source_frames)))
+        # Both schedules include their final tick. Frame zero hides the weapon.
+        shared_weapon_table = bytes(weapon_ids["BSP_WEAPON_LIVE_TICKS"] + 1
+                                    + weapon_ids["BSP_WEAPON_AXE_TICKS"] + 1
+                                    + weapon_ids["BSP_WEAPON_FRAME_COUNT"] + 1)
     e1m1 = MAP_NAMES.index("e1m1")
     shot_pair = next((span for span in baselines[e1m1]["spans"]
                       if span.name == SHOT_PAIR_SEGMENT), None)
@@ -880,13 +1184,15 @@ def build(*, libsfx=None, reuse_assets=False, allow_dirty=False, sources_only=Fa
                           if span.name == LIFT_COLLISION_SEGMENT)
     indexed_quakec = {}
     map_sound_payloads = {}
+    weapon_sound_payloads = {}
     for module, row in enumerate(baselines):
         kept, budget = prune_unused_world_texture_spans(row["example"]/"Data", row["spans"], module=module)
         kept, world_tail = compact_last_world_texture_span(row["example"]/"Data", kept, module=module)
-        # The playable viewport regenerates every weapon pose into DATA0. The
-        # standalone full-height viewport can need a second bank for the same poses.
+        # The sizing link uses the standalone software weapon. OBJ poses have
+        # their own tile storage and leave the collision kernel independent.
         kept = [span for span in kept
-                if span.name not in ("BSP_WEAPON_DATA1", SHOT_PAIR_SEGMENT, LIFT_COLLISION_SEGMENT)
+                if span.name not in ("BSP_WEAPON_DATA1", "BSP_WORLD_SHADING", SHOT_PAIR_SEGMENT, LIFT_COLLISION_SEGMENT)
+                and not (obj and span.name in ("BSP_WEAPON_FX3_CODE", "BSP_WEAPON_DATA0"))
                 and not span.name.startswith(PACKED_CAMERA_COLLISION_PREFIX)]
         kept, brush_tails = compact_brush_texture_spans(row["example"]/"Data", kept, module=module)
         kept, structure = compact_brush_structure_spans(row["example"]/"Data", kept, module=module)
@@ -912,6 +1218,23 @@ def build(*, libsfx=None, reuse_assets=False, allow_dirty=False, sources_only=Fa
             carrier = carriers[0]
             kept[kept.index(carrier)] = replace(carrier, payload=carrier.payload.replace(dense, indexed))
             indexed_quakec[module] = indexed
+        nodes = next(span for span in kept if span.name == "BSP_WORLD_NODES")
+        planes = next(span for span in kept if span.name == "BSP_WORLD_PLANES")
+        resident, tail = split_world_planes(nodes.payload, planes.payload)
+        packed = dense_node_planes(nodes.payload, resident)
+        if not packed[1] or restore_dense_node_planes(*packed) != (nodes.payload, resident):
+            raise ValueError("world node plane order cannot be recovered losslessly")
+        dense_nodes[module] = packed
+        kept[kept.index(nodes)] = replace(nodes, payload=packed[0])
+        kept[kept.index(planes)] = replace(planes, payload=packed[1])
+        if tail:
+            world_plane_tails[module] = tail
+        if MAP_NAMES[module] in COMPACT_FACE_PLANE_MAPS:
+            faces = next(span.payload for span in kept if span.name == "BSP_WORLD_FACES")
+            planes = next(span for span in kept if span.name == "BSP_WORLD_FACE_PLANES")
+            tagged = inline_axial_face_flags(faces, planes.payload)
+            compact_planes[module] = compact_face_planes(tagged, planes.payload)
+            kept[kept.index(planes)] = replace(planes, payload=compact_planes[module])
         owners = next(span for span in kept if span.name == "BSP_WORLD_FACE_OWNERS")
         packed_owners = compact_face_owners(owners.payload)
         if packed_owners is not None:
@@ -922,35 +1245,61 @@ def build(*, libsfx=None, reuse_assets=False, allow_dirty=False, sources_only=Fa
         # E1M1's long combat steps overlap the renderer best with resident grids.
         if MAPS[module][0] != "e1m1":
             lightmap_plans[module] = build_world_lightmap_plan(row["example"]/"Data")
+            directory = (row["example"] / "Data/QuakeBSPWorldLightmapDirectory.bin").read_bytes()
+            packed = compact_stream_directory(directory, groups=MAPS[module][0] in ("e1m3", "e1m4"))
+            if len(packed) > HALFBANK:
+                raise ValueError("compact lightmap directory exceeds one ROM half-bank")
+            head = next(span for span in kept if span.name == "BSP_WORLD_LIGHTMAP_DIRECTORY")
+            kept[kept.index(head)] = replace(head, payload=packed)
+            kept = [span for span in kept if span.name != "BSP_WORLD_LIGHTMAP_DIRECTORY_TAIL"]
+            lightmap_plans[module] = replace(lightmap_plans[module], compact_directory=packed)
         # The final playable link adds the X2 alias HUD clip and the boot-only
         # VBlank arm. The standalone sizing link has neither path.
-        link_growth = {"GSU_ALIAS_FLY_CODE": 16, "BSP_QUAKEC": 26,
+        link_growth = {"GSU_ALIAS_VISIBILITY_CODE": 16, "BSP_QUAKEC": 26,
                        "GSUCODE": 32, "F3_GSUCODE": 32,
                        "GSU_MATERIAL_SAMPLER_ROM_CODE": 80, "F3_GSU_MATERIAL_SAMPLER_ROM_CODE": 80}
+        if MAPS[module][0] == "e1m2":
+            link_growth["GSU_ALIAS_VISIBILITY_CODE"] += 16
+            link_growth["F3_GSU_ALIAS_VISIBILITY_CODE"] = 56
         # Only the relocated link includes the packed upper reciprocal decoder.
         # E1M1 also puts its checked and two-lamp variant dispatcher here.
         sky_growth = 64 if MAPS[module][0] == "e1m1" else (0 if MAPS[module][0] == "start" else 64)
         link_growth["BSP_CPU_MENU_FONT"] = 64
         link_growth["GSU_SKY_ROM_CODE"] = sky_growth
         link_growth["F3_GSU_SKY_ROM_CODE"] = 96 if MAPS[module][0] == "e1m1" else (0 if MAPS[module][0] == "start" else 64)
+        if MAPS[module][0] == "e1m2":
+            # Both scales decode the compact combat pose directory.
+            link_growth["GSU_SKY_ROM_CODE"] += 160
+            link_growth["F3_GSU_SKY_ROM_CODE"] += 160
         # Warm-switch, archived sound initialization and campaign mailbox code
         # only exist in a relocated playable module, after the sizing link.
         link_growth["BSP_CPU_WALK_RUN"] = (1408, 114, 114, 190, 67)[module] + 592
+        link_growth["BSP_CPU_WALK_RUN"] += 192  # Split staging gates and their shared DMA routine.
         # The playable-only death camera shares the CPU walk tail and the X2
         # material code bank. Both display scales call the same GSU entry.
         link_growth["BSP_CPU_WALK_RUN"] += 224
         if MAPS[module][0] != "e1m1":
             link_growth["BSP_CPU_WALK_RUN"] += 224  # Live weapon bob and its speed thresholds.
-        link_growth["GSU_MATERIAL_SAMPLER_ROM_CODE"] += 240
-        if MAPS[module][0] in ("start", "e1m1"):
-            # Cached X2/X3 Flat brush edge + projection/brush S/T skip installer/restorer.
-            link_growth["BSP_CPU_WALK_RUN"] += 416 if MAPS[module][0] == "start" else 344
-            link_growth["F3_GSU_SKY_ROM_CODE"] += 128 if MAPS[module][0] == "start" else 160
+        link_growth["GSU_MATERIAL_SAMPLER_ROM_CODE"] += 233 if MAPS[module][0] == "e1m2" else (240 if MAPS[module][0] in ("start", "e1m1") else 176)
+        if MAPS[module][0] in ("start", "e1m1", "e1m2"):
+            # Cached X2/X3 Flat brush edge + span walk + XOrder + projection/brush S/T skip installer/restorer.
+            link_growth["BSP_CPU_WALK_RUN"] += 608 if MAPS[module][0] == "e1m2" else (576 if MAPS[module][0] == "start" else 432)
+            link_growth["BSP_CPU_MAP_PALETTE"] = 32
+            link_growth["BSP_QUAKEC"] += 96 if MAPS[module][0] == "e1m1" else (48 if MAPS[module][0] == "e1m2" else 32)
+            # 64-byte unrolled FastROM checked sprite stream copy + Flat<->Full idle-cache handoff.
+            link_growth["BSP_CPU_WALK_RUN"] += 896 if MAPS[module][0] == "e1m2" else (864 if MAPS[module][0] == "e1m1" else 768)
+            link_growth["F3_GSU_SKY_ROM_CODE"] += 160 if MAPS[module][0] in ("start", "e1m2") else 192
             # Single shared 256B ROM popcount table in X2 ROM2 (X3 shares the same bank).
-            link_growth["GSU_MATERIAL_SAMPLER_ROM_CODE"] += 192 if MAPS[module][0] == "start" else 184
+            link_growth["GSU_MATERIAL_SAMPLER_ROM_CODE"] += 184
+        if MAPS[module][0] in ("e1m1", "e1m2"):
+            # PointFractionShiftedDivide + PointFractionRecipDivide (+ WalkSquaredMagnitudeFast on E1M1)
+            # + GruntSquareTable256 + unrolled 1-digit GruntSquareAllThreeFitted.
+            link_growth["BSP_CPU_WALK_RUN"] += (416 + 864) if MAPS[module][0] == "e1m1" else (528 + 768)
         if MAPS[module][0] == "start":
             link_growth["BSP_CPU_WALK_RUN"] += 576  # Leaf selection, two fade voices, and the packed mask.
+            link_growth["BSP_CPU_WALK_RUN"] += 144  # Defer live gameplay while the painter starts.
             link_growth["BSP_CPU_START_HAZARDS"] = 24  # Sample the lowered death eye for the palette.
+            link_growth["BSP_QUAKEC"] += 224  # Checked empty volumes for live hazard traces.
         if MAPS[module][0] == "e1m1":
             # The packed X3 alias mask scans live X bounds and clipped bytes.
             link_growth["F3_GSU_SKY_ROM_CODE"] += 128
@@ -963,18 +1312,21 @@ def build(*, libsfx=None, reuse_assets=False, allow_dirty=False, sources_only=Fa
             # Recover bank-local VM space from the compact startup template.
             entrance_edicts[module] = compact_entrance_edicts(kept, row["example"] / "Data")
             link_growth["BSP_QUAKEC"] += 608 + 512
+            link_growth["BSP_QUAKEC_FUNCTIONS"] = 320
             # The generated vector blocks and fused state-call handlers live beside bytecode in the VM bank.
             link_growth["BSP_QUAKEC_BYTECODE"] = VECTOR_BLOCK_ROM_RESERVATION + 768
             # The X2 lighting link stores its Flat brush depth+material patch templates and
             # 1-byte paired stride patcher in ROM.
-            link_growth["GSU_PAIRED_WORLD_ROM_CODE"] = 29 + 56
+            link_growth["GSU_PAIRED_WORLD_ROM_CODE"] = 29 + 56 + 20
             # The X3 Flat brush link stores the same patch templates in ROM3.
             link_growth["F3_GSU_TEXTURE_GENERAL_ROM_CODE"] = 29
+            # BrushAppendExternalStaticBatchROM (+144B) lives in GSU_LIGHTMAP_UNPACK_ROM_CODE.
+            link_growth["GSU_LIGHTMAP_UNPACK_ROM_CODE"] = 96 + 144
+            link_growth["F3_GSU_LIGHTMAP_UNPACK_ROM_CODE"] = 48 + 144
             for prefix in ("", "F3_"):
-                link_growth[prefix + "GSU_LIGHTMAP_UNPACK_ROM_CODE"] = 96
                 link_growth[prefix + "GSU_FACE_COLOR_CODE"] = 16
-        if MAPS[module][0] in ("e1m1", "start"):
-            link_growth["F3_GSU_T4_REPLAY_BOUNDS_CODE"] = 105
+        if MAPS[module][0] in ("e1m1", "start", "e1m2"):
+            pass  # F3_GSU_T4_REPLAY_BOUNDS_CODE fits without extra growth; reclaim 315 B for GSU ROM contours.
         if obj:
             link_growth["GSU_T4_REPLAY_BOUNDS_CODE"] = 54
             link_growth["BSP_QUAKEC"] += 72
@@ -987,34 +1339,62 @@ def build(*, libsfx=None, reuse_assets=False, allow_dirty=False, sources_only=Fa
                     or world.payload.count(tilemap) != 1):
                 raise ValueError("playable palette or X2 tilemap differs from its native boot contract")
             kept[kept.index(world)] = replace(world, payload=world.payload.replace(tilemap, b""))
-            # A source map only carries models available there. All relocated
-            # modules point at the final shared descriptor and bob-row table.
-            source_frames = len(json.loads((data/(WEAPON_PREFIX + ".json")).read_bytes())["frames"])
-            shared_frames = len(json.loads(weapon[Path(WEAPON_PREFIX + ".json")])["frames"])
-            if len(table.payload) + 24 * (shared_frames - source_frames) != len(shared_weapon_table) + 512:
-                raise ValueError("playable weapon table extent differs between maps")
             kept[kept.index(table)] = replace(
                 table, payload=shared_weapon_table + (flash_palette if module == 0 else b""))
         if MAPS[module][0] in ("start", "e1m2", "e1m3", "e1m4"):
             # The final link installs and restores both Flat world GSU entry points.
             link_growth["BSP_QUAKEC"] += 38
-        if MAPS[module][0] == "start":
-            # START now enables X3 world clip, paired X2 world raster, and signed/zero-T lightmap helpers.
+        if MAPS[module][0] == "e1m2" and not obj:
+            # Even without the OBJ path, the near handlers live beside bytecode.
+            link_growth["BSP_QUAKEC_BYTECODE"] = VECTOR_BLOCK_ROM_RESERVATION + 768
+        if MAPS[module][0] in ("start", "e1m2"):
+            # START and E1M2 enable X3 world clip, paired X2/X3 world raster, and signed/zero-T lightmap helpers.
             link_growth["F3_GSU_SKY_ROM_CODE"] += 64
-            link_growth["GSU_PAIRED_WORLD_ROM_CODE"] = 29 + 56
-            link_growth["F3_GSU_TEXTURE_GENERAL_ROM_CODE"] = 0x230
+            link_growth["GSU_PAIRED_WORLD_ROM_CODE"] = 29 + 56 + 20
+            link_growth["F3_GSU_TEXTURE_GENERAL_ROM_CODE"] = 0x230 if MAPS[module][0] == "start" else 32
+            link_growth["GSU_LIGHTMAP_UNPACK_ROM_CODE"] = 80 + (144 if MAPS[module][0] == "e1m2" else 0)
+            link_growth["F3_GSU_LIGHTMAP_UNPACK_ROM_CODE"] = 16 + (144 if MAPS[module][0] == "e1m2" else 0)
             for prefix in ("", "F3_"):
-                link_growth[prefix + "GSU_LIGHTMAP_UNPACK_ROM_CODE"] = 32
                 link_growth[prefix + "GSU_FACE_COLOR_CODE"] = 16
-        if MAPS[module][0] in ("e1m1", "start"):
-            # X2/X3 sky/turbulence TextureRasterFinishRightROM + X2 large-reciprocal ROM2 helpers.
-            link_growth["GSU_SKY_ROM_CODE"] = link_growth.get("GSU_SKY_ROM_CODE", 0) + 224
-            link_growth["F3_GSU_SKY_ROM_CODE"] = link_growth.get("F3_GSU_SKY_ROM_CODE", 0) + 128
-            link_growth["F3_GSU_PAIRED_WORLD_ROM_CODE"] = 29 + 56
+        if MAPS[module][0] in ("e1m1", "start", "e1m2"):
+            # X2/X3 sky/turbulence TextureRasterFinishRightROM + X2 large-reciprocal ROM2 helpers + fast BrushMaskReuse + single-bank brush streams + shared X2/X3 N-span BrushStageCoveredROM.
+            link_growth["GSU_SKY_ROM_CODE"] = link_growth.get("GSU_SKY_ROM_CODE", 0) + (240 if MAPS[module][0] == "e1m2" else (464 if MAPS[module][0] == "start" else 336))
+            link_growth["F3_GSU_SKY_ROM_CODE"] = link_growth.get("F3_GSU_SKY_ROM_CODE", 0) + (208 if MAPS[module][0] == "start" else (0 if MAPS[module][0] == "e1m2" else 32)) + (0 if MAPS[module][0] == "e1m2" else 64)
+            if MAPS[module][0] in ("start", "e1m1"):
+                link_growth["F3_GSU_ALIAS_VISIBILITY_CODE"] = link_growth.get("F3_GSU_ALIAS_VISIBILITY_CODE", 0) + 16
+            if MAPS[module][0] == "start":
+                link_growth["BSP_QUAKEC_FUNCTIONS"] = link_growth.get("BSP_QUAKEC_FUNCTIONS", 0) + 384
+            if MAPS[module][0] == "e1m2":
+                link_growth["BSP_QUAKEC_FUNCTIONS"] = link_growth.get("BSP_QUAKEC_FUNCTIONS", 0) + 256
+            if MAPS[module][0] in ("start", "e1m1", "e1m2"):
+                link_growth["BSP_CPU_WALK_RUN"] = link_growth.get("BSP_CPU_WALK_RUN", 0) + (48 if MAPS[module][0] == "start" else (80 if MAPS[module][0] == "e1m2" else 96))
+            link_growth["F3_GSU_PAIRED_WORLD_ROM_CODE"] = 29 + 56 + 8 + 20
             # Per-frame X2 world screen-cache builder + X2 Flat post-loop + MVN loader (upper CPU ROM) + X2/X3 T4 world-screen replay.
-            link_growth["BSP_CPU_MAP_PALETTE"] = link_growth.get("BSP_CPU_MAP_PALETTE", 0) + 488
+            # Include the X2 Flat mask projector in the staged screen code.
+            link_growth["BSP_CPU_MAP_PALETTE"] = link_growth.get("BSP_CPU_MAP_PALETTE", 0) + 488 + 128
             link_growth["GSU_T4_PROJECTION_CODE"] = link_growth.get("GSU_T4_PROJECTION_CODE", 0) + 56
             link_growth["F3_GSU_T4_PROJECTION_CODE"] = link_growth.get("F3_GSU_T4_PROJECTION_CODE", 0) + 64
+            # Direct compact ROM reciprocal lookup for TextureShadeDepthMissCold + WorldScreenDepthMissDirect in GSUCODE/F3_GSUCODE.
+            link_growth["GSUCODE"] = link_growth.get("GSUCODE", 0) + (40 if MAPS[module][0] == "e1m2" else 56)
+            link_growth["F3_GSUCODE"] = link_growth.get("F3_GSUCODE", 0) + 168
+            # X3 Flat cold stubs: BakedDrawTileSpanColored trampoline in F3_GSU_BRUSH_CODE (<= $AA70),
+            # FlatX3EdgeDivideQ12Slow in F3_GSU_AUX_CODE, and cold span/edge fallbacks in F3_GSU_TEXTURE_GENERAL_ROM_CODE.
+            link_growth["F3_GSU_BRUSH_CODE"] = link_growth.get("F3_GSU_BRUSH_CODE", 0) + 16
+            link_growth["F3_GSU_TEXTURE_GENERAL_ROM_CODE"] = link_growth.get("F3_GSU_TEXTURE_GENERAL_ROM_CODE", 0) + 160
+            # X2 BrushAliasDepthProof helpers in GSU_ALIAS_VISIBILITY_CODE and GSU_SKY_ROM_CODE,
+            # plus X2 Flat 2-pass DDA cold helpers in GSUCODE, GSU_AUX_CODE, and GSU_TEXTURE_GENERAL_ROM_CODE.
+            link_growth["GSU_SKY_ROM_CODE"] = link_growth.get("GSU_SKY_ROM_CODE", 0) + 80
+            if MAPS[module][0] == "e1m2":
+                link_growth["GSU_AUX_CODE"] = link_growth.get("GSU_AUX_CODE", 0) + 24
+            link_growth["GSU_TEXTURE_GENERAL_ROM_CODE"] = link_growth.get("GSU_TEXTURE_GENERAL_ROM_CODE", 0) + 288
+            # Direct brush projection in MSU-stored GSU_BRUSH_CODE + Flat cold helpers in GSUCODE (0 GSU ROM bytes).
+            link_growth["GSU_BRUSH_CODE"] = link_growth.get("GSU_BRUSH_CODE", 0) + 128
+            link_growth["F3_GSU_BRUSH_CODE"] = link_growth.get("F3_GSU_BRUSH_CODE", 0) + 128
+            link_growth["GSUCODE"] = link_growth.get("GSUCODE", 0) + (48 if MAPS[module][0] == "e1m2" else 80)
+            if MAPS[module][0] in ("start", "e1m1"):
+                link_growth["GSUCODE"] += 48  # BrushMixedShortFracCold relocated to GSUCODE (MSU-1 staged, 0 ROM bytes).
+            link_growth["BSP_QUAKEC"] = link_growth.get("BSP_QUAKEC", 0) + 64
+            link_growth["BSP_CPU_WALK_RUN"] = link_growth.get("BSP_CPU_WALK_RUN", 0) + 32
         if MAPS[module][0] == "start":
             # FlatPrepareProjectionDivide patching in InstallFlatWorldRaster/RestoreFullWorldRaster.
             link_growth["BSP_QUAKEC"] += 16
@@ -1022,14 +1402,32 @@ def build(*, libsfx=None, reuse_assets=False, allow_dirty=False, sources_only=Fa
             # The relocated module validates mover-aware mixed tokens and copies
             # the cached exit-variant table through WRAM.
             link_growth["BSP_QUAKEC"] += 85
+        if MAPS[module][0] == "e1m3":
+            # The relocated module receives campaign inventory and stages live projectiles.
+            link_growth["BSP_QUAKEC"] += 64
+            link_growth["BSP_CPU_WALK_RUN"] += 96
+        if MAPS[module][0] in ("e1m1", "e1m2", "e1m3"):
+            # PlayableBrushOverrideFaceMasks table in GSU_SKY_ROM_CODE and F3_GSU_SKY_ROM_CODE.
+            override_reserve = 80 if MAPS[module][0] == "e1m2" else (48 if MAPS[module][0] == "e1m1" else 32)
+            link_growth["GSU_SKY_ROM_CODE"] = link_growth.get("GSU_SKY_ROM_CODE", 0) + override_reserve
+            link_growth["F3_GSU_SKY_ROM_CODE"] = link_growth.get("F3_GSU_SKY_ROM_CODE", 0) + override_reserve
+        if MAPS[module][0] == "e1m2":
+            # Only the combined cartridge can retain an opaque world.
+            link_growth["BSP_CPU_QUAKEC_BOOT"] = 80
+            link_growth["BSP_CPU_WALK_RUN"] += 192  # Campaign mailbox writer.
+            # E1M2Footing moves into BSP_CPU_FOOTING_LOOKUP when ShotCompiled fits.
+            link_growth["BSP_CPU_WALK_RUN"] += 128
+            # E1M2 mover groups, GruntClearOfActors and the linked player-floor call.
+            link_growth["BSP_QUAKEC"] += 96 + 3
         if obj and MAPS[module][0] == "e1m4":
             # Queued brush uploads and the relocated liquid/intermission paths.
             link_growth["BSP_QUAKEC"] += 96
-            link_growth["BSP_CPU_WALK_RUN"] += 32
         if obj and MAPS[module][0] == "e1m2":
             # Bracket simulation for deferred uploads and invalidate the
             # resident framebuffer when a collision mover changes pose.
-            link_growth["BSP_QUAKEC"] += 8 + 377  # Carried weapon OBJ staging and HUD.
+            link_growth["BSP_QUAKEC"] += 8 + 377 + 48 + 32  # Carried weapon OBJ, HUD, queue-wait, compiled hull.
+            link_growth["BSP_QUAKEC_BYTECODE"] = VECTOR_BLOCK_ROM_RESERVATION + 480
+            link_growth["BSP_CPU_WALK_RUN"] += 256  # Prefetched gameplay defer/capture helpers.
         if obj and MAPS[module][0] in ("e1m2", "e1m4"):
             # The final streamed link services opaque-frame snapshot DMA.
             link_growth["BSP_QUAKEC"] += 128
@@ -1037,7 +1435,7 @@ def build(*, libsfx=None, reuse_assets=False, allow_dirty=False, sources_only=Fa
             # Keep the existing packing size class when the point trace shrinks.
             # Its order leaves bank-local tails for the late CPU audio code.
             qc_size = next(len(span.payload) for span in kept if span.name == "BSP_QUAKEC")
-            link_growth["BSP_QUAKEC"] = max(link_growth["BSP_QUAKEC"], 0x80E9 - qc_size)
+            link_growth["BSP_QUAKEC"] = max(link_growth["BSP_QUAKEC"], 0x80E9 - qc_size) + 32
             # PointTraceVerticalResume adds a 3-byte JML to ShotCompiled::VerticalDispatch.
             link_growth["BSP_WALK_HULL"] = link_growth.get("BSP_WALK_HULL", 0) + 4
         # Stream the 16 KiB natural lightmap colormap from MSU-1 at boot/mode-switch,
@@ -1045,6 +1443,31 @@ def build(*, libsfx=None, reuse_assets=False, allow_dirty=False, sources_only=Fa
         lm_span = next((s for s in kept if s.name == "BSP_LIGHTMAP_COLORMAPS"), None)
         if lm_span is not None and len(lm_span.payload) == 256 + 16384:
             kept[kept.index(lm_span)] = replace(lm_span, payload=lm_span.payload[:256])
+        # Stream RuntimeMenuFont + RuntimeMenuHighlightFont (2,816 B) from MSU-1 at boot,
+        # leaving only the 123 B highlight glyph table + CONCHARS palette in Fast CPU ROM.
+        mf_span = next((s for s in kept if s.name == "BSP_CPU_MENU_FONT"), None)
+        if mf_span is not None and len(mf_span.payload) > 224:
+            kept[kept.index(mf_span)] = replace(mf_span, payload=bytes(224))
+            link_growth["BSP_CPU_MENU_FONT"] = 0
+        vp_span = next((s for s in kept if s.name == "VIEWPORT_DATA"), None)
+        if obj and vp_span is not None and len(vp_span.payload) > 1088:
+            kept[kept.index(vp_span)] = replace(vp_span, payload=vp_span.payload[:1088])
+        # Reclaim unused sizing-link GSU-ROM slack from relocated AUX/TAIL segments into world contours.
+        aux_trims = {"e1m3": (("GSU_AUX_CODE", 640), ("F3_GSU_AUX_CODE", 640)),
+                     "e1m4": (("GSU_AUX_CODE", 640), ("F3_GSU_AUX_CODE", 640)),
+                     "start": (("F3_GSU_AUX_CODE", 256), ("GSU_TEXTURE_TAIL_CODE", 32), ("F3_GSU_TEXTURE_TAIL_CODE", 32)),
+                     "e1m1": (("F3_GSU_AUX_CODE", 192), ("GSU_TEXTURE_TAIL_CODE", 32), ("F3_GSU_TEXTURE_TAIL_CODE", 32)),
+                     "e1m2": (("F3_GSU_AUX_CODE", 192), ("GSU_TEXTURE_TAIL_CODE", 32), ("F3_GSU_TEXTURE_TAIL_CODE", 32))}
+        for trim_seg, trim_bytes in aux_trims.get(MAPS[module][0], ()):
+            t_span = next((s for s in kept if s.name == trim_seg), None)
+            if t_span is not None and len(t_span.payload) > trim_bytes + 64:
+                kept[kept.index(t_span)] = replace(t_span, payload=t_span.payload[:-trim_bytes])
+        # WalkProduct11585/7327 tables move into the shared
+        # BSP_CPU_POINT_ALIGNED_DIVIDE placement in the playable link.
+        if MAPS[module][0] in ("e1m1", "e1m2"):
+            carrier = "BSP_QUAKEC_INIT" if MAPS[module][0] == "e1m2" else "BSP_QUAKEC_BYTECODE"
+            tables = next(s for s in kept if s.name == carrier)
+            kept[kept.index(tables)] = replace(tables, payload=tables.payload[:-4096])
         # Stream map-specific SPC BRR samples (BSP_CPU_MAP_SOUND) from MSU-1 once at map load,
         # freeing ~30.6 KiB of Fast CPU ROM for compiled E1M1 walk/shot hulls.
         ms_span = next((s for s in kept if s.name == "BSP_CPU_MAP_SOUND"), None)
@@ -1052,33 +1475,50 @@ def build(*, libsfx=None, reuse_assets=False, allow_dirty=False, sources_only=Fa
             map_sound_payloads[module] = ms_span.payload
             kept = [s for s in kept if s.name != "BSP_CPU_MAP_SOUND"]
             link_growth["BSP_CPU_WALK_RUN"] = link_growth.get("BSP_CPU_WALK_RUN", 0) + 160
+        # Stream shared weapon BRR samples (BSP_CPU_WEAPON_SOUND, 6,921 B) from MSU-1
+        # at boot and on SSG/Nailgun swaps, reclaiming contiguous Fast CPU ROM.
+        ws_span = next((s for s in kept if s.name == "BSP_CPU_WEAPON_SOUND"), None)
+        if ws_span is not None:
+            weapon_sound_payloads[module] = ws_span.payload
+            kept = [s for s in kept if s.name != "BSP_CPU_WEAPON_SOUND"]
+            link_growth["BSP_CPU_WALK_RUN"] = link_growth.get("BSP_CPU_WALK_RUN", 0) + 144
+        link_growth["BSP_CPU_WALK_RUN"] = link_growth.get("BSP_CPU_WALK_RUN", 0) + 272 + 96  # +96 for ShotClipActorBounds.
+        if MAPS[module][0] == "e1m1":
+            link_growth["BSP_CPU_WALK_RUN"] += 6400; link_growth["BSP_QUAKEC"] = link_growth.get("BSP_QUAKEC", 0) + 208
+        elif MAPS[module][0] == "e1m2":
+            link_growth["BSP_CPU_WALK_RUN"] += 4128; link_growth["BSP_QUAKEC"] = link_growth.get("BSP_QUAKEC", 0) + 160
+        elif MAPS[module][0] == "e1m4":
+            link_growth["BSP_CPU_WALK_RUN"] -= 64
         spans.extend(replace(span, payload=span.payload + b"\xff" * link_growth[span.name])
                      if span.name in link_growth else
                      replace(span, payload=weapon_payload) if span.name == "BSP_WEAPON_DATA0" else span
                      for span in kept)
         if obj:
             # The source link has no hardware HUD. Reserve its relocated CPU code.
-            spans.append(Span(module, "BSP_CPU_STATUS_HUD_OBJ", 0, 0, bytes(0x100)))
-        if MAP_NAMES[module] == "start" and not any(span.name == "F3_GSU_TEXTURE_GENERAL_ROM_CODE" for span in kept):
-            # The START X3 walker is emitted only in the relocated playable module.
+            spans.append(Span(module, "BSP_CPU_STATUS_HUD_OBJ", 0, 0, bytes(0xF0)))
+        if MAP_NAMES[module] in ("start", "e1m2") and not any(span.name == "F3_GSU_TEXTURE_GENERAL_ROM_CODE" for span in kept):
+            # The START/E1M2 X3 walker is emitted only in the relocated playable module.
             # Group it with the other executable images in the sizing ROM3 bank.
             general = next(span for span in kept if span.name == "GSU_TEXTURE_GENERAL_ROM_CODE")
             spans.append(Span(module, "F3_GSU_TEXTURE_GENERAL_ROM_CODE",
-                              general.original_offset, 0, bytes(0x220)))
+                              general.original_offset, 0, bytes(0x220 if MAP_NAMES[module] == "start" else 32)))
         for prefix in ('', 'F3_'):
-            # E1M1 and START X3 install their alias ownership helper in the adjacent
+            # E1M1, START, and E1M2 X3 install their alias ownership helper in the adjacent
             # window that holds the paired and Flat world code at X2.
-            size = 0x400 if prefix == 'F3_' and MAPS[module][0] in ("e1m1", "start") else 0x200
+            size = 0x400 if prefix == 'F3_' and MAPS[module][0] in ("e1m1", "start", "e1m2") else 0x200
             spans.append(Span(module, prefix + 'GSU_FACE_COLOR_CODE', 0, 0x703400, bytes(size)))
         spans.append(Span(module, "GSU_FLAT_MONOTONE_CODE", 0, 0x703600, bytes(0x200)))
-        if MAP_NAMES[module] in ("e1m1", "start"):
+        if MAP_NAMES[module] in ("e1m1", "start", "e1m2"):
+            for prefix in ("", "F3_"):
+                spans.append(Span(module, prefix + "GSU_FLAT_BRUSH_STAGE_CODE", 0, 0x70DB40, bytes(0x2F0)))
+        if MAP_NAMES[module] in ("e1m1", "start", "e1m2"):
             # X3 paired world code + ROM3 helper are emitted only when PLAYABLE_E1M1_SHADED_PROJECTOR is defined.
             if not any(span.name == "F3_GSU_PAIRED_WORLD_CODE" for span in kept):
                 spans.append(Span(module, "F3_GSU_PAIRED_WORLD_CODE", 0, 0x703400, bytes(0x400)))
             if not any(span.name == "F3_GSU_PAIRED_WORLD_ROM_CODE" for span in kept):
                 paired_rom = next(span for span in kept if span.name == "GSU_PAIRED_WORLD_ROM_CODE")
                 spans.append(Span(module, "F3_GSU_PAIRED_WORLD_ROM_CODE",
-                                  paired_rom.original_offset, 0, bytes(len(paired_rom.payload) + 32 + 56)))
+                                  paired_rom.original_offset, 0, bytes(len(paired_rom.payload) + 32 + 56 + 8 + 32 + 20)))
         budget.update(materialPool=material_plans[module].report(),
                       emptyAliasCompaction=empty_alias, emptyComposedDirectoryBytes=empty_composed_bytes,
                       worldTailCompaction=world_tail, brushTextureCompaction=brush_tails,
@@ -1105,12 +1545,16 @@ def build(*, libsfx=None, reuse_assets=False, allow_dirty=False, sources_only=Fa
     # independently checks the reclaimed window before writing cartridge data.
     # Keep the reclaimed E1M4 asset space and allow for the boot/mode-switch
     # colormap loader and the recorded-input code in each module.
-    cpu_code_limits = ((0x6983, 0x57AE, 0x5CE5, 0x5BA1, 0x5925) if tape_boot is not None
-                       else (0x6900, 0x5710, 0x5C50, 0x5B20, 0x5920))
+    # E1M2 also snapshots the animation clock at both command fences.
+    cpu_code_limits = ((0x6883, 0x552E, 0x5FA5, 0x69B0, 0x5625) if tape_boot is not None
+                       else (0x6800, 0x5490, 0x5F10, 0x6920, 0x5620))
     layout = LevelLayout(spans, classic_groups=vertex_groups, reclaim_module_tails=True,
                          cpu_code_limits=cpu_code_limits,
                          hardware_weapon_obj=obj is not None)
     layout.face_owner_formats = face_owner_formats
+    layout.compact_face_planes = compact_planes
+    layout.dense_nodes = dense_nodes
+    layout.world_plane_tails = world_plane_tails
     layout.entrance_edicts = entrance_edicts
     layout.material_plans = material_plans
     layout.world_lightmap_plans = lightmap_plans
@@ -1118,24 +1562,35 @@ def build(*, libsfx=None, reuse_assets=False, allow_dirty=False, sources_only=Fa
     layout.world_coordinate_modules = tuple(range(len(MAPS)))
     layout.empty_composed = True
     layout.compact_q12_reciprocals = True
+    layout.stream_smpcode = True
     layout.world_affine_uv = {
         module: build_world_affine_uv(
             row["example"]/"Data",
             extra_modes=MAP_NAMES[module] in WORLD_AFFINE_VARIANT_MAPS,
-            descriptor_modes=MAP_NAMES[module] in ("start", "e1m1"),
+            descriptor_modes=MAP_NAMES[module] in ("start", "e1m1", "e1m2"),
         )
         for module, row in enumerate(baselines)
     }
-    # Preserve the measured E1M2 placement before unrestricted allocations.
+    # Keep the densest PVS-visible grids resident alongside the moving castle geometry.
+    # Allocate START first so it always keeps bank $60 ($200000), then E1M2.
+    visible = {
+        module: plan.without_backfaces(baselines[module]["example"] / "Data")
+        for module, plan in visibility_plans.items()
+        if MAP_NAMES[module] in ("start", "e1m1", "e1m2")
+    }
     layout.resident_world_lightmaps = {}
-    allocate_resident_lightmaps(workspace, layout, baselines, "e1m2",
-                               low=layout.cpu_module_count * HALFBANK, high=0x200000)
-    # Pack START's general density-selected nibble lightmaps into HiROM GSU space.
-    # The exit animation occupies the space formerly used by E1M3/E1M4's optional
-    # resident grids; both later maps retain their exact MSU-backed lightmaps.
     allocate_resident_lightmaps(workspace, layout, baselines, "start",
                                low=0x200000, high=GSU_ROM_BYTES,
-                               max_bytes=START_RESIDENT_LIGHTMAP_BYTES, bank_bytes=0x10000)
+                               max_bytes=START_RESIDENT_LIGHTMAP_BYTES, bank_bytes=0x10000,
+                               visibility=visible[MAP_NAMES.index("start")])
+    from snes_tooling.quake.quake_castle_lights import place_castle_lights
+    castle_styles = build_switchable_lights(baselines[MAP_NAMES.index("e1m2")]["example"] / "Data",
+                                           PakArchive(pak), palette_map=obj[0] if obj else None, map_name="e1m2")
+    allocate_resident_lightmaps(workspace, layout, baselines, "e1m2",
+                               excluded={face for face, _ in castle_styles.faces[0]},
+                               low=0x200000, high=GSU_ROM_BYTES,
+                               max_bytes=E1M2_RESIDENT_LIGHTMAP_BYTES, bank_bytes=0x10000,
+                               visibility=visible[MAP_NAMES.index("e1m2")])
     reserved_mover_tail = (
         reserve_fx3_mover_tail_gsu(layout, e1m1_idx, e1m1_source_data) if fx3_mover_tail else None
     )
@@ -1152,7 +1607,7 @@ def build(*, libsfx=None, reuse_assets=False, allow_dirty=False, sources_only=Fa
     if obj:
         hud = pack_status_hud_overlays(hud, tuple(dict.fromkeys(
             palette for scene in display_palettes for palette in scene)), poses)
-    hud_parts = {"hud-graphics": hud.graphics, "hud-maps": hud.maps, "hud-glyphs": hud.glyphs}
+    hud_parts = {"hud-maps": hud.maps, "hud-glyphs": hud.glyphs}
     layout.presentation_parts = dict(hud_parts)
     layout.runtime_menu_font = build_runtime_menu_font(pak)
     if obj:
@@ -1165,13 +1620,18 @@ def build(*, libsfx=None, reuse_assets=False, allow_dirty=False, sources_only=Fa
         layout.e1m1_message_lines = max(len(centerprint_rows(message)) for message in messages)
         centerprints = start_centerprints + encode_centerprints(
             messages, line_capacity=layout.e1m1_message_lines, pickup_rows=True)
+        _, castle_messages = hub_centerprints(gameplay[MAP_NAMES.index("e1m2")]["hub"])
+        layout.e1m2_message_offset = len(centerprints)
+        layout.e1m2_message_lines = max(len(centerprint_rows(message)) for message in castle_messages)
+        centerprints += encode_centerprints(castle_messages, line_capacity=layout.e1m2_message_lines, pickup_rows=True)
         pickup_rows, pickup_font = build_pickup_display(pak)
         layout.pickup_row_offset = len(centerprints)
         layout.pickup_font_offset = len(centerprints) + len(pickup_rows)
         layout.pickup_font_bytes = len(pickup_font)
+        layout.pickup_font_data = pickup_font
         layout.pickup_blend = build_pickup_blend()
         layout.presentation_parts["pickup-blend"] = layout.pickup_blend
-        display = (encode_display_tints(display_palettes[start]), centerprints + pickup_rows + pickup_font)
+        display = (encode_display_tints(display_palettes[start]), centerprints + pickup_rows)
         # Each page has its own descriptors and compact OAM DMA source, all within one CPU bank.
         placements = obj[3]
         payloads = (obj[0], *placements, OAM_PAD, *display)
@@ -1184,6 +1644,11 @@ def build(*, libsfx=None, reuse_assets=False, allow_dirty=False, sources_only=Fa
             alias = json.loads((data/"QuakeBSPAliasAssets.json").read_bytes())["format"]
             chunks = [(data/f"QuakeBSPAliasRuntime{i}.bin").read_bytes() for i in range(alias["chunkCount"])]
             layout.weapon_alias_ranges[module] = alias_pixel_ranges(chunks, alias["storagePhysicalHalfbanks"])
+    from snes_tooling.quake.quake_castle_sprites import make_castle_sprites
+    e1m2_idx = MAP_NAMES.index("e1m2")
+    castle_poses = make_castle_sprites(PakArchive(pak), baselines[e1m2_idx]["example"] / "Data", obj[0] if obj else None)
+    layout.castle_pose_address = layout.allocator.allocate(
+        len(castle_poses.directory), (e1m2_idx, "castle pose directory"), low=0, high=GSU_ROM_BYTES, alignment=2)
     layout.indexed_quakec = indexed_quakec
     # The playable modules discard the source-only camera tables. Reserve the
     # fixed footing bank before filling that newly available CPU ROM space.
@@ -1195,13 +1660,14 @@ def build(*, libsfx=None, reuse_assets=False, allow_dirty=False, sources_only=Fa
     layout.spans[footing.key] = footing
     layout.placements[footing.key] = Placement(footing_band.ROM_START, size, "cpu")
     clear_geometry = place_walk_empty_atlas(layout, e1m1, e1m1_data)
-    compact_e1m4_initial(layout, baselines[MAP_NAMES.index("e1m4")]["example"] / "Data")
+    for sparse_name in ("e1m1", "e1m2", "e1m4"):
+        compact_sparse_initial(layout, sparse_name, baselines[MAP_NAMES.index(sparse_name)]["example"] / "Data")
     share_stock_quakec_program(layout, [row["example"] / "Data" for row in baselines])
     # This deterministic texture-preserving order leaves room for the late
     # CPU segments after the tape modules consume the extra lower ROM space.
     layout.allocate(preferred_seed=2 if tape_boot is not None else None)
     place_explobox_walk_resume(layout, e1m1, baselines[e1m1]["example"] / "Data")
-    layout.status_hud = (hud, *(layout.presentation_offsets[name] for name in hud_parts))
+    layout.status_hud = (hud, None, layout.presentation_offsets["hud-maps"], layout.presentation_offsets["hud-glyphs"])
     if obj:
         offsets = tuple(layout.presentation_offsets[name] for name in weapon_parts)
         # All modules read the same far pointers. Keep one table in upper CPU ROM.
@@ -1219,17 +1685,18 @@ def build(*, libsfx=None, reuse_assets=False, allow_dirty=False, sources_only=Fa
     layout.brush_color_locations = dict(enumerate(
         brush_material_location(json.loads((path / 'QuakeBSPBrushAssets.json').read_bytes()))[0]
         for path in data))
-    layout.raw_world_contours = {e1m1: build_raw_contours(
-        layout.allocator, layout.world_affine_uv[e1m1], baselines[e1m1]["example"]/"Data",
-        visibility_plans[e1m1])}
     # E1M1's BRR and point-trace helpers fit in bank-local CPU tails.
     # Allocate after GSU placement. Spill to its remaining CPU mirrors
     # only when upper ROM has no bank-local slot.
-    late_cpu_segments = E1M1_LATE_CPU_SEGMENTS + (
-        (PICKUP_PALETTE_SEGMENT, 448 if getattr(layout, "pickup_blend_packed", False) else 384),
-    )
-    for name, size in late_cpu_segments:
-        span = Span(e1m1, name, 0, 0, bytes(size))
+    packed_blend = getattr(layout, "pickup_blend_packed", False)
+    late_cpu_segments = [(e1m1, name, size) for name, size in E1M1_LATE_CPU_SEGMENTS]
+    late_cpu_segments.append((e1m1, PICKUP_PALETTE_SEGMENT, 448 if packed_blend else 384))
+    if packed_blend:
+        late_cpu_segments.append((MAP_NAMES.index("e1m2"), PICKUP_PALETTE_SEGMENT, 320))
+    for module, name, size in late_cpu_segments:
+        if name == PICKUP_PALETTE_SEGMENT:
+            size += 257  # Static pickup masks plus the final A16 guard byte.
+        span = Span(module, name, 0, 0, bytes(size))
         offset = layout.allocator.allocate_cpu(size, span.key, alignment=16)
         layout.spans[span.key] = span
         layout.placements[span.key] = Placement(offset, size, "cpu")
@@ -1239,11 +1706,16 @@ def build(*, libsfx=None, reuse_assets=False, allow_dirty=False, sources_only=Fa
     # leaving the rectangle records in the existing interpreter bank.
     hull = integer_definitions((data[e1m1] / "PlayableWalkHull.i").read_text(encoding="ascii"))
     from snes_tooling.quake.quake_playable_footing import build_e1m1_corner_support, build_e1m1_fine_support
+    from snes_tooling.quake.quake_e1m1_walk_floor import build_e1m1_walk_floor_indexed
     layout.corner_support = build_e1m1_corner_support(data[e1m1], hull)
     actor_ray_filter_bytes = 0xB0
     layout.fine_support = build_e1m1_fine_support(data[e1m1], hull)
+    e1m1_wf_payload, e1m1_wf_info = build_e1m1_walk_floor_indexed(data[e1m1])
+    if e1m1_wf_payload:
+        layout.e1m1_walk_floor = e1m1, e1m1_wf_payload, e1m1_wf_info
+    e1m1_wf_bytes = (len(e1m1_wf_payload) + 192) if e1m1_wf_payload else 0
     footing_bytes = (336 + hull["PLAYABLE_SHOT_SUPPORT_BYTES"] + 192 + len(layout.corner_support[0])
-                     + 256 + actor_ray_filter_bytes + 8)
+                     + 256 + actor_ray_filter_bytes + 8 + e1m1_wf_bytes)
     late_spans = [(shot_pair, 16)] if shot_pair is not None else []
     late_spans.append((Span(e1m1, FOOTING_SEGMENT, 0, 0, bytes(footing_bytes)), 2))
     late_spans.append((lift_collision, 16))
@@ -1253,25 +1725,78 @@ def build(*, libsfx=None, reuse_assets=False, allow_dirty=False, sources_only=Fa
         layout.spans[span.key] = span
         layout.placements[span.key] = Placement(offset, size, "cpu")
     layout.switched_grid_records = lights.allocate_grid_records(layout.allocator, e1m1)
-    ai_blocks = Span(e1m1, AI_BLOCK_SEGMENT, 0, 0, bytes(AI_BLOCK_BYTES))
-    offset = layout.allocator.allocate_cpu(AI_BLOCK_BYTES, ai_blocks.key, alignment=16)
-    layout.spans[ai_blocks.key] = ai_blocks
-    layout.placements[ai_blocks.key] = Placement(offset, AI_BLOCK_BYTES, "cpu")
-    if fx3_mover_tail:
-        place_fx3_mover_tail(layout, e1m1, reserved_mover_tail)
-    # The halfspace proofs are the highest-value FastROM consumer on E1M1; pack all
-    # 281/281 planes first, then compile static axial ShotHull and WalkHull descents.
+    castle_lights = place_castle_lights(castle_styles, layout, e1m2_idx)
+    for brush_mod in (e1m2_idx, e1m1, MAP_NAMES.index("start")):
+        mixed_span = Span(brush_mod, "GSU_BRUSH_MIXED_ROM_CODE", 0, 0, bytes(560))
+        mixed_offset = layout.allocator.allocate(
+            560, mixed_span.key, low=0, high=GSU_ROM_BYTES, alignment=16, bank_bytes=0x8000,
+        )
+        layout.spans[mixed_span.key] = mixed_span
+        layout.placements[mixed_span.key] = Placement(mixed_offset, 560, "gsu")
+    # Allocate raw world contour shards after E1M1's switched lightmap grids so
+    # E1M1 switched grids never spill to MSU-1. Share the remaining space
+    # between E1M1, START, and the castle (3:2:3 split).
+    layout.raw_world_contours = {}
+    # Reserve the mandatory contiguous brush code before using spare space
+    # for optional world contours. A fractional share may be fragmented.
+    for brush_mod in (e1m2_idx, e1m1, MAP_NAMES.index("start")):
+        setup_span = Span(brush_mod, "GSU_BRUSH_SETUP_ROM_CODE", 0, 0, bytes(656))
+        setup_offset = layout.allocator.allocate(
+            656, setup_span.key, low=0, high=GSU_ROM_BYTES, alignment=16, bank_bytes=0x8000,
+        )
+        layout.spans[setup_span.key] = setup_span
+        layout.placements[setup_span.key] = Placement(setup_offset, 656, "gsu")
+    from snes_tooling.quake.quake_playable_sprite_stream import plan_castle_sprite_copies
+    layout.sprite_copies = plan_castle_sprite_copies(layout, e1m2_idx, baselines[e1m2_idx]["example"] / "Data")
+    for brush_mod in (e1m2_idx, e1m1, MAP_NAMES.index("start")):
+        stage_size = 4720 if brush_mod == e1m2_idx else (1232 if brush_mod == e1m1 else 3968)
+        stage_span = Span(brush_mod, "GSU_BRUSH_STAGE_ROM_CODE", 0, 0, bytes(stage_size))
+        stage_offset = layout.allocator.allocate(
+            stage_size, stage_span.key, low=0, high=GSU_ROM_BYTES, alignment=16, bank_bytes=0x8000,
+        )
+        layout.spans[stage_span.key] = stage_span
+        layout.placements[stage_span.key] = Placement(stage_offset, stage_size, "gsu")
+    shares = {e1m1: 3, e1m2_idx: 3, MAP_NAMES.index("start"): 2}
+    remaining = sum(shares.values())
+    for module, share in shares.items():
+        budget = contour_budget(layout.allocator, share, remaining)
+        layout.raw_world_contours[module] = build_raw_contours(
+            layout.allocator, layout.world_affine_uv[module], baselines[module]["example"]/"Data",
+            visible[module], map_name=MAP_NAMES[module], budget=budget)
+        contours = layout.raw_world_contours[module]
+        used = sum(len(blob) for _, _, blob in contours.regions)
+        print(f"GSU ROM contours {MAP_NAMES[module]}: {contours.face_count} faces, {used}/{budget} bytes", flush=True)
+        remaining -= share
+    for ai_module, ai_size in ((e1m1, AI_BLOCK_BYTES - 128), (e1m2_idx, E1M2_AI_BLOCK_BYTES)):
+        ai_blocks = Span(ai_module, AI_BLOCK_SEGMENT, 0, 0, bytes(ai_size))
+        offset = layout.allocator.allocate_cpu(ai_size, ai_blocks.key, alignment=16)
+        layout.spans[ai_blocks.key] = ai_blocks
+        layout.placements[ai_blocks.key] = Placement(offset, ai_size, "cpu")
     if clear_geometry:
         clear_geometry += place_walk_impact_halfspace(layout, e1m1, e1m1_data)
-    div_span = Span(e1m1, POINT_ALIGNED_DIVIDE_SEGMENT, 0, 0, bytes(POINT_ALIGNED_DIVIDE_BYTES))
-    div_offset = layout.allocator.allocate_cpu(POINT_ALIGNED_DIVIDE_BYTES, div_span.key, alignment=16)
-    layout.spans[div_span.key] = div_span
-    layout.placements[div_span.key] = Placement(div_offset, POINT_ALIGNED_DIVIDE_BYTES, "cpu")
-    wide_span = Span(e1m1, POINT_WIDE_CACHE_SEGMENT, 0, 0, bytes(POINT_WIDE_CACHE_BYTES))
-    wide_offset = layout.allocator.allocate_cpu(POINT_WIDE_CACHE_BYTES, wide_span.key, alignment=16)
-    layout.spans[wide_span.key] = wide_span
-    layout.placements[wide_span.key] = Placement(wide_offset, POINT_WIDE_CACHE_BYTES, "cpu")
-    shot_compiled_binding = place_walk_and_shot_compiled(layout, e1m1, e1m1_data)
+    div_offset = layout.allocator.allocate_cpu(
+        POINT_ALIGNED_DIVIDE_BYTES, ("shared", POINT_ALIGNED_DIVIDE_SEGMENT), alignment=16
+    )
+    for div_module in (e1m1, MAP_NAMES.index("e1m2")):
+        div_span = Span(div_module, POINT_ALIGNED_DIVIDE_SEGMENT, 0, 0, bytes(POINT_ALIGNED_DIVIDE_BYTES))
+        layout.spans[div_span.key] = div_span
+        layout.placements[div_span.key] = Placement(div_offset, POINT_ALIGNED_DIVIDE_BYTES, "cpu")
+    shot_compiled_binding = place_walk_and_shot_compiled(layout, e1m1, e1m1_data, include_shot=False)
+    wp_span = Span(e1m2_idx, "BSP_CPU_WORLD_PREFETCH", 0, 0, bytes(2048))
+    wp_off = layout.allocator.allocate_cpu(2048, wp_span.key, alignment=16)
+    layout.spans[wp_span.key], layout.placements[wp_span.key] = wp_span, Placement(wp_off, 2048, "cpu")
+    shot_compiled_binding += place_e1m2_walk_and_shot_compiled(layout, e1m2_idx, data[e1m2_idx])
+    ap_span = Span(e1m2_idx, "BSP_CPU_ALIAS_PREFETCH", 0, 0, bytes(1424))
+    ap_off = layout.allocator.allocate_cpu(1424, ap_span.key, alignment=16)
+    layout.spans[ap_span.key], layout.placements[ap_span.key] = ap_span, Placement(ap_off, 1424, "cpu")
+    if fx3_mover_tail:
+        place_fx3_mover_tail(layout, e1m1, reserved_mover_tail)
+    for wide_module in (e1m1, e1m2_idx):
+        wide_span = Span(wide_module, POINT_WIDE_CACHE_SEGMENT, 0, 0, bytes(POINT_WIDE_CACHE_BYTES))
+        wide_offset = layout.allocator.allocate_cpu(POINT_WIDE_CACHE_BYTES, wide_span.key, alignment=16)
+        layout.spans[wide_span.key] = wide_span
+        layout.placements[wide_span.key] = Placement(wide_offset, POINT_WIDE_CACHE_BYTES, "cpu")
+    shot_compiled_binding += place_e1m1_shot_compiled(layout, e1m1, e1m1_data)
     cpu_capacity = layout.allocator.capacity_diagnostic(
         low=GSU_ROM_BYTES, high=ROM_BYTES, alignment=16, bank_bytes=0x10000)
     if layout_only is not None:
@@ -1284,24 +1809,59 @@ def build(*, libsfx=None, reuse_assets=False, allow_dirty=False, sources_only=Fa
         return report
     stream_cursor = max((p.offset + p.size for p in layout.placements.values()
                          if p.storage == "msu"), default=ROM_BYTES)
+    if obj:
+        # Keep intermission-only code out of the compiled collision banks.
+        for module, name in enumerate(MAP_NAMES):
+            if name in ("e1m1", "e1m2", "e1m4"):
+                span = Span(module, "BSP_CPU_PANEL", 0, 0, bytes(1024))
+                layout.spans[span.key] = span
+                layout.placements[span.key] = Placement(stream_cursor, len(span.payload), "msu")
+                stream_cursor += len(span.payload)
     layout.sprite_tails = {}
     for module, tail in sprite_tails.items():
         layout.sprite_tails[module] = (stream_cursor, tail)
         stream_cursor += len(tail)
+    layout.castle_poses = {e1m2_idx: (castle_poses, stream_cursor)}
+    stream_cursor += len(castle_poses.pixels)
     layout.visibility_streams = {}
     for module, plan in visibility_plans.items():
         # Contour selection above consumes the dense guarded face bits.
-        if MAP_NAMES[module] in ("start", "e1m1"):
-            plan = plan.without_backfaces(data[module]).as_sparse(data[module])
+        if module in visible:
+            plan = visible[module].as_sparse(data[module])
         layout.visibility_streams[module] = (plan, stream_cursor)
         stream_cursor += len(plan.payload)
-    from snes_tooling.quake.quake_intermission import planar_stream
-    intermission = planar_stream(PakArchive(pak), obj[0] if obj else bytes(range(256)))
+    if obj:
+        from snes_tooling.quake.quake_native_panel import native_panel
+        intermission, panel_chr = native_panel(PakArchive(pak), obj[0],
+            [p for natural, textureless, _ in display_palettes for p in (natural, textureless)])
+        layout.panel_chr = (panel_chr, stream_cursor)
+        stream_cursor += len(panel_chr) // 2
+    else:
+        from snes_tooling.quake.quake_intermission import planar_stream
+        intermission = planar_stream(PakArchive(pak), bytes(range(256)))
     layout.intermission = {
         module: (intermission, stream_cursor)
-        for module, name in enumerate(MAP_NAMES) if name in ("e1m1", "e1m4")
+        for module, name in enumerate(MAP_NAMES) if name in ("e1m1", "e1m2", "e1m4")
     }
     stream_cursor += len(intermission)
+    if hasattr(layout, "status_hud"):
+        hud_graphics = layout.status_hud[0].graphics
+        if len(hud_graphics) % 2:
+            raise ValueError("Status HUD graphics must occupy whole MSU archive pairs")
+        layout.status_hud_chr = (hud_graphics, stream_cursor)
+        stream_cursor += len(hud_graphics) // 2
+    if hasattr(layout, "pickup_font_data"):
+        pf_graphics = layout.pickup_font_data
+        if len(pf_graphics) % 2:
+            raise ValueError("Pickup font graphics must occupy whole MSU archive pairs")
+        layout.pickup_font_chr = (pf_graphics, stream_cursor)
+        stream_cursor += len(pf_graphics) // 2
+    if hasattr(layout, "runtime_menu_font"):
+        mf_graphics = layout.runtime_menu_font[0] + layout.runtime_menu_font[1]
+        if len(mf_graphics) % 2:
+            raise ValueError("Runtime menu font graphics must occupy whole MSU archive pairs")
+        layout.menu_font_chr = (mf_graphics, stream_cursor)
+        stream_cursor += len(mf_graphics) // 2
     if obj:
         # Reserve a physical byte span in the otherwise paired archive. CHR
         # DMA reads it sequentially from the fixed MSU-1 data register.
@@ -1326,15 +1886,50 @@ def build(*, libsfx=None, reuse_assets=False, allow_dirty=False, sources_only=Fa
         sound_offset = map_sound_seen[payload]
         layout.map_sound_streams[module] = (payload, sound_offset)
         map_sound_binding += sound_offset.to_bytes(4, "little") + payload
+    layout.weapon_sound_streams = {}
+    weapon_sound_seen = {}
+    weapon_sound_binding = b""
+    for module, payload in sorted(weapon_sound_payloads.items()):
+        if payload not in weapon_sound_seen:
+            weapon_sound_seen[payload] = stream_cursor
+            stream_cursor += len(payload)
+        ws_offset = weapon_sound_seen[payload]
+        layout.weapon_sound_streams[module] = (payload, ws_offset)
+        weapon_sound_binding += ws_offset.to_bytes(4, "little") + payload
     layout.fine_support_offsets = {e1m1: stream_cursor}
     stream_cursor += len(layout.fine_support[0])
     layout.face_colors[e1m1], colors = lights.color_tables(layout.face_colors[e1m1])
     layout.switchable_lights = {e1m1: (lights, colors, stream_cursor)}
     stream_cursor += len(colors) + len(lights.payload) + lights.repair_bytes
-    layout.e1m4_initial_stream = (stream_cursor, layout.e1m4_sparse_initial)
+    layout.castle_lights = {e1m2_idx: (castle_lights, stream_cursor)}
+    stream_cursor += castle_lights.repair_bytes
+    layout.sparse_initial_streams = {}
+    layout.roster_initial_streams = {}
+    initial_binding = b""
+    for sparse_mod, packed in sorted(layout.sparse_initial_payloads.items()):
+        layout.sparse_initial_streams[sparse_mod] = (stream_cursor, packed)
+        initial_binding += sparse_mod.to_bytes(2, "little") + stream_cursor.to_bytes(4, "little") + packed
+        stream_cursor += len(packed)
+    for roster_mod, roster_blob in sorted(layout.roster_initial_payloads.items()):
+        layout.roster_initial_streams[roster_mod] = (stream_cursor, roster_blob)
+        initial_binding += b"R" + roster_mod.to_bytes(2, "little") + stream_cursor.to_bytes(4, "little") + roster_blob
+        stream_cursor += len(roster_blob)
+    layout.e1m4_initial_stream = layout.sparse_initial_streams[MAP_NAMES.index("e1m4")]
     start = MAP_NAMES.index("start")
     start_audio = b"".join((data[start] / f"QuakeBSPStart{sound}.brr").read_bytes() for sound in ("Water", "Wind"))
-    layout.start_leaf_audio = (stream_cursor + len(layout.e1m4_sparse_initial), start_audio)
+    layout.start_leaf_audio = (stream_cursor, start_audio)
+    stream_cursor += len(start_audio)
+    # Keep packed source carriers intact for reference recovery. Append the
+    # checked transfer images after the last resource addressed by the ROM.
+    layout.expanded_lightmaps = {}
+    lightmap_binding = bytearray()
+    for module, plan in sorted(lightmap_plans.items()):
+        for index, chunk in enumerate(plan.expanded()):
+            if chunk:
+                layout.expanded_lightmaps[module, index] = (stream_cursor, chunk)
+                lightmap_binding.extend(stream_cursor.to_bytes(4, "little"))
+                lightmap_binding.extend(chunk)
+                stream_cursor += len(chunk)
     _json(output/"layout.json", layout.summary())
     asset_deduplication = layout.deduplication_summary()
     asset_deduplication["gsuCapacity"] = layout.allocator.capacity_diagnostic(
@@ -1343,18 +1938,23 @@ def build(*, libsfx=None, reuse_assets=False, allow_dirty=False, sources_only=Fa
     _json(output/"asset-deduplication.json", asset_deduplication)
     from snes_tooling.quake.quake_e1m1_ambient import build_ambient_bank
     layout.industrial_audio = build_ambient_bank(PakArchive(pak))
-    fine_binding = layout.fine_support_offsets[e1m1].to_bytes(4, "little") + layout.fine_support[0] + band
+    e1m1_wf_binding = layout.e1m1_walk_floor[1] if getattr(layout, "e1m1_walk_floor", None) else b""
+    fine_binding = layout.fine_support_offsets[e1m1].to_bytes(4, "little") + layout.fine_support[0] + band + e1m1_wf_binding
     colormap_binding = layout.lightmap_colormap_stream[1].to_bytes(4, "little") + layout.lightmap_colormap_stream[0]
-    initial_binding = stream_cursor.to_bytes(4, "little") + layout.e1m4_sparse_initial
     audio_binding = layout.start_leaf_audio[0].to_bytes(4, "little") + start_audio
+    menu_font_binding = (
+        layout.menu_font_chr[1].to_bytes(4, "little") + layout.menu_font_chr[0]
+        if hasattr(layout, "menu_font_chr")
+        else b""
+    )
     binding = package_binding(workspace, baselines,
-        hud.payload + layout.industrial_audio.payload + fine_binding + colormap_binding + map_sound_binding + shot_compiled_binding + initial_binding + audio_binding + clear_geometry,
+        hud.payload + layout.industrial_audio.payload + fine_binding + colormap_binding + map_sound_binding + weapon_sound_binding + shot_compiled_binding + initial_binding + audio_binding + menu_font_binding + clear_geometry + castle_lights.cartridge + castle_poses.binding() + lightmap_binding,
         b"OBJ\0"+weapon_payload+b"".join(layout.weapon_obj_payloads)+layout.pickup_blend+obj[2]
         if obj else weapon_payload, tape_boot=tape_boot)
     with ThreadPoolExecutor(max_workers=len(MAPS)) as executor:
         tasks = [executor.submit(build_module, workspace, output, module, baselines[module],
                                  layout, binding, libsfx, weapon, tape_boot=tape_boot) for module in range(len(MAPS))]
-        modules = [task.result() for task in tasks]
+        modules = _map_results(tasks, "module")
     segment_files = {key: value for row in modules for key, value in row["segment_files"].items()}
     rom, sidecar, result = compose(layout, [row["rom"] for row in modules],
         [row["symbols"] for row in modules], segment_files, binding, tape_boot=tape_boot)
@@ -1370,7 +1970,7 @@ def build(*, libsfx=None, reuse_assets=False, allow_dirty=False, sources_only=Fa
                 shutil.copyfile(source, output/f"quake-playable.{MAPS[i][0]}{suffix}")
                 if MAPS[i][0] == result["defaultMap"]:
                     shutil.copyfile(source, rom_path.with_suffix(suffix))
-    result.update(passed=True, rom=str(rom_path), sidecar=str(rom_path.with_suffix(".msu")),
+    result.update(passed=True, rendererTelemetry=renderer_telemetry, rom=str(rom_path), sidecar=str(rom_path.with_suffix(".msu")),
         assetDeduplication=asset_deduplication,
         maps=[dict(map=MAPS[i][0], data=str(row["example"]/"Data"),
                    sourceData=str(baselines[i]["example"]/"Data"),
@@ -1382,6 +1982,14 @@ def build(*, libsfx=None, reuse_assets=False, allow_dirty=False, sources_only=Fa
     return result
 
 
+def build_scheduled(**options):
+    from snes_tooling.quake.quake_playable_launch import run_scheduled
+
+    root = _resolve_workspace(options.get("worktree")).root
+    local = root.resolve() == Path(__file__).resolve().parents[3]
+    return run_scheduled(build, options, local=local)
+
+
 def main(argv=None):
     started = time.monotonic()
     parser = argparse.ArgumentParser(description=__doc__)
@@ -1390,11 +1998,20 @@ def main(argv=None):
                         help="target checkout root (defaults to SNES_WORKSPACE or the checkout owning this script)")
     parser.add_argument("--libsfx", type=Path)
     parser.add_argument("--reuse-assets", action="store_true")
+    parser.add_argument("--require-current-source", action="store_true",
+                        help="for stock rounds, rebuild reused variants from other commits or dirty sources")
+    parser.add_argument("--renderer-telemetry", action="store_true",
+                        help="include diagnostic renderer snapshots and counters in out/snes_quake/playable-dev")
     parser.add_argument("--tape-boot", type=Path, metavar="TAPE",
                         help="cold boot a recorded video tape's map, difficulty and Always Run settings")
     parser.add_argument("--weapon-obj", action=argparse.BooleanOptionalAction, default=True,
                         help="use native hardware sprites for all playable weapons (default: enabled)")
     parser.add_argument("--allow-dirty", action="store_true")
+    parser.add_argument(
+        "--allow-cross-worktree-script",
+        action="store_true",
+        help="allow invoking this script against a --worktree at a different Git HEAD",
+    )
     parser.add_argument("--fx3-mover-tail", action=argparse.BooleanOptionalAction, default=True,
                         help="offload the E1M1 mover tail to FX3 when the stopped lease is available")
     stage = parser.add_mutually_exclusive_group()
@@ -1409,11 +2026,12 @@ def main(argv=None):
         options = vars(args).copy()
         as_json = options.pop("json")
         with redirect_stdout(sys.stderr if as_json else sys.stdout):
-            result = build(**options)
+            result = build_scheduled(**options)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         print(f"Playable build failed: {error}; elapsed={time.monotonic()-started:.3f}s", file=sys.stderr)
         return 1
-    report = args.cpu_assembly_only or args.layout_only or _resolve_workspace(args.worktree).root / 'out/snes_quake/playable'
+    report = args.cpu_assembly_only or args.layout_only or playable_output(
+        _resolve_workspace(args.worktree), args.renderer_telemetry)
     print(json.dumps(result, indent=2) if as_json else f"Playable build passed; report={report}; elapsed={result['elapsedSeconds']:.3f}s")
     return 0
 

@@ -62,12 +62,12 @@ def asset_layout(playback: bool, map_entry: str | None = None) -> AssetLayout:
                       lightmap_directory=64, lightmap_first=55, unpack_code=23,
                       pvs_count=5, face_owner_bank=63, spc_load_bank=100,
                       alias_halfbanks=tuple(range(87, 94)) + tuple(range(66, 77)))
-    if map_entry == "maps/e1m1.bsp":
-        # The full soldier+dog actor atlas and expanded stock weapon rows occupy
-        # unused composed-cache banks plus free Fly GSU halfbanks (12..15, 24, 52..54).
+    if map_entry in ("maps/e1m1.bsp", "maps/e1m2.bsp"):
+        # Both maps use idle composed-cache and lower GSU banks for actor sprites.
+        extra = (12, 13, 14, 15, 24, 52, 53, 54)
         return replace(
             fly,
-            alias_halfbanks=fly.alias_halfbanks + tuple(range(77, 86)) + (12, 13, 14, 15, 24, 52, 53, 54),
+            alias_halfbanks=fly.alias_halfbanks + tuple(range(77, 86)) + extra,
             weapon_data_bank=86,
             weapon_extra_bank=103,
         )
@@ -78,14 +78,14 @@ def asset_layout(playback: bool, map_entry: str | None = None) -> AssetLayout:
     if map_entry == "maps/e1m4.bsp":
         return replace(fly, coordinate_first=60, face_owner_bank=12, lightmap_count=5,
                        weapon_data_bank=13)
-    if map_entry == "maps/e1m2.bsp":
+    if map_entry == "maps/e1m3.bsp":
         return replace(fly, weapon_data_bank=86, weapon_extra_bank=103)
     return fly
 
 
 def alias_halfbank_limit(target, storage):
-    """Account for E1M1 Fly's additional idle banks on the extended GSU mapping."""
+    """Only permit the extended Fly ordering in its supported GSU mapping."""
     e1m1 = asset_layout(False, "maps/e1m1.bsp").alias_halfbanks
     if target.max_gsu_rom_bank >= 0x6e and tuple(storage) == e1m1[:len(storage)] and len(storage) > 18:
-        return len(e1m1)
+        return len(storage)
     return target.max_alias_halfbank_count

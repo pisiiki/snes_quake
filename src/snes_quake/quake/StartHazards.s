@@ -17,17 +17,64 @@ StartHazardMultiply:
 
 StartFireballTrace:
         stz     a:qcg+QC_GLOBAL_TRACE_ENT
+.ifdef PLAYABLE_START_CLEAR_BYTES
+        ; Both live endpoints must lie in one certified empty Q3 volume.
+        ; Unsigned subtraction rejects values on either side of the interval.
+        ldx     #PLAYABLE_START_CLEAR_BYTES-12
+@Box:
+        ; Y separates the channels, then Z distinguishes the two heights.
+        .macro START_CHECK_AXIS Axis
+        lda     a:w_from+2*Axis
+        sec
+        sbc     f:StartFireballClear+4*Axis,x
+        cmp     f:StartFireballClear+4*Axis+2,x
+        bcs     @NextBox
+        lda     a:w_to+2*Axis
+        sec
+        sbc     f:StartFireballClear+4*Axis,x
+        cmp     f:StartFireballClear+4*Axis+2,x
+        bcs     @NextBox
+        .endmacro
+        START_CHECK_AXIS 1
+        START_CHECK_AXIS 2
+        START_CHECK_AXIS 0
+        .delmacro START_CHECK_AXIS
+        QC_YIELD_COORDINATE_STREAM
+        .repeat 3, Axis
+        lda     a:w_to+2*Axis
+        sta     a:w_result+2*Axis
+        stz     a:w_normal+2*Axis
+        .endrepeat
+        bra     @Clear
+@NextBox:
+        txa
+        ; Every failed comparison leaves carry set.
+        sbc     #12
+        tax
+        bmi     @World
+        jmp     @Box
+@World:
+.endif
         jsr     ShotHull::WalkTrace
-        bcs     :+
+        bcs     @Player
+@Clear:
         lda     #4096
         sta     z:w_lo
-:       lda     a:shot_player+QC_FIELD_HEALTH
+@Player:
+        lda     a:shot_player+QC_FIELD_HEALTH
         beq     @Done
         bmi     @Done
         stz     a:gr_trace_passed
         lda     #QC_ENTITY_STRIDE
         jsr     GruntTraceCandidate
 @Done:  rtl
+
+.ifdef PLAYABLE_START_CLEAR_BYTES
+StartFireballClear:
+        .incbin "Data/PlayableStartClear.bin"
+.assert *-StartFireballClear = PLAYABLE_START_CLEAR_BYTES, error, "START clear volumes changed size"
+.assert PLAYABLE_START_CLEAR_BYTES .mod 12 = 0, error, "START clear volume record is incomplete"
+.endif
 
 .pushseg
 .segment "BSP_CPU_START_HAZARDS"

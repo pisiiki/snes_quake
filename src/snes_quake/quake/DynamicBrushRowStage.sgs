@@ -1,6 +1,6 @@
 ; Prepare one dynamic-brush arbitration row exactly once, then replay its
 ; immutable span endpoints. This auxiliary helper is used only by technique 4;
-; other render modes and oversized arbitrary fly-camera rows retain the
+; other render modes and oversized arbitrary camera rows retain the
 ; original metadata scan and depth arbiter.
 
 .segment "GSU_LIGHTMAP_UNPACK_ROM_CODE"
@@ -9,6 +9,7 @@
 ; group-aligned physical bank; R12, R10, and R14 carry logical count,
 ; destination, and packed source. Keep SwitchedGridResume after Done so cold
 ; switched-light bytes never refill cache on ordinary faces.
+.if BSP_RENDER_SCALE = 2
 GSU_CACHE_KERNEL_BEGIN TextureUnpackLightmapSamplesROM
   .ifdef PLAYABLE_SWITCHED_LIGHTS
         move    R0, R7
@@ -19,6 +20,7 @@ GSU_CACHE_KERNEL_BEGIN TextureUnpackLightmapSamplesROM
         .export SwitchedGridResume:far, SwitchedGridRequest:far, SwitchedGridResident:far
 SwitchedGridRequest = $710000 + LIGHTMAP_ROM_BANK
 SwitchedGridResident:
+TextureUnpackSwitchedResidentShared:
   .endif
 .ifdef PLAYABLE_RESIDENT_NIBBLE_LIGHTMAPS
         from    R7
@@ -59,41 +61,27 @@ TextureUnpackNibbleLightmapROM:
         swap
         or      R5
         move    R5, R0
-        ibt     R1, #$0F
-        iwt     R2, #$FF00
+        iwt     R2, #$0F0F
         ibt     R3, #16
-        from    R12
-        to      R4
-        and     #1
+        ; Each packed byte expands to a word. Odd grids have a zero
+        ; high delta and one spare byte in the even-sized cache.
         move    R7, R13
+        inc     R12
         with    R12
         lsr
-        beq     @NibbleTail
-        nop
         iwt     R13, #.loword(@NibblePair)
 @NibblePair:
-        BSP_ROM_LOAD_BYTE R6
-        from    R6
+        getb
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
         to      R11
-        and     R1
-        from    R6
-        umult   R3
-        and     R2
+        mult    R3                      ; Mask clears sign extension and overlap.
         or      R11
+        and     R2
         add     R5
-        movew   (R10), R0
+        stw     (R10)
         inc     R10
         loop
         inc     R10
-@NibbleTail:
-        moves   R4, R4
-        beq     @NibbleReturn
-        nop
-        BSP_ROM_LOAD_BYTE R0
-        and     R1
-        add     R5
-        moveb   (R10), R0
-@NibbleReturn:
   .if .defined(PLAYABLE_PAIRED_WORLD_CODE) && ((BSP_RENDER_SCALE = 2) || ((BSP_RENDER_SCALE = 3) && .defined(PLAYABLE_E1M1_SHADED_PROJECTOR)))
         sm      (TEXTURE_SIGN_SHADE), R12
   .endif
@@ -109,12 +97,153 @@ SwitchedGridRequestEntry:
         stop                         ; R14=source, R10=destination, R12=count.
         nop
 SwitchedGridResume:
+TextureUnpackSwitchedResumeShared:
         move    R0, #0
         sm      (LIGHTMAP_ROM_BANK), R0
         move    R12, #0
         GSU_ABSOLUTE_GOTO TextureUnpackLightmapDone
   .endif
 GSU_CACHE_KERNEL_END TextureUnpackLightmapSamplesROM
+.else
+  .ifdef PLAYABLE_SWITCHED_LIGHTS
+        .export SwitchedGridResume:far, SwitchedGridRequest:far, SwitchedGridResident:far
+SwitchedGridRequest  = $710000 + LIGHTMAP_ROM_BANK
+SwitchedGridResume   = TextureUnpackSwitchedResumeShared
+SwitchedGridResident = TextureUnpackSwitchedResidentShared
+  .endif
+.endif
+.if PACKET_BATCH_SELECTOR && BSP_QUAKEC_GAMEPLAY && (BSP_BRUSH_XSTATIC_COUNT >= 16)
+        .align  GSU_CACHE_LINE_BYTES, $01
+BrushAppendExternalStaticBatchROM:
+        cache
+        lm      R6, (COMMAND+14)
+  .if .defined(QC_MEGA_COUNT) || .defined(QC_HEALTH_COUNT)
+        lm      R7, (GSU_PICKUP_MASK_HIGH)
+  .else
+        move    R7, #0
+  .endif
+  .ifdef QC_E1M2_NAIL_COUNT
+        lm      R0, (GSU_PICKUP_MASK_TOP)
+        or      R6
+        or      R7
+  .else
+        from    R6
+        or      R7
+  .endif
+        beq     @BatchExit
+        nop
+        iwt     R8, #BSP_BRUSH_XSTATIC_ADDRESS
+        lm      R9, (BRUSH_TOKEN_COUNT)
+        lm      R10, (BRUSH_TRAVERSAL_SP)
+  .if BSP_BRUSH_XSTATIC_COUNT < 128
+        ibt     R11, #BSP_BRUSH_XSTATIC_COUNT
+  .else
+        iwt     R11, #BSP_BRUSH_XSTATIC_COUNT
+  .endif
+@BatchLoop:
+        from    R6
+        and     #1
+        beq     @BatchNext
+        nop
+        move    R0, #BSP_BRUSH_XSTATIC_BANK
+        romb
+        GSU_SET_ROM_BUFFER_ADDRESS R8
+        getb
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        to      R1
+        getbh                           ; R1 = entity
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        getb
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        getbh                           ; R0 = geometry variant
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        add     R0                      ; 2v
+        move    R2, R0
+        add     R0                      ; 4v
+        add     R2                      ; 6v
+        add     R0                      ; 12v
+        add     R0                      ; 24v
+        iwt     R5, #BSP_BRUSH_FRAGMENT_VARIANTS_ADDRESS
+        with    R5
+        add     R0
+        to      R2
+        getb                            ; R2 = slot (zero-extended)
+        move    R0, #BSP_BRUSH_FRAGMENT_VARIANTS_BANK
+        romb
+        from    R5
+        to      R14                     ; gsu-lint: allow-r14-rom-buffer
+        add     #12
+        move    R12, #6
+        iwt     R13, #.loword(@CopyWord)
+@CopyWord:
+        getb
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        getbh
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        movew   (R10), R0
+        inc     R10
+        loop
+        inc     R10
+        movew   (R10), R5
+        inc     R10
+        inc     R10
+        movew   (R10), R2
+        inc     R10
+        inc     R10
+        movew   (R10), R1
+        inc     R10
+        inc     R10
+        inc     R9
+@BatchNext:
+        with    R7
+        lsr
+        with    R6
+        ror
+  .ifdef QC_E1M2_NAIL_COUNT
+        with    R8
+        add     #5
+        dec     R11
+        beq     @BatchDone
+        nop
+    .if (BSP_BRUSH_XSTATIC_COUNT - 16) < 128
+        ibt     R0, #(BSP_BRUSH_XSTATIC_COUNT - 16)
+    .else
+        iwt     R0, #(BSP_BRUSH_XSTATIC_COUNT - 16)
+    .endif
+        cmp     R11
+        bmi     @BatchLoop
+        nop
+        bne     @BatchCheckEmpty
+        nop
+        lm      R7, (GSU_PICKUP_MASK_TOP)
+@BatchCheckEmpty:
+        from    R6
+        or      R7
+        bne     @BatchLoop
+        nop
+  .else
+        from    R6
+        or      R7
+        beq     @BatchDone
+        nop
+        with    R8
+        add     #5
+        dec     R11
+        bne     @BatchLoop
+        nop
+  .endif
+@BatchDone:
+        sm      (BRUSH_TRAVERSAL_SP), R10
+        sm      (BRUSH_TOKEN_COUNT), R9
+@BatchExit:
+        ; Return 0 directly to bank $70 so BrushBuildExternalStaticLinks exits.
+        lm      R8, (BRUSH_LOAD_RETURN)
+        move    R9, #$70
+        move    R0, #0
+        from    R8
+        ljmp    R9
+        nop
+.endif
 
 .segment "GSU_AUX_CODE"
 
@@ -138,6 +267,11 @@ BRUSH_ARB_STAGE_RIGHT_T       = 14
 BRUSH_ARB_STAGE_LEFT_DEPTH    = 16
 BRUSH_ARB_STAGE_RIGHT_DEPTH   = 18
 BRUSH_ARB_STAGE_VALID         = $8000
+.ifdef PLAYABLE_MAP_ID
+  .if ((PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID)) && ((BSP_RENDER_SCALE = 2) || (BSP_RENDER_SCALE = 3))
+BRUSH_STAGE_COVERAGE = 1
+  .endif
+.endif
 
 .assert BRUSH_ARB_STAGE_RIGHT_DEPTH + 2 = GSU_BRUSH_ROW_STAGE_RECORD_BYTES, error, "Brush row stage layout changed"
 
@@ -245,17 +379,8 @@ BrushArbiterDepthScreenFactorReady:
 ; is disjoint. The stage covers the complete generated 72-fragment bound.
 BrushArbiterStageCurrentRow:
         sm      (BRUSH_ARB_STAGE_RETURN), R11
-
-        iwt     R0, #GSU_BRUSH_ROW_STAGE_OFFSET
-        sm      (BRUSH_ARB_STAGE_WRITE_PTR), R0
-        move    R0, #0
-        sm      (BRUSH_ARB_STAGE_COUNT), R0
-        sm      (BRUSH_ARB_STAGE_CONTESTED), R0
-.ifdef PLAYABLE_PAIRED_EXPANDED_GRID
-        sm      (TEXTURE_SIGN_SHADE), R0
-.endif
         ; The ROM filter completes all immutable Y tests before this pass
-        ; performs any edge math. R10/R12 return its list cursor/count.
+        ; performs any edge math or stage header writes. R10/R12 return cursor/count.
         ibt     R4, #16
         move    R11, #BSP_LIGHTMAP_UNPACK_ROM_BANK
         iwt     R0, #.loword(BrushArbiterFilterRowROM)
@@ -263,11 +388,39 @@ BrushArbiterStageCurrentRow:
         nop
 
 BrushArbiterStageCandidateLoop:
+.ifdef PLAYABLE_EMPTY_COMPOSED
+        dec     R12
+        bpl     BrushArbiterStageHasCandidates
+        nop
+        GSU_ABSOLUTE_GOTO BrushArbiterStageEmpty
+BrushArbiterStageHasCandidates:
+        bne     @MultiCandidates
+        inc     R12
+        GSU_ABSOLUTE_GOTO BrushArbiterStageSingleCandidate
+@MultiCandidates:
+.else
         moves   R12, R12
         bne     BrushArbiterStageHasCandidates
         nop
         GSU_ABSOLUTE_GOTO BrushArbiterStageEmpty
 BrushArbiterStageHasCandidates:
+.endif
+        iwt     R0, #GSU_BRUSH_ROW_STAGE_OFFSET
+        sm      (BRUSH_ARB_STAGE_WRITE_PTR), R0
+        sub     R0
+        sm      (BRUSH_ARB_STAGE_COUNT), R0
+        sm      (BRUSH_ARB_STAGE_CONTESTED), R0
+.ifdef PLAYABLE_PAIRED_EXPANDED_GRID
+        sm      (TEXTURE_SIGN_SHADE), R0
+.endif
+.if .defined(PLAYABLE_FLAT_BRUSH_PROJECTIVE_EDGE) && .defined(PLAYABLE_MAP_ID)
+  .if (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID)
+        ; Full (mode 1) writes 0; Flat (mode 3) writes 2 to skip edge depth math on disjoint rows.
+        lm      R0, (TEXTURE_RENDER_MODE)
+        dec     R0
+        sm      (TEXTURE_BLOCK_END_S), R0
+  .endif
+.endif
         jal     TextureCacheActiveEdgeShaded
 BrushArbiterStageCandidatePresent:
         movew   R2, (R10)
@@ -329,14 +482,23 @@ FlatBrushStageSkipSTSite:
 .ifdef PLAYABLE_FLAT_BRUSH_PROJECTIVE_EDGE
 .assert @StoreStageShade - FlatBrushStageSkipSTSite = 24, error, "Flat brush stage S/T skip stride changed"
 .endif
-        ; Batch shade and stage-count reads before writing shade words to eliminate stw->lm stalls.
+        ; Batch both shade reads before writing +16/+18. In uncached RAM the two
+        ; trailing inc R10 fetches (10c) drain the write buffer before lm R12,
+        ; while Flat mode skips both S/T and dead depth writes in one branch.
         lm      R0, (TEXTURE_LEFT_SHADE)
         lm      R4, (TEXTURE_RIGHT_SHADE)
-        lm      R12, (BRUSH_ARB_STAGE_COUNT)
         movew   (R10), R0
         inc     R10
         inc     R10
         movew   (R10), R4
+        inc     R10
+        inc     R10
+@StageLoadCount:
+.ifdef PLAYABLE_FLAT_BRUSH_PROJECTIVE_EDGE
+.assert @StageLoadCount - FlatBrushStageSkipSTSite = 37, error, "Flat brush stage S/T+depth skip stride changed"
+.endif
+        lm      R12, (BRUSH_ARB_STAGE_COUNT)
+        lm      R5, (BRUSH_ARB_STAGE_CONTESTED)
 
         ; Test STAGE_COUNT == 0 first: the first span of every row cannot be
         ; contested and skips the contested load. Keep R12 = STAGE_COUNT live
@@ -349,8 +511,7 @@ FlatBrushStageSkipSTSite:
         bra     BrushArbiterStageRecordReady
         nop
 @StageHasPrior:
-        lm      R0, (BRUSH_ARB_STAGE_CONTESTED)
-        moves   R0, R0
+        moves   R5, R5
         bne     BrushArbiterStageRecordReady
         nop
         lm      R4, (BRUSH_ARB_STAGE_HULL_MIN_X)
@@ -372,9 +533,7 @@ FlatBrushStageSkipSTSite:
 @DisjointRight:
         sm      (BRUSH_ARB_STAGE_HULL_MAX_X), R3
 BrushArbiterStageRecordReady:
-        ; The last record word leaves R10 at +18 and R12 = BRUSH_ARB_STAGE_COUNT.
-        inc     R10
-        inc     R10
+        ; R10 already points to the next 20-byte slot and R12 = BRUSH_ARB_STAGE_COUNT.
         sm      (BRUSH_ARB_STAGE_WRITE_PTR), R10
         inc     R12
         sm      (BRUSH_ARB_STAGE_COUNT), R12
@@ -390,20 +549,27 @@ BrushArbiterStageMetadataAdvance:
         GSU_ABSOLUTE_GOTO BrushArbiterStageCandidatePresent
 
 BrushArbiterStageComplete:
-        lm      R0, (BRUSH_ARB_STAGE_COUNT)
-        moves   R0, R0
+        lm      R2, (BRUSH_ARB_STAGE_COUNT)
+        lm      R1, (BRUSH_ARB_STAGE_CONTESTED)
+.if .defined(PLAYABLE_FLAT_BRUSH_PROJECTIVE_EDGE) && .defined(PLAYABLE_MAP_ID)
+  .if (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID)
+        sub     R0
+        sm      (TEXTURE_BLOCK_END_S), R0
+  .endif
+.endif
+        moves   R0, R2
         beq     BrushArbiterStageEmpty
         nop
+        moves   R1, R1
+        bne     BrushArbiterStageContested
+        nop
+        move    R1, #2
+BrushArbiterStagePublishCursor:
+        lm      R11, (BRUSH_ARB_STAGE_RETURN)
         sm      (BRUSH_ARB_STAGE_REMAINING), R0
         iwt     R0, #GSU_BRUSH_ROW_STAGE_OFFSET
         sm      (BRUSH_ARB_STAGE_CURSOR), R0
-        lm      R0, (BRUSH_ARB_STAGE_CONTESTED)
-        moves   R0, R0
-        bne     BrushArbiterStageContested
-        nop
-        move    R0, #2
-BrushArbiterStageReturn:
-        lm      R11, (BRUSH_ARB_STAGE_RETURN)
+        move    R0, R1
         ret
         nop
 BrushArbiterStageEmpty:
@@ -411,11 +577,27 @@ BrushArbiterStageEmpty:
         ; directly to the next row when no spans were staged.
         GSU_ABSOLUTE_GOTO BrushArbiterRowDone
 BrushArbiterStageContested:
+.if .defined(PLAYABLE_FLAT_BRUSH_PROJECTIVE_EDGE) && .defined(PLAYABLE_MAP_ID)
+  .if (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID)
+        GSU_ABSOLUTE_GOTO FlatBrushContestedGate
+BrushArbiterStageContestedSort:
+  .endif
+.endif
         jal     BrushArbiterSortStagedRow
+.ifdef BRUSH_STAGE_COVERAGE
+        ; Pass scale-specific bank-$70 publish continuation in R5 so X2 and X3
+        ; share one ROM2 coverage routine with zero duplicate ROM bytes.
+        iwt     R5, #.loword(BrushArbiterStagePublishCursor)
+        ibt     R12, #BSP_GSU_ROM2_BANK
+        iwt     R0, #.loword(.ident("BrushStageCoveredROM"))
+        ljmp    R12
         nop
-        move    R0, #1
-        bra     BrushArbiterStageReturn
+.else
+        lm      R0, (BRUSH_ARB_STAGE_COUNT)
+        move    R1, #1
+        bra     BrushArbiterStagePublishCursor
         nop
+.endif
         ; Retain every later auxiliary helper and overlay address. Padding is
         ; beyond RET's mandatory delay slot and never executes.
 .ifdef PLAYABLE_COMPACT_Q12_RECIPROCALS
@@ -431,11 +613,14 @@ TextureDivideQ12PackedTail:
 @BankReady:
         romb
         iwt     R4, #GSU_DIVIDE_Q12_RECIPROCAL_ROM_ADDRESS
-        with    R4
-        or      R1
-        GSU_SET_ROM_BUFFER_ADDRESS R4
-        move    R6, #0
-        BSP_ROM_LOAD_WORD R13
+        from    R1
+        to      R14                     ; gsu-lint: allow-r14-rom-buffer
+        or      R4
+        ibt     R6, #0
+        getb
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        to      R13
+        getbh
         jmp     R10
         nop
 TextureDivideQ12PackedUpper:
@@ -456,6 +641,18 @@ WorldLightmapRasterTarget:
         lm      R11, (TEXTURE_RASTER_RETURN)
         GSU_ABSOLUTE_GOTO TextureRasterPolygonShaded
 .endif
+.if .defined(PLAYABLE_MAP_ID) && .defined(BRUSH_SINGLE_BANK_STREAMS) && (BSP_RENDER_SCALE = 2)
+  .if (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID)
+T4DepthFinalAndProofTramp:
+        lm      R0, (TEXTURE_RENDER_MODE)
+        dec     R0
+        bne     @Fallback
+        nop
+        GSU_ABSOLUTE_GOTO T4DepthFinalCheck2
+@Fallback:
+        GSU_ABSOLUTE_GOTO BrushArbiterPreparedDepthReady
+  .endif
+.endif
 .assert * - BrushArbiterStageCurrentRow <= $156, error, "Brush row staging exceeds its pinned slot"
         .res $156 - (* - BrushArbiterStageCurrentRow), $01
 
@@ -466,6 +663,7 @@ BrushArbiterLoadStagedCandidate:
         moves   R0, R0
         bne     BrushArbiterStagedCandidatePresent
         nop
+BrushArbiterStagedRowDone:
         GSU_ABSOLUTE_GOTO BrushArbiterRowDone
 BrushArbiterStagedCandidatePresent:
         lm      R10, (BRUSH_ARB_STAGE_CURSOR)
@@ -529,19 +727,30 @@ FlatBrushLoadSkipSTSite:
 
 BrushArbiterAdvanceStagedCandidate:
         lm      R0, (BRUSH_ARB_STAGE_REMAINING)
+        lm      R10, (BRUSH_ARB_STAGE_CURSOR)
         dec     R0
         sm      (BRUSH_ARB_STAGE_REMAINING), R0
         beq     BrushArbiterStagedRowDone
         nop
-        lm      R10, (BRUSH_ARB_STAGE_CURSOR)
         ibt     R1, #20
         with    R10
         add     R1
         sm      (BRUSH_ARB_STAGE_CURSOR), R10
         bra     BrushArbiterStagedCandidatePresentR10
         nop
-BrushArbiterStagedRowDone:
-        GSU_ABSOLUTE_GOTO BrushArbiterRowDone
+.if .defined(PLAYABLE_MAP_ID) && .defined(BRUSH_SINGLE_BANK_STREAMS) && (BSP_RENDER_SCALE = 2)
+  .if (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID)
+T4DepthFinalCheck2:
+        lm      R0, (GSU_TEXTURE_ENDPOINT_RETURN_OFFSET)
+        iwt     R2, #BrushArbiterLegacyDepthReturn
+        sub     R2
+        bne     @NotLeg
+        nop
+        GSU_ABSOLUTE_GOTO T4DepthFinalAnchor
+@NotLeg:
+        GSU_ABSOLUTE_GOTO BrushArbiterPreparedDepthReady
+  .endif
+.endif
         .res $86 - (* - BrushArbiterLoadStagedCandidate), $01 ; Unreachable; keep BrushArbiterSortStagedRow aligned across maps.
 
 ; Stable near-to-far bubble sort for the rare contested technique-4 row.
@@ -646,27 +855,29 @@ BuildWorldScreenCacheLaunch:
         iwt     R5, #GSU_WORLD_SCREEN_CACHE_OFFSET
         lm      R7, (GSU_TELEMETRY_PACKET_VERTEX_COUNT)
         GSU_ABSOLUTE_GOTO BuildWorldScreenCacheRAM
-BuildWorldScreenCacheClippedCold:
-        ; Delay slot of bne decremented R10 from +6 to +5.
-        sub     R0
-        ramb                            ; bank $70
-        iwt     R0, #$8000
-        movew   (R5), R0
-        move    R0, #1
-        ramb                            ; bank $71
-        with    R10
-        add     #9                      ; +5 + 9 = next +6
-        with    R5
-        add     #4
-        dec     R7
+BuildWorldScreenCacheMissCold:
+        moves   R9, R9
         bne     :+
         nop
-        GSU_ABSOLUTE_GOTO BuildPacketViewCacheDone
-:       GSU_ABSOLUTE_GOTO BuildWorldScreenCacheRAM
+        GSU_ABSOLUTE_GOTO BuildWorldScreenCacheZeroDepthCold
+:
+.if .defined(PLAYABLE_E1M1_SHADED_PROJECTOR) && .defined(PLAYABLE_COMPACT_Q12_RECIPROCALS)
+        iwt     R11, #BuildWorldScreenCacheDepthReady
+        GSU_ABSOLUTE_GOTO WorldScreenDepthMissDirect
+.else
+        sm      (CONVEX_CURRENT_PTR), R10
+        move    R2, R9
+        iwt     R10, #BuildWorldScreenCacheMissReturnRAM
+        GSU_ABSOLUTE_GOTO TextureDivideQ12HotMirrorMissCold
+.endif
 BuildWorldScreenCacheMissReturnRAM:
         lm      R10, (CONVEX_CURRENT_PTR)
         GSU_ABSOLUTE_GOTO BuildWorldScreenCacheReprimeRAM
 BuildWorldScreenCacheZeroDepthCold:
+.ifdef PANEL_CHR_SEEK
+.export PanelZeroY
+PanelZeroY = * + 1
+.endif
         iwt     R2, #BSP_VIEW_CENTER_Y_Q7
         iwt     R1, #BSP_VIEW_CENTER_X_Q7
         with    R10
@@ -693,6 +904,9 @@ BuildWorldScreenCacheMissReturnRAM:
         lm      R10, (CONVEX_CURRENT_PTR)
         GSU_ABSOLUTE_GOTO BuildWorldScreenCacheReprimeRAM
   .endif
+.endif
+.if BSP_RENDER_SCALE = 2
+.include "quake/BrushTryDirectSafeGroupCold.i"
 .endif
 .assert * - BrushArbiterSortStagedRow <= $B7, error, "Brush sort exceeds its pinned slot"
 .res $B7 - (* - BrushArbiterSortStagedRow), $01
@@ -809,7 +1023,7 @@ BrushLoadDirectSafetyROM:
         beq     BrushLoadDirectSafetyDone
         nop
         lm      R0, (BRUSH_OVERLAY_FLAGS)
-        and     #BSP_OVERLAY_FLY_STATICS
+        and     #BSP_OVERLAY_STATIC_BRUSHES
         bne     BrushLoadDirectSafetyDone
         nop
         lm      R0, (ALIAS_VISIBILITY_SOURCE_ROW)
@@ -855,10 +1069,25 @@ BrushLoadDirectSafetyDone:
         nop
 
 BrushLoadExternalActiveROM:
+.if PACKET_BATCH_SELECTOR && BSP_QUAKEC_GAMEPLAY && (BSP_BRUSH_XSTATIC_COUNT >= 16)
+        ; Batch all active external static brushes in one cached ROM pass
+        move    R9, #BSP_LIGHTMAP_UNPACK_ROM_BANK
+        iwt     R8, #.loword(BrushAppendExternalStaticBatchROM)
+        from    R8
+        ljmp    R9
+        nop
+BrushFindExternalStaticROM:
+BrushLoadExternalActiveDone:
+        lm      R8, (BRUSH_LOAD_RETURN)
+        move    R9, #$70
+        from    R8
+        ljmp    R9
+        nop
+.else
         lm      R0, (COMMAND+14)
 .if BSP_QUAKEC_GAMEPLAY
         sm      (BRUSH_EXTERNAL_ACTIVE_LO), R0
-.ifdef QC_MEGA_COUNT
+.ifdef QC_HEALTH_COUNT
         lm      R0, (GSU_PICKUP_MASK_HIGH)
 .else
         move    R0, #0
@@ -941,6 +1170,16 @@ BrushFindExternalStaticShift:
         lm      R0, (BRUSH_TRANSFORM_CURSOR)
         inc     R0
         sm      (BRUSH_TRANSFORM_CURSOR), R0
+.ifdef QC_E1M2_NAIL_COUNT
+        ; After sixteen slots the low word contains slots 16..31.
+        move    R1, #16
+        cmp     R1
+        bne     BrushExternalShiftDone
+        nop
+        lm      R0, (GSU_PICKUP_MASK_TOP)
+        sm      (BRUSH_EXTERNAL_ACTIVE_HI), R0
+BrushExternalShiftDone:
+.endif
         moves   R3, R3
         beq     BrushFindExternalStaticROM
         nop
@@ -949,3 +1188,4 @@ BrushFindExternalStaticShift:
 BrushFindExternalStaticMissing:
         move    R0, #0
         GSU_ABSOLUTE_GOTO BrushLoadExternalActiveDone
+.endif

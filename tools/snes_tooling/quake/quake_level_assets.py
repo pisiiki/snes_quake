@@ -1,4 +1,4 @@
-"""Assets for no-demo Fly targets and their optional gameplay slices."""
+"""Assets for no-demo map targets and their optional gameplay slices."""
 from dataclasses import replace
 import hashlib
 import json
@@ -22,7 +22,7 @@ def json_bytes(value):
 
 
 def recorded_surface_clock(metadata):
-    if metadata.get("target", {}).get("mode") == "fly":
+    if metadata.get("target", {}).get("mode") == "map":
         return 0.0, 0, 30
     demo = metadata["demo"]
     return (float(demo["first_server_time"]), int(demo["precise_track_pose_count"]),
@@ -67,7 +67,7 @@ def empty_alias_outputs(config, camera_hash):
     packer = packing.HalfbankPacker(row_end, max_chunks=count, physical_halfbanks=halfbanks)
     rows = packer.location(0, row_offset)
     empty = packer.location(0, row_end)
-    facing = packer.place(bytes(128 * alias.FLY_FACING_RECORD.size), alignment=2)
+    facing = packer.place(bytes(128 * alias.FACING_RECORD.size), alignment=2)
     rotation = packer.place(ROTATION_BASES_BYTES, alignment=2)
     packer.chunks[0][:row_offset] = alias.HEADER.pack(
         alias.MAGIC, alias.VERSION, alias.HEADER.size, 8, 0, 0, 0, 0, 1,
@@ -77,8 +77,8 @@ def empty_alias_outputs(config, camera_hash):
     include = alias.render_include(
         row_count=8, sprite_count=0, static_count=0, chunk_count=1,
         row_directory=rows, sprite_directory=empty, static_states=empty,
-        fly_facing=facing, fly_facing_count=0, max_dynamic=0, max_visible=0,
-        max_groups=0, fly_row=0, fly_row_count=8, mesen_target=target,
+        facing_table=facing, facing_count=0, max_dynamic=0, max_visible=0,
+        max_groups=0, view_row=0, view_row_count=8, mesen_target=target,
         rotation=rotation, physical_halfbanks=halfbanks)
     include = include.replace(b"BSP_ALIAS_ENTITY_SUPPORTED = 1", b"BSP_ALIAS_ENTITY_SUPPORTED = 0")
     metadata = dict(schema="quake-level-alias-assets-v1", version=alias.VERSION,
@@ -116,8 +116,8 @@ def build_outputs(pak_path, config):
     from snes_tooling.quake import generate_quake_alias_visibility as visibility
     from snes_tooling.quake import quake_alias_visibility_projection as projection
     target = configured_target(config)
-    if target["mode"] != "fly":
-        raise ValueError("static level producer requires a Fly-only target")
+    if target["mode"] != "map":
+        raise ValueError("static level producer requires a Standalone target")
     archive = PakArchive(pak_path)
     bsp = archive.read(target["map"])
     lumps = lump_ranges(bsp)
@@ -219,6 +219,8 @@ def build_outputs(pak_path, config):
     assets = build_brush_assets(
         bsp, archive.read("gfx/palette.lmp"), replay, prepared_source=prepared,
         external_active_rows=active_rows, external_active_entities=active_entities,
+        moving_models=tuple(m["inlineModel"] for m in gameplay_meta["stockExitMachinery"]["movers"])
+                      if gameplay and name == "e1m2" else (),
         platform_bottoms={m["inlineModel"]: m["positionsQ4"][0] // 2
                           for m in gameplay_meta.get("stockExitMachinery", {}).get("movers", [])
                           if "visualRows" in m} if gameplay else {},
@@ -262,9 +264,13 @@ def build_outputs(pak_path, config):
         outputs[Path("QuakeBSPAliasAssets.json")] = json_bytes(grunt_meta)
     elif gameplay and gameplay_meta.get("staticAmbientMdls"):
         from snes_tooling.quake.quake_start_ambient import ambient_alias_outputs
-        fireball = (dict(model="progs/lavaball.mdl", frame=0, views=1),) if "startHazards" in gameplay_meta else ()
+        extra_models = []
+        if "startHazards" in gameplay_meta:
+            extra_models.append(dict(model="progs/lavaball.mdl", frame=0, views=1))
+        if "campaignWeapons" in gameplay_meta:
+            extra_models.append(dict(model=gameplay_meta["campaignWeapons"]["spikeModel"], frame=0))
         ambient_assets, ambient_meta = ambient_alias_outputs(
-            archive, bsp, config, fingerprint, gameplay_meta["staticAmbientMdls"], extra_models=fireball)
+            archive, bsp, config, fingerprint, gameplay_meta["staticAmbientMdls"], extra_models=extra_models)
         outputs.update(ambient_assets)
         outputs[Path("QuakeBSPAliasAssets.json")] = json_bytes(ambient_meta)
     else:
@@ -281,7 +287,7 @@ def build_outputs(pak_path, config):
             f"BSP_X2_WEAPON_OPAQUE_{axis} = 0\n" for axis in ("X_FIRST", "Y_FIRST", "X_END", "Y_END"))).encode()
     soundtrack = configured_soundtrack(config)
     if soundtrack.enabled:
-        raise ValueError("Fly-only level has no recorded soundtrack")
+        raise ValueError("Standalone level has no recorded soundtrack")
     disabled, _ = sound._disabled_outputs(config_path=config, demo=None,
         replay_payload=b"", camera_payload=b"", sample_rate_hz=soundtrack.sample_rate_hz,
         volume=soundtrack.volume)

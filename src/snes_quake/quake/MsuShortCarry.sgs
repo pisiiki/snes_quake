@@ -216,13 +216,15 @@ TextureDrawSpanLightmappedPrimeDenominator:
         ; lightmap sampler/coordinate window before ordinary span setup.
         jal     TexturePrimeLightmapCache
         GSU_ABSOLUTE_GOTO TextureDrawSpanLightmappedDenominator
-  .if .defined(PLAYABLE_FLAT_MONOTONE_RASTER) && (BSP_RENDER_SCALE = 2) && ((PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID))
+  .if .defined(PLAYABLE_FLAT_MONOTONE_RASTER) && (BSP_RENDER_SCALE = 2) && ((PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID))
+    .ifndef PLAYABLE_WORLD_SCREEN_CACHE
 FlatEdgeDivideQ12SlowCold:
         move    R9, R2
         sm      (TEXTURE_EDGE_RETURN), R11
         jal     TextureDivideQ12CorrectionCold
         lm      R11, (TEXTURE_EDGE_RETURN)
         GSU_ABSOLUTE_GOTO BakedSlopedEdgeFinish
+    .endif
 FlatEdgeDivideQ12MissStoreCold:
         move    R9, R2
   .ifdef PLAYABLE_WORLD_SCREEN_CACHE

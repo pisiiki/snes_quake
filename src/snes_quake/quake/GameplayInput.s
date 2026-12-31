@@ -324,8 +324,8 @@ GameplayLatchLiveInput:
         stz     qc_sample_actions
         stz     qc_sample_yaw
         stz     qc_sample_pitch
-        stz     fly_mouse_dx
-        stz     fly_mouse_dy
+        stz     mouse_look_dx
+        stz     mouse_look_dy
         stz     qc_sample_weapon
 @CheckReady:
         lda     qc_input_tick

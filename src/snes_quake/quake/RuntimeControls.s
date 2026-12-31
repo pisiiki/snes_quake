@@ -4,18 +4,18 @@
 ; available for benchmark/tool compatibility. Host-only setup uses the
 ; versioned frame-zero boot-parameter ABI rather than a hidden second pad.
 
-.macro RecenterFlyCameraPose
+.macro ResetCameraPose
         lda     #BSP_START_YAW_INDEX*CAMERA_ANGLE_LEGACY_STEP
         sta     yaw_index
         stz     pitch_level
-        lda     #BSP_FLY_START_X_Q8
+        lda     #BSP_CAMERA_START_X_Q8
         sta     camera_x
-        lda     #BSP_FLY_START_Y_Q8
+        lda     #BSP_CAMERA_START_Y_Q8
         sta     camera_y
-        lda     #BSP_FLY_START_Z_Q8
+        lda     #BSP_CAMERA_START_Z_Q8
         sta     camera_z
         inc     control_revision
-        jsr     InvalidateScheduledFrameIdentity
+        InvalidateScheduledFrameIdentity
 .endmacro
 
 RUNTIME_MENU_FIRST_ROW    = 0
@@ -89,8 +89,8 @@ RUNTIME_MENU_BLACK_BACKDROP = CG_BACK_ON | CG_MODE_SUB
 RUNTIME_MENU_COLOR_WINDOW_CLOSED = $30 ; LibSFX idle state: prevent math
 RUNTIME_MENU_TILE_SPACE   = .lobyte(RUNTIME_MENU_TILE_BASE)
 RUNTIME_MENU_TILE_CURSOR  = .lobyte(RUNTIME_MENU_TILE_BASE + (62 - RUNTIME_MENU_ASCII_FIRST))
-RUNTIME_MENU_PLAYBACK_FLY          = 2
-RUNTIME_MENU_PLAYBACK_FLY3X        = 6
+VIEWPORT_X2          = 2
+VIEWPORT_X3        = 6
 RUNTIME_MENU_LIGHTING_NONE     = 0
 RUNTIME_MENU_LIGHTING_LIGHTMAP = 1
 RUNTIME_MENU_TEXTURES_OFF       = 0
@@ -102,7 +102,6 @@ RUNTIME_MENU_TECHNIQUE_TEXTURED_LIGHTMAP = BSP_TECHNIQUE_TEXTURED_LIGHTMAP
 RUNTIME_MENU_TECHNIQUE_UNTEXTURED_LIGHTMAP = BSP_TECHNIQUE_UNTEXTURED_LIGHTMAP
 CAMERA_PITCH_MIN               = .loword(-CAMERA_ANGLE_QUARTER) ; -90 degrees
 CAMERA_PITCH_MAX               = CAMERA_ANGLE_QUARTER ; +90 degrees
-CAMERA_FORWARD_SCALE_ROUND     = $0010
 
 BOOT_PARAMETERS_VERSION       = $0004
 BOOT_PARAMETERS_SIZE          = $0018
@@ -175,9 +174,9 @@ ApplyBootParameters:
         beq     BootParametersValidateTechnique
         lda     f:GSU_BOOT_PARAMETERS+12
         and     #$00FF
-        cmp     #RUNTIME_MENU_PLAYBACK_FLY
+        cmp     #VIEWPORT_X2
         beq     BootParametersValidateTechnique
-        cmp     #RUNTIME_MENU_PLAYBACK_FLY3X
+        cmp     #VIEWPORT_X3
         beq     BootParametersValidateTechnique
         jmp     BootParametersErrorPlayback
 BootParametersValidateTechnique:
@@ -220,8 +219,12 @@ BootParametersValidateCoverage:
         beq     BootParametersValidateOrderedSourcePose
         lda     f:GSU_BOOT_PARAMETERS+16
         and     #$00FF
+.if RENDERER_TELEMETRY
         cmp     #$0003
         bcc     BootParametersValidateOrderedSourcePose
+.else
+        beq     BootParametersValidateOrderedSourcePose
+.endif
         jmp     BootParametersErrorCoverage
 
 BootParametersValidateOrderedSourcePose:
@@ -244,7 +247,7 @@ BootParametersApplyPlayback:
 :
         lda     f:GSU_BOOT_PARAMETERS+12
         and     #$00FF
-        cmp     #RUNTIME_MENU_PLAYBACK_FLY3X
+        cmp     #VIEWPORT_X3
         beq     @Three
         stz     runtime_menu_draft_scale
         bra     @ApplyViewport
@@ -252,7 +255,7 @@ BootParametersApplyPlayback:
         lda     #RUNTIME_MENU_SCALE_X3
         sta     runtime_menu_draft_scale
 @ApplyViewport:
-        jsr     RequestFlyViewport
+        jsr     RequestRenderViewport
 
 BootParametersApplyTechnique:
         lda     f:GSU_BOOT_PARAMETERS+10
@@ -273,12 +276,14 @@ BootParametersApplyBrushes:
         sta     runtime_menu_draft_brushes
 
 BootParametersApplyCoverage:
+.if RENDERER_TELEMETRY
         lda     f:GSU_BOOT_PARAMETERS+10
         and     #BOOT_PARAMETERS_PRESENT_COVERAGE
         beq     BootParametersPublishApplied
         lda     f:GSU_BOOT_PARAMETERS+16
         and     #$00FF
         sta     coverage_debug
+.endif
 
 BootParametersPublishApplied:
         RW      a8
@@ -379,7 +384,7 @@ UpdateRuntimeMenu:
         bne     @DeferDone
         lda     #1
         sta     weapon_obj_menu_pending
-        jsr     InvalidateScheduledFrameIdentity
+        InvalidateScheduledFrameIdentity
 @DeferDone:
         bra     RuntimeMenuUpdateDone
 @Show:
@@ -478,9 +483,9 @@ OpenRuntimeMenu:
 @ShadowClean:
         RW_forced a16i16
 .endif
-        stz     fly_mouse_dx
-        stz     fly_mouse_dy
-        jsr     InvalidateScheduledFrameIdentity
+        stz     mouse_look_dx
+        stz     mouse_look_dy
+        InvalidateScheduledFrameIdentity
         jsr     SyncRuntimeMenuDrafts
         stz     runtime_menu_selection
         stz     runtime_menu_restart_action
@@ -555,7 +560,7 @@ SyncRuntimeMenuDrafts:
         lda     #PLAYABLE_MAP_ID
         sta     runtime_menu_draft_map
 .endif
-        lda     #RUNTIME_MENU_PLAYBACK_FLY
+        lda     #VIEWPORT_X2
         sta     runtime_menu_draft_playback
         jsr     SyncRuntimeMenuScaleDraft
         lda     technique
@@ -655,17 +660,17 @@ ApplyRuntimeMenuSelection:
 .if BSP_QUAKEC_GAMEPLAY
         jsr     QueueQuakeRestart
 .else
-        RecenterFlyCameraPose
+        ResetCameraPose
 .endif
 
 @ApplyRenderer:
-        jsr     RequestFlyViewport
+        jsr     RequestRenderViewport
         lda     runtime_menu_draft_technique
         cmp     technique
         beq     @ApplyBrushes
         sta     technique
         inc     control_revision
-        jsr     InvalidateScheduledFrameIdentity
+        InvalidateScheduledFrameIdentity
 
 @ApplyBrushes:
         lda     runtime_menu_draft_brushes
@@ -685,7 +690,7 @@ ApplyRuntimeMenuSelection:
         ; the packet after an entity-path transition.
         stz     active_packet_guard_status
         inc     control_revision
-        jsr     InvalidateScheduledFrameIdentity
+        InvalidateScheduledFrameIdentity
 @ApplyDone:
         RW_forced a16i16
         rts
@@ -696,10 +701,12 @@ ApplyRuntimeMenuSelection:
 ; guard mirror and force one selector rebuild.
 InvalidateDynamicBrushRenderState:
         RW_forced a16i16
+.if RENDERER_TELEMETRY
         inc     dynamic_brush_revision
+.endif
         inc     control_revision
         stz     active_packet_guard_status
-        jsr     InvalidateScheduledFrameIdentity
+        InvalidateScheduledFrameIdentity
         rts
 
 RuntimeMenuPreviousValue:
@@ -893,6 +900,12 @@ RuntimeMenuNextValue:
 .include "RuntimeMenuOAM.s"
 
 ; Closed-menu controller and mouse look.
+.ifdef QC_QUEUED_INPUT
+.define LOOK_STEP_OPERAND #CAMERA_ANGLE_LEGACY_STEP
+.else
+.define LOOK_STEP_OPERAND look_step_limit
+.endif
+
 UpdateCameraControls:
         RW_forced a16i16
 .if .defined(QC_QUEUED_INPUT) .and .defined(PLAYABLE_RECORDED_TAPE)
@@ -901,15 +914,15 @@ UpdateCameraControls:
         rts
 :
 .endif
-        stz     control_dirty
         inc     control_divider
-        lda     #CAMERA_ANGLE_LEGACY_STEP
-        sta     fly_look_step_limit
 .ifndef QC_QUEUED_INPUT
-        lda     fly_playback_mode
-        cmp     #RUNTIME_MENU_PLAYBACK_FLY3X
+        stz     control_dirty
+        lda     #CAMERA_ANGLE_LEGACY_STEP
+        sta     look_step_limit
+        lda     viewport_mode
+        cmp     #VIEWPORT_X3
         bne     :+
-        lsr     fly_look_step_limit
+        lsr     look_step_limit
 :
 .endif
         lda     z:SFX_joy1cont
@@ -920,7 +933,7 @@ UpdateCameraControls:
         jsr     MapLiveGameplayButtons
 :
 .endif
-        jsr     ReadFlyMouseControls
+        jsr     ReadMouseLookControls
 
         lda     runtime_menu_release_gate
         beq     @TechniqueToggle
@@ -982,63 +995,75 @@ UpdateCameraControls:
         lda     #RUNTIME_MENU_TECHNIQUE_UNTEXTURED_LIGHTMAP
 @StoreSelectedTechnique:
         sta     technique
+.ifdef QC_QUEUED_INPUT
+        inc     control_revision
+.else
         inc     control_dirty
+.endif
 
 @AngleControls:
 @AngleStep:
 .ifndef QC_QUEUED_INPUT
-        lda     fly_playback_mode
-        cmp     #RUNTIME_MENU_PLAYBACK_FLY3X
+        lda     viewport_mode
+        cmp     #VIEWPORT_X3
         beq     @ApplyAngles
 .endif
         lda     control_divider
         and     #$0001
         beq     :+
-        jmp     @Clamp
+        jmp     @FinishLook
 :
 @ApplyAngles:
-        ; 3x takes half-sized joypad/capped mouse steps every video frame;
-        ; 2x retains the old alternate-frame cadence and the same turn speed.
+        ; Queued controls use the same alternate-tick cadence at both scales.
+        ; Preserve a pending sample intact while the foreground drains the FIFO.
+.ifdef QC_QUEUED_INPUT
+        lda     qc_sample_pending
+        beq     :+
+        jmp     @Return
+:
+.endif
         ldx     camera_input_buttons
 .ifdef QC_QUEUED_INPUT
         ; Live pad look is sampled in the foreground. Only accumulate mouse
         ; motion here so old held turns cannot survive release or reversal.
         lda     qc_input_replay
+        bne     @PadLook
+        lda     mouse_look_yaw_step
+        ora     mouse_look_pitch_step
         bne     :+
-        ldx     #0
-:
+        jmp     @Return
+:       ldx     #0
+@PadLook:
 .endif
         txa
         and     #JOY_LEFT
         beq     @YawRight
-        lda     fly_mouse_yaw_step
+        lda     mouse_look_yaw_step
         sec
-        sbc     fly_look_step_limit
+        sbc     LOOK_STEP_OPERAND
         bra     @YawApply
 @YawRight:
         txa
         and     #JOY_RIGHT
         beq     @YawMouse
-        lda     fly_mouse_yaw_step
+        lda     mouse_look_yaw_step
         clc
-        adc     fly_look_step_limit
+        adc     LOOK_STEP_OPERAND
         bra     @YawApply
 @YawMouse:
-        lda     fly_mouse_yaw_step
+        lda     mouse_look_yaw_step
 @YawApply:
 .if BSP_QUAKEC_GAMEPLAY
         eor     #$FFFF                 ; Stock right looks toward decreasing yaw.
         inc
 .endif
 .ifdef QC_QUEUED_INPUT
-        ldy     qc_sample_pending
-        bne     @PitchUp
         clc
         adc     qc_sample_yaw
         ldy     qc_input_replay
         bne     :+
         ora     #$0000                 ; Restore N from the signed sum after LDY.
-        jsr     ClampFlyMouseDelta
+        jsr     ClampMouseLookDelta
 :
         sta     qc_sample_yaw
 .else
@@ -1053,34 +1078,32 @@ UpdateCameraControls:
         txa
         and     #JOY_UP
         beq     @PitchDown
-        lda     fly_mouse_pitch_step
+        lda     mouse_look_pitch_step
         clc
-        adc     fly_look_step_limit
+        adc     LOOK_STEP_OPERAND
         bra     @PitchApply
 @PitchDown:
         txa
         and     #JOY_DOWN
         beq     @PitchMouse
-        lda     fly_mouse_pitch_step
+        lda     mouse_look_pitch_step
         sec
-        sbc     fly_look_step_limit
+        sbc     LOOK_STEP_OPERAND
         bra     @PitchApply
 @PitchMouse:
-        lda     fly_mouse_pitch_step
+        lda     mouse_look_pitch_step
 @PitchApply:
 .ifdef QC_QUEUED_INPUT
-        ldy     qc_sample_pending
-        bne     @Clamp
         clc
         adc     qc_sample_pitch
         ldy     qc_input_replay
         bne     :+
         ora     #$0000
-        jsr     ClampFlyMouseDelta
+        jsr     ClampMouseLookDelta
 :
         sta     qc_sample_pitch
 .else
-        beq     @Clamp
+        beq     @FinishLook
         clc
         adc     pitch_level
         bmi     @PitchNegative
@@ -1094,76 +1117,29 @@ UpdateCameraControls:
         lda     #CAMERA_PITCH_MIN
 @PitchStore:
         cmp     pitch_level
-        beq     @Clamp
+        beq     @FinishLook
         sta     pitch_level
         inc     control_dirty
 .endif
 
-@Clamp:
+@FinishLook:
+.ifndef QC_QUEUED_INPUT
         lda     control_dirty
         beq     @Return
-        jsr     ClampCamera
-@PublishDirty:
         inc     control_revision
+.endif
 @Return:
         RW_forced a8i16
         rts
 
-ClampCamera:
-        RW_assume a16i16
-        lda     camera_x
-        bpl     @XPositive
-        cmp     #BSP_WORLD_COORD_MIN_X_Q8
-        bcs     @Y
-        lda     #BSP_WORLD_COORD_MIN_X_Q8
-        sta     camera_x
-        bra     @Y
-@XPositive:
-        cmp     #BSP_WORLD_COORD_MAX_X_Q8+1
-        bcc     @Y
-        lda     #BSP_WORLD_COORD_MAX_X_Q8
-        sta     camera_x
-@Y:
-        lda     camera_y
-        bpl     @YPositive
-        cmp     #BSP_WORLD_COORD_MIN_Y_Q8
-        bcs     @Z
-        lda     #BSP_WORLD_COORD_MIN_Y_Q8
-        sta     camera_y
-        bra     @Z
-@YPositive:
-        cmp     #BSP_WORLD_COORD_MAX_Y_Q8+1
-        bcc     @Z
-        lda     #BSP_WORLD_COORD_MAX_Y_Q8
-        sta     camera_y
-@Z:
-        lda     camera_z
-        bpl     @ZPositive
-        cmp     #BSP_WORLD_COORD_MIN_Z_Q8
-        bcs     @ClampDone
-        lda     #BSP_WORLD_COORD_MIN_Z_Q8
-        sta     camera_z
-        rts
-@ZPositive:
-        cmp     #BSP_WORLD_COORD_MAX_Z_Q8+1
-        bcc     @ClampDone
-        lda     #BSP_WORLD_COORD_MAX_Z_Q8
-        sta     camera_z
-@ClampDone:
-        rts
-
 .segment "RODATA"
-BSPCollisionBitMasks:
-        .byte   $01, $02, $04, $08, $10, $20, $40, $80
-BSPCollisionBitMasksEnd:
-.assert BSPCollisionBitMasksEnd - BSPCollisionBitMasks = 8, error, "Fly collision bit-mask table size changed"
-
 RuntimeMenuPalette:
         .incbin "../Data/QuakeBSPTexturePalette.bin", 480, 32
 RuntimeMenuPaletteEnd:
 .assert RuntimeMenuPaletteEnd - RuntimeMenuPalette = 32, error, "Runtime-menu palette tail size changed"
 
 .include "RuntimeMenuFont.s"
-.include "FlyMouse.s"
+.include "MouseLook.s"
+.undefine LOOK_STEP_OPERAND
 .segment "CODE"
 .include "GraphicsScale.s"

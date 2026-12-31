@@ -337,8 +337,8 @@ class ReferenceInstrumentationServer::Impl
             {"pipeName", config_.pipe_name},
             {"capabilities",
              Json::array({"gameplayState",  "runGameplay",      "status",     "captureFrame",
-                          "captureDisplay", "setRenderScale",
-                          "setScenePose",   "setCaptureCamera", "setFlyMode", "queueInputEvents",
+                          "captureDisplay", "setRenderScale", "setTextureControls",
+                          "setScenePose",   "setCaptureCamera", "queueInputEvents",
                           "captureWindow",  "inspectAliases",   "pause",      "resume",
                           "seek",           "setPace",          "setRate",    "setExternalBspModels",
                           "setParticles",   "setFullPrecision", "setWeapon",  "setSound",
@@ -376,6 +376,7 @@ class ReferenceInstrumentationServer::Impl
                 {"render",
                  Json{
                      {"textures", mode_.textures},
+                     {"mipmaps", mode_.textures && mode_.mipmaps},
                      {"technique", render_mode_technique(mode_)},
                      {"lighting", static_cast<int>(mode_.lighting)},
                      {"liquidLighting", mode_.liquid_lighting == Lighting::None ? "none" : "lightmap"},
@@ -438,6 +439,81 @@ class ReferenceInstrumentationServer::Impl
         return result;
     }
 
+    bool over_cache_control_locked(float x, float y) const
+    {
+        if (!presentation_.contains("frameTextures"))
+            return false;
+        const auto& layout = presentation_.at("frameTextures").at("cache").at("controls");
+        if (!layout.contains("rows"))
+            return false;
+        for (const auto& row : layout.at("rows"))
+            for (const auto& item : row.at("items"))
+            {
+                const auto& rect = item.at("rect");
+                if (x >= rect.at(0).get<float>() && x < rect.at(2).get<float>() &&
+                    y >= rect.at(1).get<float>() && y < rect.at(3).get<float>())
+                    return true;
+            }
+        return false;
+    }
+
+    Json queue_texture_controls_locked(const Json& params)
+    {
+        if (!ready_ || params.empty() || pending_commands_.texture_controls)
+            throw std::runtime_error("setTextureControls requires a ready renderer, settings and no pending update");
+        ReferenceTextureControls update;
+        std::optional<bool> pause;
+        for (const auto& [key, value] : params.items())
+        {
+            const auto number = [&](unsigned maximum) {
+                if (!value.is_number_integer() || value.get<std::uint64_t>() > maximum)
+                    throw std::runtime_error(key + " must be an integer in 0.." + std::to_string(maximum));
+                return value.get<int>();
+            };
+            if (key == "mipmaps")
+                update.mipmaps = value.get<bool>();
+            else if (key == "frameTextures")
+                update.frame_textures = value.get<bool>();
+            else if (key == "cacheKiB")
+                update.capacity_kib = number(256);
+            else if (key == "cacheView" && (value == "frame" || value == "resident"))
+                update.show_resident = value == "resident";
+            else if (key == "resetCache")
+                update.reset = value.get<bool>();
+            else if (key == "streaming")
+                update.streaming = value.get<bool>();
+            else if (key == "sharedTraffic" && presentation_.value("gameplayMode", false))
+                update.shared_traffic = value.get<bool>();
+            else if (key == "romDrawsPerSecond" && presentation_.value("gameplayMode", false))
+                update.rom_draws_per_second = number(60);
+            else if (key == "bspReservePercent" && presentation_.value("gameplayMode", false))
+                update.bsp_reserve_percent = number(100);
+            else if (key == "kibPerSecond")
+                update.kib_per_second = number(2048);
+            else if (key == "latencyMs")
+                update.latency_ms = number(100);
+            else if (key == "paused")
+                pause = value.get<bool>();
+            else if (key == "step" && value == true && params.size() == 1 && presentation_.value("gameplayMode", false))
+                pause = update.step = true;
+            else
+                throw std::runtime_error("invalid texture control or value: " + key);
+        }
+        if (update.capacity_kib || update.show_resident || update.reset || update.streaming ||
+            update.kib_per_second || update.latency_ms || update.shared_traffic || update.rom_draws_per_second ||
+            update.bsp_reserve_percent)
+        {
+            if (update.frame_textures == false)
+                throw std::runtime_error("cache controls require an open frame texture panel");
+            update.frame_textures = true;
+        }
+        update.id = ++texture_command_sequence_;
+        if (pause)
+            pending_commands_.paused = pause;
+        pending_commands_.texture_controls = update;
+        return Json{{"accepted", true}, {"commandId", update.id}};
+    }
+
     Json handle_request(const Json& request)
     {
         if (!request.is_object() || request.value("jsonrpc", "") != "2.0" || !request.contains("id") ||
@@ -452,6 +528,8 @@ class ReferenceInstrumentationServer::Impl
             throw std::runtime_error("JSON-RPC params must be an object");
         }
         std::lock_guard lock(mutex_);
+        if (method == "setTextureControls")
+            return queue_texture_controls_locked(params);
         if (method == "gameplayState")
         {
             if (!ready_ || !presentation_.value("gameplayMode", false))
@@ -570,9 +648,10 @@ class ReferenceInstrumentationServer::Impl
         }
         if (method == "queueInputEvents")
         {
-            if (!ready_ ||
-                !(presentation_.value("flyCameraControl", false) || presentation_.value("gameplayMode", false)))
-                throw std::runtime_error("diagnostic input requires initialized source playback or gameplay");
+            const bool controls_only =
+                !presentation_.value("captureCameraControl", false) && !presentation_.value("gameplayMode", false);
+            if (!ready_ || (controls_only && !paused_))
+                throw std::runtime_error("diagnostic input requires source playback, gameplay or a paused demo");
             const auto& values = params.at("events");
             if (!values.is_array() || values.empty() || values.size() > 64 ||
                 pending_commands_.input_events.size() + values.size() > 128)
@@ -588,6 +667,16 @@ class ReferenceInstrumentationServer::Impl
                         throw std::runtime_error("diagnostic mouse coordinate is out of range");
                     return static_cast<float>(number);
                 };
+                // Allow paused packed demos to exercise only the toolbar
+                // and the individual widgets reported by the cache panel.
+                if (controls_only &&
+                    ((type != "motion" && type != "button") || coordinate("x") < 0 ||
+                     coordinate("x") >= control_layout_.at("clientWidth").get<float>() ||
+                     coordinate("y") < 0 ||
+                     (coordinate("y") < control_layout_.at("viewportHeight").get<float>() &&
+                      !over_cache_control_locked(coordinate("x"), coordinate("y"))) ||
+                     coordinate("y") >= control_layout_.at("clientHeight").get<float>()))
+                    throw std::runtime_error("paused packed demo input is limited to toolbar and cache pointer events");
                 if (type == "key")
                 {
                     const int scan = value.at("scancode").get<int>();
@@ -626,13 +715,6 @@ class ReferenceInstrumentationServer::Impl
             }
             pending_commands_.input_events.insert(pending_commands_.input_events.end(), events.begin(), events.end());
             return Json{{"accepted", true}, {"events", events.size()}};
-        }
-        if (method == "setFlyMode")
-        {
-            if (!ready_ || !presentation_.value("flyCameraControl", false))
-                throw std::runtime_error("Fly mode requires source playback");
-            pending_commands_.fly_camera = params.at("enabled").get<bool>();
-            return Json{{"accepted", true}};
         }
         if (method == "pause" || method == "resume")
         {
@@ -1058,6 +1140,7 @@ class ReferenceInstrumentationServer::Impl
     std::thread server_thread_;
     ReferenceInstrumentationCommands pending_commands_;
     std::uint64_t gameplay_command_sequence_{};
+    std::uint64_t texture_command_sequence_{};
     bool ready_{};
     std::size_t pose_{};
     std::size_t pose_count_{};

@@ -4,10 +4,16 @@ PacketProjectDepthUp:
         ; Keep pitched up-dot inside PacketLoadProjectedWorldVertex's 512B
         ; cache window; UX/UY are exact 0 at level pitch so unconditional 3-term
         ; accumulation saves 9B and 9 cycles on pitched views (~95% of gameplay).
+    .if PACKET_SELECTOR_FAN_CACHE && .defined(PLAYABLE_MAP_ID)
+        BSP_VIEW_DOT_FIRST R3, GSU_VIEW_MATRIX_UZ
+PacketProjectDepthUpPitched:
+    .else
         BSP_VIEW_DOT_PRODUCT R3, GSU_VIEW_MATRIX_UZ
 PacketProjectDepthUpPitched:
         BSP_VIEW_DOT_SAVE
-        BSP_VIEW_DOT_PRODUCT R1, GSU_VIEW_MATRIX_UX
+    .endif
+PacketBasisUX:
+        BSP_VIEW_DOT_PRODUCT R1, GSU_VIEW_MATRIX_UX, PacketBasisUX
         BSP_VIEW_DOT_ACCUM
         BSP_VIEW_DOT_PRODUCT R2, GSU_VIEW_MATRIX_UY
         BSP_VIEW_DOT_ADD
@@ -26,9 +32,8 @@ PacketProjectRoundUp:
 PacketProjectUpNoRound:
         to      R3
         add     R5
-        ; Forward RIGHT in R2 and UP in R3 directly into PacketProjectInRange.
-        move    R2, R10
     .if !(PACKET_SELECTOR_FAN_CACHE && .defined(PLAYABLE_MAP_ID))
+        move    R2, R10
       .ifdef PACKET_DEPTH_INLINE_UP
         bra     PacketProjectInRange
         nop

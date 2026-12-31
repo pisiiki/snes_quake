@@ -15,7 +15,9 @@ def split_live_sprite_tail(directory, spans, module):
     """Keep QBA control and early pixels resident, and stream the exact suffix."""
     from snes_tooling.quake.quake_alias_packing import gsu_location
     from snes_tooling.quake.quake_playable_link import integer_definitions
-    from snes_tooling.quake.quake_playable_sprite_stream import CACHE_BYTES
+    from snes_tooling.quake.quake_playable_sprite_stream import cache_bytes
+
+    capacity = cache_bytes(module)
 
     directory = Path(directory)
     metadata = json.loads((directory / "QuakeBSPAliasAssets.json").read_bytes())
@@ -31,7 +33,7 @@ def split_live_sprite_tail(directory, spans, module):
     bank, base = gsu_location(0, physical_halfbanks=tuple(metadata["format"]["storagePhysicalHalfbanks"]))
     control_end = max(header[9] + header[3] * alias.ROW_DIRECTORY.size,
                       header[10] + header[4] * alias.SPRITE_DIRECTORY.size,
-                      fields["BSP_ALIAS_FLY_FACING_ADDRESS"] - base + 128 * alias.FLY_FACING_RECORD.size,
+                      fields["BSP_ALIAS_FACING_ADDRESS"] - base + 128 * alias.FACING_RECORD.size,
                       fields["BSP_ALIAS_ROTATION_PHASES_CPU_ADDRESS"] - (bank << 16) - base + 256 * 4)
     for index in range(header[3]):
         row = alias.ROW_DIRECTORY.unpack_from(payload, header[9] + index * alias.ROW_DIRECTORY.size)
@@ -57,7 +59,7 @@ def split_live_sprite_tail(directory, spans, module):
                 raise ValueError("live alias pixels escape their source bank")
             rasters.add((start, size))
     split = next((cut for cut, _ in sorted(rasters) if cut >= control_end + GUARD
-                  and all(start + size <= cut if start < cut else size <= CACHE_BYTES
+                  and all(start + size <= cut if start < cut else size <= capacity
                           for start, size in rasters)), None)
     if split is None:
         raise ValueError("live alias has no safe sprite-tail boundary")
@@ -111,22 +113,28 @@ def start_ambient_alias_prefix(directory, metadata=None):
          and fmt["flyFacingCapacity"] == 128 and fmt["flyFacingRecordCount"] == actor_count,
          "one-bank QBA v6 control contract changed")
     fields = integer_definitions((directory / "QuakeBSPAliasAssets.i").read_text(encoding="utf-8"))
-    required = dict(BSP_ALIAS_ASSET_VERSION=6, BSP_ALIAS_ROW_COUNT=8, BSP_ALIAS_FLY_ROW=0,
-                    BSP_ALIAS_FLY_ROW_COUNT=8, BSP_ALIAS_VIEW_COUNT=8, BSP_ALIAS_SPRITE_COUNT=8,
+    catalog = [model]
+    if "campaignWeapons" in gameplay:
+        need(map_name == "E1M3" and gameplay["campaignWeapons"]["spikeModel"] == "progs/spike.mdl",
+             "unexpected carried projectile model")
+        catalog.append("progs/spike.mdl")
+    sprite_count = 8 * len(catalog)
+    required = dict(BSP_ALIAS_ASSET_VERSION=6, BSP_ALIAS_ROW_COUNT=8, BSP_ALIAS_VIEW_ROW=0,
+                    BSP_ALIAS_VIEW_ROW_COUNT=8, BSP_ALIAS_VIEW_COUNT=8, BSP_ALIAS_SPRITE_COUNT=sprite_count,
                     BSP_ALIAS_STATIC_STATE_COUNT=0, BSP_ALIAS_CHUNK_COUNT=1,
                     BSP_ALIAS_MAX_DYNAMIC_STATES=actor_count, BSP_ALIAS_MAX_VISIBLE_STATES=actor_count,
-                    BSP_ALIAS_FLY_FACING_COUNT=actor_count, BSP_ALIAS_ENTITY_SUPPORTED=1,
+                    BSP_ALIAS_FACING_COUNT=actor_count, BSP_ALIAS_ENTITY_SUPPORTED=1,
                     BSP_ALIAS_ROW_RECORD_BYTES=alias.ROW_DIRECTORY.size,
                     BSP_ALIAS_SPRITE_RECORD_BYTES=alias.SPRITE_DIRECTORY.size,
                     BSP_ALIAS_STATE_RECORD_BYTES=alias.STATE_RECORD.size,
-                    BSP_ALIAS_FLY_FACING_RECORD_BYTES=alias.FLY_FACING_RECORD.size,
+                    BSP_ALIAS_FACING_RECORD_BYTES=alias.FACING_RECORD.size,
                     BSP_ALIAS_GROUP_HEADER_BYTES=alias.GROUP_HEADER.size,
-                    BSP_ALIAS_FLY_DIRECTIONAL_TAG=alias.FLY_DIRECTIONAL_TAG,
-                    BSP_ALIAS_FLY_DIRECTIONAL_MASK=alias.FLY_DIRECTIONAL_MASK,
+                    BSP_ALIAS_DIRECTIONAL_TAG=alias.DIRECTIONAL_TAG,
+                    BSP_ALIAS_DIRECTIONAL_MASK=alias.DIRECTIONAL_MASK,
                     BSP_ALIAS_TOKEN_STATIC=128)
     need(all(fields.get(key) == value for key, value in required.items()), "generated include disagrees")
     header = alias.HEADER.unpack_from(payload)
-    need(header[:9] == (alias.MAGIC, alias.VERSION, alias.HEADER.size, 8, 8, 0, actor_count, actor_count, 1)
+    need(header[:9] == (alias.MAGIC, alias.VERSION, alias.HEADER.size, 8, sprite_count, 0, actor_count, actor_count, 1)
          and header[9] == alias.HEADER.size and header[12] == 0
          and header[13] == int(metadata["source"]["cameraTrackFnv1a64"], 16), "header disagrees")
     physical = tuple(fmt["storagePhysicalHalfbanks"])
@@ -143,10 +151,10 @@ def start_ambient_alias_prefix(directory, metadata=None):
     def declared(stem, size):
         return pointer(fields[stem + "_BANK"], fields[stem + "_ADDRESS"], size)
     rowdir = declared("BSP_ALIAS_ROW_DIRECTORY", 8 * alias.ROW_DIRECTORY.size)
-    spritedir = declared("BSP_ALIAS_SPRITE_DIRECTORY", 8 * alias.SPRITE_DIRECTORY.size)
+    spritedir = declared("BSP_ALIAS_SPRITE_DIRECTORY", sprite_count * alias.SPRITE_DIRECTORY.size)
     static = declared("BSP_ALIAS_STATIC_STATES", 0)
     need((rowdir, spritedir, static) == header[9:12], "header/directory locations disagree")
-    expected_states = tuple((alias.FLY_DIRECTIONAL_TAG, *actor["renderOriginQ2"]) for actor in actors)
+    expected_states = tuple((alias.DIRECTIONAL_TAG, *actor["renderOriginQ2"]) for actor in actors)
     for index in range(8):
         state_bank, count, state_address, group_bank, groups, group_address = alias.ROW_DIRECTORY.unpack_from(payload, rowdir + index * alias.ROW_DIRECTORY.size)
         need(count == actor_count and groups == fields["BSP_ALIAS_MAX_GROUPS"] and groups > 0, "row counts disagree")
@@ -164,31 +172,32 @@ def start_ambient_alias_prefix(directory, metadata=None):
             covered.extend(payload[cursor:cursor + tokens]);leaves.append(leaf);cursor += tokens
         need(sorted(covered) == list(range(actor_count)) and len(set(leaves)) == groups,
              "leaf groups do not cover each scripted actor exactly once")
-    facing = declared("BSP_ALIAS_FLY_FACING", 128 * alias.FLY_FACING_RECORD.size)
-    need(facing == fmt["flyFacingPackageOffset"] and fields["BSP_ALIAS_FLY_FACING_BANK"] == fmt["flyFacingBank"]
-         and fields["BSP_ALIAS_FLY_FACING_ADDRESS"] == fmt["flyFacingAddress"], "facing include/metadata disagree")
+    facing = declared("BSP_ALIAS_FACING", 128 * alias.FACING_RECORD.size)
+    need(facing == fmt["flyFacingPackageOffset"] and fields["BSP_ALIAS_FACING_BANK"] == fmt["flyFacingBank"]
+         and fields["BSP_ALIAS_FACING_ADDRESS"] == fmt["flyFacingAddress"], "facing include/metadata disagree")
     for index, actor in enumerate(actors):
-        need(alias.FLY_FACING_RECORD.unpack_from(payload, facing + index * alias.FLY_FACING_RECORD.size)
+        need(alias.FACING_RECORD.unpack_from(payload, facing + index * alias.FACING_RECORD.size)
              == ROTATION_BASES[actor["yaw"]], "facing basis differs from authored yaw")
-    need(payload[facing + actor_count * alias.FLY_FACING_RECORD.size:facing + 128 * alias.FLY_FACING_RECORD.size]
-         == bytes((128 - actor_count) * alias.FLY_FACING_RECORD.size), "reserved facing capacity changed")
+    need(payload[facing + actor_count * alias.FACING_RECORD.size:facing + 128 * alias.FACING_RECORD.size]
+         == bytes((128 - actor_count) * alias.FACING_RECORD.size), "reserved facing capacity changed")
     cpu_base = cpu_load_address(0, physical_halfbanks=physical)
     rotation = extent(fields["BSP_ALIAS_ROTATION_BASES_CPU_ADDRESS"] - cpu_base, len(ROTATION_BASES_BYTES))
     need(payload[rotation:rotation + len(ROTATION_BASES_BYTES)] == ROTATION_BASES_BYTES, "rotation basis changed")
     need(fields["BSP_ALIAS_ROTATION_PHASES_CPU_ADDRESS"] == fields["BSP_ALIAS_ROTATION_BASES_CPU_ADDRESS"] + len(ROTATION_BASES_BYTES),
          "rotation phase address changed")
-    # Keep the complete addressable phase window, even though START's fly-row0
+    # Keep the complete addressable phase window, even though START's first view row
     # does not consume sampled demo phases. It lies below the final sprite end.
     extent(fields["BSP_ALIAS_ROTATION_PHASES_CPU_ADDRESS"] - cpu_base, 256 * 4)
     sprites = metadata["sprites"]
-    need(len(sprites) == fmt["spriteDirectoryRecordCount"] == 8
-         and metadata["instrumentation"]["modelNames"] == [model], "eight-view catalog changed")
+    need(len(sprites) == fmt["spriteDirectoryRecordCount"] == sprite_count
+         and metadata["instrumentation"]["modelNames"] == catalog, "eight-view catalog changed")
     pixel_extents = []
-    for index in range(8):
+    for index in range(sprite_count):
+        model_id, view = divmod(index, 8)
         row = alias.SPRITE_DIRECTORY.unpack_from(payload, spritedir + index * alias.SPRITE_DIRECTORY.size)
-        need(row[1] == 0 and row[3] > 0 and row[4] > 0 and row[7] == frame and row[8] == index
+        need(row[1] == model_id and row[3] > 0 and row[4] > 0 and row[7] == frame and row[8] == view
              and sprites[index]["id"] == index and sprites[index]["frame"] == frame
-             and sprites[index]["sourceView"] == index, "sprite frame/view/dimensions changed")
+             and sprites[index]["sourceView"] == view, "sprite frame/view/dimensions changed")
         offset = pointer(row[0], row[2], row[3] * row[4])
         pixels = payload[offset:offset + row[3] * row[4]]
         need(sum(bool(value) for value in pixels) == sprites[index]["opaqueTexels"], "sprite opaque extent disagrees")
@@ -199,7 +208,7 @@ def start_ambient_alias_prefix(directory, metadata=None):
     return dict(schema=f"quake-{map_name.lower()}-ambient-alias-prefix-v1", retainedBytes=retained,
                 semanticBytes=end, guardBytes=retained - end, savedBytes=32768 - retained,
                 originalBytes=32768, sourceSha256=expected["sha256"], pixelExtents=pixel_extents,
-                rowsValidated=8, actorsValidated=actor_count, viewsValidated=8,
+                rowsValidated=8, actorsValidated=actor_count, viewsValidated=sprite_count,
                 includeSha256=sha256((directory / "QuakeBSPAliasAssets.i").read_bytes()).hexdigest(),
                 gameplaySha256=sha256((directory / "QuakeBSPQuakeCGameplay.json").read_bytes()).hexdigest())
 
@@ -231,7 +240,7 @@ def empty_alias_prefix(directory):
     # Retain the header, eight empty rows, complete facing and basis tables,
     # and the full 256-entry CPU phase table address even though it is idle.
     end = (alias.HEADER.size + 8 * alias.ROW_DIRECTORY.size
-           + 128 * alias.FLY_FACING_RECORD.size + len(ROTATION_BASES_BYTES)
+           + 128 * alias.FACING_RECORD.size + len(ROTATION_BASES_BYTES)
            + 256 * 4)
     retained = (end + GUARD + 15) & -16
     if len(payload) != 32768 or payload[retained:] != b"\xff" * (32768 - retained):

@@ -45,9 +45,9 @@
         nop
         with    R4
         add     R4
-        with    R4
-        sub     #1
-        adc     #0
+        beq     Done
+        nop
+        inc     R0
 Done:
 .endmacro
 .endif

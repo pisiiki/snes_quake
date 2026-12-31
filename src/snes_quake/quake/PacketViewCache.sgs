@@ -116,23 +116,23 @@ T4ReplayBufferedUnprovenScan:
         inc     R10
         movew   R3, (R10)
         inc     R10
-        inc     R10
         from    R3
         sub     R1
         bmi     T4ReplayBufferedUnprovenEmpty
-        nop
+        inc     R10
+        ; Preload TEXTURE_PLOT_Y before the sm burst to avoid sm->moveb stall.
+        iwt     R5, #GSU_TEXTURE_COORD_MAP_OFFSET
+        with    R5
+        add     R2
+        moveb   R0, (R5)
         sm      (CONVEX_FORWARD_PTR), R10
         sm      (CONVEX_RASTER_Y), R2
         sm      (TEXTURE_LIGHTMAP_FAST_ROUTINE), R4
-        sub     R0
-        sm      (LIGHTMAP_BLOCK_FAST), R0
         sm      (TEXTURE_SPAN_X), R1
         sm      (TEXTURE_SPAN_END_X), R3
-        iwt     R10, #GSU_TEXTURE_COORD_MAP_OFFSET
-        with    R10
-        add     R2
-        moveb   R0, (R10)
         sm      (TEXTURE_PLOT_Y), R0
+        sub     R0
+        sm      (LIGHTMAP_BLOCK_FAST), R0
         GSU_ABSOLUTE_GOTO TexturePerspectiveReciprocalReady
 T4ReplayBufferedUnprovenNext:
         lm      R2, (CONVEX_RASTER_Y)

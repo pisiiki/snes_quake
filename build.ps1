@@ -2,7 +2,7 @@ $ErrorActionPreference = 'Stop'
 
 function Assert-QuakeWindowsPaths([string]$SourcePath) {
     # Map generation writes temporary files next to the generated assets.
-    $generatedPath = 'out\snes_quake\targets\playable-start-source\src\snes_quake\Data\Fly3x\quake\.TextureDivideUnsignedPlayableFallback.i.inc.generated-output-00000000000000000000000000000000-0000.tmp'
+    $generatedPath = 'out\snes_quake\targets\playable-start-source\src\snes_quake\Data\X3\quake\.TextureDivideUnsignedPlayableFallback.i.inc.generated-output-00000000000000000000000000000000-0000.tmp'
     if ($SourcePath.TrimEnd('\').Length + 1 + $generatedPath.Length -lt 260) { return }
 
     $fileSystem = 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem'

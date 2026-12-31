@@ -217,7 +217,7 @@ def patch_snes_rom_checksum(rom: Path, debug_info: Path) -> dict[str, int]:
     """Patch and verify the checksum fields in an ld65-linked SNES ROM."""
     headers = [
         segment
-        for segment in load_debug_records(debug_info).get("seg", ())
+        for segment in load_debug_records(debug_info, kinds=("seg",)).get("seg", ())
         if segment.get("name") == "HEADER"
     ]
     if len(headers) != 1:
@@ -422,7 +422,7 @@ def require_snes_example_build_fresh(
             role="link input",
         )
 
-    records = load_debug_records(debug_info).get("file", ())
+    records = load_debug_records(debug_info, kinds=("file",)).get("file", ())
     if not records:
         raise _stale_build(f"{debug_info} has no dependency records")
 

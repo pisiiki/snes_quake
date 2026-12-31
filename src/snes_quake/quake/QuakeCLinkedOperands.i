@@ -206,6 +206,9 @@ QCStoreSelfField:
         ldy     z:qc_a
         lda     a:qcg,y
         sta     a:qce,x
+.ifdef GR_BIN_MASK
+        GR_BIN_CHECK_POINTER txa
+.endif
         lda     z:qc_pc
         clc
         adc     #8

@@ -7,18 +7,18 @@ import struct
 from snes_tooling.quake.quake_alias_packing import Location, STORAGE_PHYSICAL_HALFBANKS, cpu_load_address
 from snes_tooling.quake.quake_billboard_assets import VIEW_COUNT
 from snes_tooling.quake.quake_rom_config import MesenTarget
-from snes_tooling.quake.quake_alias_animation import FLY_ROTATION_STEP_Q32
+from snes_tooling.quake.quake_alias_animation import ROTATION_STEP_Q32
 
 
 MAGIC = b"QBA1"
 VERSION = 6
-FLY_DIRECTIONAL_TAG = 0x8000
-FLY_DIRECTIONAL_MASK = FLY_DIRECTIONAL_TAG - 1
+DIRECTIONAL_TAG = 0x8000
+DIRECTIONAL_MASK = DIRECTIONAL_TAG - 1
 HEADER = struct.Struct("<4s8H4IQ")
 ROW_DIRECTORY = struct.Struct("<BBHBBH")
 SPRITE_DIRECTORY = struct.Struct("<BBHBBBBBBhh")
 STATE_RECORD = struct.Struct("<Hhhh")
-FLY_FACING_RECORD = struct.Struct("<bb")
+FACING_RECORD = struct.Struct("<bb")
 GROUP_HEADER = struct.Struct("<HHB")
 
 
@@ -31,13 +31,13 @@ def render_include(
     row_directory: Location,
     sprite_directory: Location,
     static_states: Location,
-    fly_facing: Location,
-    fly_facing_count: int,
+    facing_table: Location,
+    facing_count: int,
     max_dynamic: int,
     max_visible: int,
     max_groups: int,
-    fly_row: int,
-    fly_row_count: int,
+    view_row: int,
+    view_row_count: int,
     mesen_target: MesenTarget,
     rotation: Location | None = None,
     physical_halfbanks: tuple[int, ...] = STORAGE_PHYSICAL_HALFBANKS,
@@ -47,8 +47,8 @@ def render_include(
         f"BSP_ALIAS_ASSET_VERSION = {VERSION}",
         "BSP_ALIAS_ENTITY_SUPPORTED = 1",
         f"BSP_ALIAS_ROW_COUNT = {row_count}",
-        f"BSP_ALIAS_FLY_ROW = {fly_row}",
-        f"BSP_ALIAS_FLY_ROW_COUNT = {fly_row_count}",
+        f"BSP_ALIAS_VIEW_ROW = {view_row}",
+        f"BSP_ALIAS_VIEW_ROW_COUNT = {view_row_count}",
         f"BSP_ALIAS_VIEW_COUNT = {VIEW_COUNT}",
         f"BSP_ALIAS_SPRITE_COUNT = {sprite_count}",
         f"BSP_ALIAS_STATIC_STATE_COUNT = {static_count}",
@@ -60,10 +60,10 @@ def render_include(
         f"BSP_ALIAS_ROW_RECORD_BYTES = {ROW_DIRECTORY.size}",
         f"BSP_ALIAS_SPRITE_RECORD_BYTES = {SPRITE_DIRECTORY.size}",
         f"BSP_ALIAS_STATE_RECORD_BYTES = {STATE_RECORD.size}",
-        f"BSP_ALIAS_FLY_FACING_RECORD_BYTES = {FLY_FACING_RECORD.size}",
-        f"BSP_ALIAS_FLY_FACING_COUNT = {fly_facing_count}",
-        f"BSP_ALIAS_FLY_DIRECTIONAL_TAG = ${FLY_DIRECTIONAL_TAG:04X}",
-        f"BSP_ALIAS_FLY_DIRECTIONAL_MASK = ${FLY_DIRECTIONAL_MASK:04X}",
+        f"BSP_ALIAS_FACING_RECORD_BYTES = {FACING_RECORD.size}",
+        f"BSP_ALIAS_FACING_COUNT = {facing_count}",
+        f"BSP_ALIAS_DIRECTIONAL_TAG = ${DIRECTIONAL_TAG:04X}",
+        f"BSP_ALIAS_DIRECTIONAL_MASK = ${DIRECTIONAL_MASK:04X}",
         f"BSP_ALIAS_GROUP_HEADER_BYTES = {GROUP_HEADER.size}",
         f"BSP_ALIAS_ROW_DIRECTORY_BANK = ${row_directory.bank:02X}",
         f"BSP_ALIAS_ROW_DIRECTORY_ADDRESS = ${row_directory.address:04X}",
@@ -71,8 +71,8 @@ def render_include(
         f"BSP_ALIAS_SPRITE_DIRECTORY_ADDRESS = ${sprite_directory.address:04X}",
         f"BSP_ALIAS_STATIC_STATES_BANK = ${static_states.bank:02X}",
         f"BSP_ALIAS_STATIC_STATES_ADDRESS = ${static_states.address:04X}",
-        f"BSP_ALIAS_FLY_FACING_BANK = ${fly_facing.bank:02X}",
-        f"BSP_ALIAS_FLY_FACING_ADDRESS = ${fly_facing.address:04X}",
+        f"BSP_ALIAS_FACING_BANK = ${facing_table.bank:02X}",
+        f"BSP_ALIAS_FACING_ADDRESS = ${facing_table.address:04X}",
         "BSP_ALIAS_TOKEN_STATIC = $80",
         "",
     ]
@@ -81,7 +81,7 @@ def render_include(
         lines.extend((
             f"BSP_ALIAS_ROTATION_BASES_CPU_ADDRESS = ${address:06X}",
             f"BSP_ALIAS_ROTATION_PHASES_CPU_ADDRESS = ${address + 512:06X}",
-            f"BSP_ALIAS_ROTATION_STEP_Q32 = ${FLY_ROTATION_STEP_Q32:08X}",
+            f"BSP_ALIAS_ROTATION_STEP_Q32 = ${ROTATION_STEP_Q32:08X}",
             "BSP_ALIAS_ROTATION_SENTINEL = $FF80",
             "",
         ))

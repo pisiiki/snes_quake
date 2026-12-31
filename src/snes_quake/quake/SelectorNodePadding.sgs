@@ -1,3 +1,5 @@
+        bra     SelectorTraverseNode
+        nop
 ; Keep the selector resume address stable across display modes.
 .if .defined(PLAYABLE_FLAT_BRUSH_FRAGMENT_SELECTOR) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_E1M1_X3_WORLD_CLIP))
         .include "FlatBrushFragmentPatch.sgs"

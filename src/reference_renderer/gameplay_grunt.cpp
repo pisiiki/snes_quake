@@ -192,10 +192,35 @@ void GameplaySession::Impl::grunt_change_yaw(GameWord actor)
     field(actor, "ANGLES", 1) = gw(angle);
 }
 
+void GameplaySession::Impl::castle_player_hit()
+{
+    const auto health = gs(player("HEALTH"));
+    const unsigned variation = (shot_rng >> 8) ^ clock;
+    std::string sample;
+    if (health > 0)
+    {
+        if (clock < player("ATTACK_FINISHED") || clock < player("PAIN_FINISHED"))
+            return;
+        field(512, "PAIN_FINISHED") = gw(clock + 32);
+        const auto choice = ((variation & 63) * 5 + 32) / 64;
+        sample = "player/pain" + std::to_string(1 + choice) + ".wav";
+    }
+    else if (health < -40 * 64)
+        sample = (variation & 1) ? "player/udeath.wav" : "player/gib.wav";
+    else if (water_level == 3)
+        sample = "player/h2odeath.wav";
+    else
+        sample = "player/death" + std::to_string(1 + ((variation & 7) + 1) / 2) + ".wav";
+    ++sounds;
+    play_sound(sample, 512, 2);
+}
+
 void GameplaySession::Impl::grunt_tick(unsigned elapsed_units)
 {
     if (active_impacts)
         tick_impacts();
+    if (constant("QC_OGRE_SPRAY"))
+        ogre_effects_tick(elapsed_units);
     const bool has_actors = constant("QC_GRUNT_COUNT") != 0;
     clock = gw(clock + elapsed_units);
     if (constant("QC_FLUORESCENT_STYLE"))
@@ -206,8 +231,12 @@ void GameplaySession::Impl::grunt_tick(unsigned elapsed_units)
         if (has_actors)
         {
             for (auto actor = constant("QC_GRUNT"); actor < constant("QC_GRUNT_DROP"); actor += 512)
+            {
                 for (const auto name : {"NEXTTHINK", "ATTACK_FINISHED", "SHOW_HOSTILE", "PAIN_FINISHED"})
                     field(std::size_t(actor), name) = rebase_time(field(std::size_t(actor), name));
+                if (actor >= constant("QC_SCRAG_FIRST", 65536))
+                    field(actor, "WAITMIN") = rebase_time(field(actor, "WAITMIN"));
+            }
             if (const auto box = constant("QC_EXPLOBOX"))
                 field(box, "NEXTTHINK") = rebase_time(field(box, "NEXTTHINK"));
             global("SIGHT_ENTITY_TIME") = rebase_time(global("SIGHT_ENTITY_TIME"));
@@ -221,10 +250,12 @@ void GameplaySession::Impl::grunt_tick(unsigned elapsed_units)
             {
                 field(512, "RADSUIT_FINISHED") = rebase_time(player("RADSUIT_FINISHED"));
                 suit_warn_next = rebase_time(suit_warn_next);
-                slime_damage_next = rebase_time(slime_damage_next);
             }
+            slime_damage_next = rebase_time(slime_damage_next);
             field(512, "SUPER_SOUND") = rebase_time(player("SUPER_SOUND"));
         }
+        if (constant("QC_CASTLE_EMITTERS"))
+            field(512, "PAIN_FINISHED") = rebase_time(player("PAIN_FINISHED"));
         field(512, "ATTACK_FINISHED") = rebase_time(field(512, "ATTACK_FINISHED"));
         field(512, "NEXTTHINK") = rebase_time(field(512, "NEXTTHINK"));
     }
@@ -235,7 +266,12 @@ void GameplaySession::Impl::grunt_tick(unsigned elapsed_units)
         powerup_tick();
     if (!has_actors)
         return;
-    const auto old_health = gs(player("HEALTH"));
+    const bool castle = constant("QC_CASTLE_EMITTERS") != 0;
+    const auto old_health = gs(castle ? health_before_projectiles : player("HEALTH"));
+    if (constant("QC_CASTLE_AMBUSH"))
+        ambush_tick(elapsed_units);
+    if (alert_uses || alert_waiting)
+        dispatch_monster_alerts();
     for (auto cursor = constant("QC_GRUNT"); cursor < constant("QC_GRUNT_DROP"); cursor += 512)
     {
         const auto actor = gw(cursor);
@@ -244,9 +280,13 @@ void GameplaySession::Impl::grunt_tick(unsigned elapsed_units)
             gib_advance(actor, elapsed_units);
             continue;
         }
-        if (constant("QC_BACKPACK_COUNT") && e(actor, pack_life))
+        if (constant("QC_CASTLE_PACK_COUNT", constant("QC_BACKPACK_COUNT")) && e(actor, pack_life))
             backpack_advance(actor, elapsed_units);
-        if (assets().constants.contains("QC_DOG_FIRST") && actor >= constant("QC_DOG_FIRST"))
+        const auto scrag = actor >= constant("QC_SCRAG_FIRST", 65536);
+        if (scrag)
+            scrag_tick(actor);
+        if (actor >= constant("QC_DOG_FIRST", constant("QC_FIEND_FIRST", 65536))
+            && (!scrag || gs(field(actor, "HEALTH")) <= 0))
             dog_advance(actor);
         if (clock < field(actor, "NEXTTHINK") || !field(actor, "THINK"))
             continue;
@@ -277,6 +317,8 @@ void GameplaySession::Impl::grunt_tick(unsigned elapsed_units)
         checkpoint("flash.damageBefore");
         damage_flash = 4;
         checkpoint("flash.damageAfter");
+        if (castle && old_health > 0)
+            castle_player_hit();
     }
 }
 
@@ -323,7 +365,7 @@ void GameplaySession::Impl::grunt_builtin(std::int16_t function)
             }
             return;
         }
-        if (constant("QC_BACKPACK_COUNT"))
+        if (constant("QC_CASTLE_PACK_COUNT", constant("QC_BACKPACK_COUNT")))
             backpack_spawn();
         return;
     case -48:
@@ -356,10 +398,15 @@ void GameplaySession::Impl::grunt_builtin(std::int16_t function)
     case -3:
         if (constant("QC_EXPLOBOX") && g(8) == constant("QC_EXPLOBOX"))
             ++revision;
-        else if (g(8) != constant("QC_GRUNT_DROP") &&
-            !(constant("QC_GIB_FIRST_ROW") && g(8) == global("SELF") &&
-              (g(14) == constant("QC_GIB_MODEL_0") || g(14) == constant("QC_GIB_MODEL_1"))))
-            throw std::runtime_error("invalid gameplay death-drop edict");
+        else if (g(8) != constant("QC_GRUNT_DROP"))
+        {
+            bool head = false;
+            if (constant("QC_GIB_FIRST_ROW") && g(8) == global("SELF"))
+                for (int i = 0; i < constant("QC_GIB_HEADS", 2); ++i)
+                    head |= g(14) == constant("QC_GIB_MODEL_" + std::to_string(i));
+            if (!head)
+                throw std::runtime_error("invalid gameplay death-drop edict");
+        }
         field(g(8), "MODEL") = g(14);
         return;
     default:
@@ -370,11 +417,15 @@ void GameplaySession::Impl::grunt_builtin(std::int16_t function)
 void GameplaySession::Impl::backpack_spawn()
 {
     const auto actor = global("SELF");
-    if (actor < constant("QC_GRUNT") || actor >= constant("QC_DOG_FIRST"))
+    const bool castle = constant("QC_CASTLE_PACK_COUNT") != 0;
+    const auto first = constant(castle ? "QC_SOLDIER_FIRST" : "QC_GRUNT");
+    const auto end = constant(castle ? "QC_FIEND_FIRST" : "QC_DOG_FIRST");
+    if (actor < first || actor >= end)
         return;
+    const bool rockets = castle && actor >= constant("QC_OGRE_FIRST");
     const auto drop = std::size_t(constant("QC_GRUNT_DROP"));
     e(actor, pack_life) = 120 * 64;
-    e(actor, pack_shells) = field(drop, "AMMO_SHELLS");
+    e(actor, pack_ammo) = field(drop, rockets ? "AMMO_ROCKETS" : "AMMO_SHELLS");
     for (unsigned axis = 0; axis < 3; ++axis)
     {
         e(actor, pack_origin + 2 * axis) = gw(field(actor, "ORIGIN", axis) - (axis == 2 ? 24 * 8 : 0));
@@ -408,9 +459,15 @@ void GameplaySession::Impl::backpack_advance(GameWord actor, unsigned elapsed_un
                 velocity(0) = velocity(1) = velocity(2) = 0;
             else
             {
+                // Round a castle pack's Q3 contact toward the open half-space.
+                const bool castle = constant("QC_CASTLE_PACK_COUNT") != 0;
                 std::int32_t dot = 0;
                 for (unsigned axis = 0; axis < 3; ++axis)
+                {
+                    if (castle && sweep.normal[axis] < 0)
+                        --origin(axis);
                     dot += gs(velocity(axis)) * sweep.normal[axis];
+                }
                 const auto backoff = game_asr(dot, 14);
                 for (unsigned axis = 0; axis < 3; ++axis)
                     velocity(axis) = gw(velocity(axis) - game_asr(backoff * sweep.normal[axis], 14));
@@ -426,12 +483,14 @@ void GameplaySession::Impl::backpack_advance(GameWord actor, unsigned elapsed_un
             return;
     }
     life = 0;
-    notify_pickup(PickupNotice::backpack);
-    auto& shells = field(512, "AMMO_SHELLS");
-    shells = gw(std::min<int>(100 * 64, shells + e(actor, pack_shells)));
-    if (player("WEAPON") == 64 || player("WEAPON") == 128)
-        field(512, "CURRENTAMMO") = shells;
+    const bool rockets = actor >= constant("QC_OGRE_FIRST", 65536);
+    notify_pickup(rockets ? PickupNotice::rocket_pack : PickupNotice::backpack);
+    auto& ammo = field(512, rockets ? "AMMO_ROCKETS" : "AMMO_SHELLS");
+    ammo = gw(std::min<int>(100 * 64, ammo + e(actor, pack_ammo)));
+    if (!rockets && (player("WEAPON") == 64 || player("WEAPON") == 128))
+        field(512, "CURRENTAMMO") = ammo;
     ++sounds;
+    play_sound("weapons/lock4.wav");
 }
 
 void GameplaySession::Impl::grunt_ride_lift(GameWord next_pose)
@@ -463,7 +522,7 @@ void GameplaySession::Impl::grunt_ride_lift(GameWord next_pose)
 
 bool GameplaySession::Impl::grunt_move(GameWord actor, GameWord angle, GameWord distance, bool turn_only)
 {
-    if (!(field(actor, "FLAGS") & 512))
+    if (!(field(actor, "FLAGS") & 513))
         return false;
     // This unsigned classification also accepts yaw-90 and yaw+180 across the sign bit.
     if (angle >= 540 * 64)
@@ -480,6 +539,28 @@ bool GameplaySession::Impl::grunt_move(GameWord actor, GameWord angle, GameWord 
         gs(gw(base[1] + component(sine(index))) & 0xfffe),
         base[2]
     };
+    if (actor >= constant("QC_SCRAG_FIRST", 65536))
+    {
+        if (const auto enemy = field(actor, "ENEMY"))
+        {
+            const auto dz = gs(field(actor, "ORIGIN", 2) - field(enemy, "ORIGIN", 2));
+            if (dz > 40 * 8)
+                target[2] = gs(base[2] - 8 * 16);
+            else if (dz < 30 * 8)
+                target[2] = gs(base[2] + 8 * 16);
+        }
+        for (;;)
+        {
+            if (!trace(base, target).hit && grunt_clear_of_player(actor, target)
+                && grunt_try_commit(actor, base, target, turn_only))
+                return true;
+            if (target[2] == base[2])
+                break;
+            target[2] = base[2];
+        }
+        ++grunt_blocked_moves;
+        return false;
+    }
     auto across = trace(base, target);
     auto drop_from = target;
     if (across.hit)
@@ -519,11 +600,19 @@ bool GameplaySession::Impl::grunt_move(GameWord actor, GameWord angle, GameWord 
         ++grunt_blocked_moves;
         return false;
     }
+    if (!grunt_check_bottom(actor, target))
+        return unsupported();
+    if (grunt_try_commit(actor, base, target, turn_only))
+        return true;
+    ++grunt_blocked_moves;
+    return false;
+}
+
+bool GameplaySession::Impl::grunt_try_commit(GameWord actor, const GamePoint& base, const GamePoint& target, bool turn_only)
+{
     GamePoint q3{};
     for (unsigned axis = 0; axis < 3; ++axis)
         q3[axis] = gs(game_asr(gs(target[axis] + 1), 1));
-    if (!grunt_check_bottom(actor, target))
-        return unsupported();
     if (constant("QC_GRUNT_COUNT"))
         for (auto cursor = constant("QC_GRUNT"); cursor < constant("QC_GRUNT_DROP"); cursor += 512)
         {
@@ -534,10 +623,7 @@ bool GameplaySession::Impl::grunt_move(GameWord actor, GameWord angle, GameWord 
             for (unsigned axis = 0; axis < 3; ++axis)
                 overlap &= abs_word(gw(field(other, "ORIGIN", axis) - q3[axis])) < (axis == 2 ? 512 : 256);
             if (overlap)
-            {
-                ++grunt_blocked_moves;
                 return false;
-            }
         }
     if (turn_only)
         return true;
@@ -555,9 +641,10 @@ bool GameplaySession::Impl::grunt_clear_of_player(GameWord actor, const GamePoin
 {
     if (!player("SOLID"))
         return true;
-    const auto dog = assets().constants.contains("QC_DOG_FIRST") && actor >= constant("QC_DOG_FIRST");
+    const bool wide = actor >= constant("QC_DOG_FIRST", constant("QC_OGRE_FIRST", 65536))
+        && actor < constant("QC_SCRAG_FIRST", 65536);
     for (unsigned axis = 0; axis < 2; ++axis)
-        if (abs_word(gw(player("ORIGIN", axis) * 2 - position[axis])) >= (dog ? 768 : 512))
+        if (abs_word(gw(player("ORIGIN", axis) * 2 - position[axis])) >= (wide ? 768 : 512))
             return true;
     const auto delta = gs(player("ORIGIN", 2) * 2 - position[2]);
     return abs_word(gw(delta)) >= (delta < 0 ? 896 : 1024);
@@ -569,8 +656,8 @@ bool GameplaySession::Impl::grunt_check_bottom(GameWord actor, const GamePoint& 
     for (unsigned axis = 0; axis < 3; ++axis)
         q3[axis] = gs(game_asr(gs(position[axis] + 1), 1));
     const auto foot_z = gs(q3[2] - 192);
-    const auto dog = assets().constants.contains("QC_DOG_FIRST") && actor >= constant("QC_DOG_FIRST");
-    const auto radius = dog ? 256 : 128;
+    const bool wide = actor >= constant("QC_DOG_FIRST", constant("QC_OGRE_FIRST", 65536));
+    const auto radius = wide ? 256 : 128;
     const std::array<std::array<int, 2>, 5> offsets{{
         {0, 0}, {-radius, -radius}, {-radius, radius}, {radius, -radius}, {radius, radius}}};
     std::int16_t minimum = 0;
@@ -607,6 +694,11 @@ void GameplaySession::Impl::grunt_store_origin(GameWord actor, const GamePoint& 
         if (gs(field(actor, "ABSMIN", axis) - center) > 9 * 8 ||
             gs(center - field(actor, "ABSMAX", axis)) > 9 * 8)
             return;
+    }
+    if (actor >= constant("QC_OGRE_FIRST", 65536) && actor < constant("QC_FIEND_FIRST", 65536))
+    {
+        ++sounds;
+        play_sound("ogre/ogdrag.wav", actor, 2, 255, 128);
     }
     const auto next = patrol_word(corner, 6);
     field(actor, "MOVETARGET") = field(actor, "GOALENTITY") = next;
@@ -678,8 +770,8 @@ void GameplaySession::Impl::grunt_move_to_goal(GameWord actor, GameWord distance
     if (!patrol)
     {
         auto close = gw((distance >> 3) + 272);
-        if (assets().constants.contains("QC_DOG_FIRST") &&
-            goal == constant("QC_ENTITY_STRIDE") && actor >= constant("QC_DOG_FIRST"))
+        if (goal == constant("QC_ENTITY_STRIDE") && actor < constant("QC_SCRAG_FIRST", 65536) &&
+            actor >= constant("QC_DOG_FIRST", constant("QC_OGRE_FIRST", 65536)))
             close = gw(close + 128);
         auto dz = delta(2);
         dz = dz < 0 && goal == 512 ? gs(-dz - 192) : gs(abs_word(gw(dz)) - 256);

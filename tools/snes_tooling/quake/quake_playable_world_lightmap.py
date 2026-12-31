@@ -5,6 +5,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from struct import Struct
 
+import numpy as np
+
 from snes_tooling.quake.quake_lightmap_packing import (
     lightmap_location_sample_offset, unpack_six_bit_samples,
 )
@@ -12,6 +14,7 @@ from snes_tooling.quake.quake_playable_relocation import LIGHTMAP, integer_defin
 
 
 RESIDENT_GRIDS = "BSP_WORLD_LIGHTMAP_RESIDENT"
+EXPANDED_PREFIX = "BSP_WORLD_LIGHTMAP_EXPANDED_"
 RESIDENT_ORIGINALS = "BSP_WORLD_LIGHTMAP_RESIDENT_ORIGINALS"
 RESIDENT_BANK_TAG = 0x80
 RESIDENT_NIBBLE_WIDTH_TAG = 0x80
@@ -19,6 +22,89 @@ RESIDENT_BANK_NIBBLE_WIDTH_TAG = 0xE0
 ORIGINAL_NIBBLE_TAG = 0x80
 LIGHTMAP_POINTER = Struct("<BH")
 ORIGINAL_POINTER = Struct("<HBH")
+COMPACT_LIGHTMAP = Struct("<BHBbb")
+GROUP_LIGHTMAP = Struct("<HBbb")
+GROUP_FIRST_BANK = 0x37
+GROUP_STRIDE = 0x3000
+
+
+def compact_stream_directory(directory, *, groups=False):
+    """Pack biased dimensions and move per-face format flags into the bank.
+
+    Streams retain $00..7F. Plain and nibble residents share a physical
+    $60..6F bank, encoded in $80..8F and $90..9F respectively. Castle pairs
+    use $A0..DF for low ROM banks and $E0..EF for the upper ROM window.
+    """
+    packed = bytearray()
+    for bank, address, width, height, s, t in LIGHTMAP.iter_unpack(directory):
+        if bank == 0xff and width == height == 0:
+            dimensions = 0
+        else:
+            if 0x80 <= bank < 0xc0 and width & 0x40:
+                bank += 0x20
+                width ^= 0x40
+            elif 0xe0 <= bank < 0xf0:
+                if width & 0x40:
+                    width ^= 0x40
+                else:
+                    bank = (0x90 if width & RESIDENT_NIBBLE_WIDTH_TAG else 0x80) | (bank & 15)
+                    width &= ~RESIDENT_NIBBLE_WIDTH_TAG
+            elif bank >= 0x80:
+                raise ValueError("unrepresentable lightmap bank")
+            if not (2 <= width <= 17 and 2 <= height <= 17):
+                raise ValueError("unrepresentable streamed lightmap record")
+            dimensions = (width - 2) | ((height - 2) << 4)
+        if groups:
+            # Five streamed halfbanks fit one word at three bytes per group.
+            # The final $Fxxx range preserves the unlit palette index.
+            if bank == 0xff and address < 256:
+                word = 0xf000 + address
+            elif GROUP_FIRST_BANK <= bank < GROUP_FIRST_BANK + 5 and address >= 0x8000 and not (address - 0x8000) % 3:
+                word = (bank - GROUP_FIRST_BANK) * GROUP_STRIDE + (address - 0x8000) // 3
+            else:
+                raise ValueError("unrepresentable lightmap group")
+            packed.extend(GROUP_LIGHTMAP.pack(word, dimensions, s, t))
+        else:
+            packed.extend(COMPACT_LIGHTMAP.pack(bank, address, dimensions, s, t))
+    return bytes(packed)
+
+
+def expand_stream_directory(directory, face_count):
+    """Recover canonical records before checking source identity or traffic."""
+    if len(directory) == face_count * LIGHTMAP.size:
+        return directory
+    if len(directory) == face_count * GROUP_LIGHTMAP.size:
+        expanded = bytearray()
+        for word, dimensions, s, t in GROUP_LIGHTMAP.iter_unpack(directory):
+            chunk, group = divmod(word, GROUP_STRIDE)
+            if chunk == 5 and group < 256 and not dimensions:
+                row = (0xff, group, 0, 0)
+            elif chunk < 5 and group * 3 < 0x8000:
+                row = (GROUP_FIRST_BANK + chunk, 0x8000 + group * 3, 2 + (dimensions & 15), 2 + (dimensions >> 4))
+            else:
+                raise ValueError("invalid lightmap group")
+            expanded.extend(LIGHTMAP.pack(*row, s, t))
+        return bytes(expanded)
+    if len(directory) != face_count * COMPACT_LIGHTMAP.size:
+        raise ValueError("lightmap directory length differs from face count")
+    expanded = bytearray()
+    for bank, address, dimensions, s, t in COMPACT_LIGHTMAP.iter_unpack(directory):
+        if bank == 0xff and not dimensions:
+            width = height = 0
+        elif bank < 0xf0:
+            width, height = (dimensions & 15) + 2, (dimensions >> 4) + 2
+            if 0x80 <= bank < 0xa0:
+                if bank >= 0x90:
+                    width |= RESIDENT_NIBBLE_WIDTH_TAG
+                bank = 0xe0 | (bank & 15)
+            elif bank >= 0xa0:
+                width |= 0x40
+                if bank < 0xe0:
+                    bank -= 0x20
+        else:
+            raise ValueError("invalid compact streamed lightmap record")
+        expanded.extend(LIGHTMAP.pack(bank, address, width, height, s, t))
+    return bytes(expanded)
 
 
 @dataclass(frozen=True)
@@ -64,18 +150,38 @@ def resident_nibble_grid(raw, count):
     return bytes(output)
 
 
-def select_general_resident_lightmaps(directory, streamed, *, max_bytes: int, nibbles: bool = True) -> tuple[int, ...]:
-    """Select lit faces for resident GSU ROM storage using pure density packing.
+def select_general_resident_lightmaps(
+    directory,
+    streamed,
+    *,
+    max_bytes: int,
+    nibbles: bool = True,
+    visibility=None,
+    excluded=(),
+) -> tuple[int, ...]:
+    """Select lit faces for resident GSU ROM storage using pure authored BSP geometry.
 
     Groups all lit faces by their canonical encoded grid (nibble-packed when
-    lossless and smaller) and greedily selects highest faces-per-byte density
-    grids up to ``max_bytes``. Uses only authored map geometry — never gameplay
-    recordings or route state.
+    lossless and smaller) and greedily selects highest value-per-byte density
+    grids up to ``max_bytes``. When ``visibility`` is supplied, each face is
+    weighted by the number of non-fallback BSP PVS leaves that can see it
+    (pure authored BSP visibility, never gameplay recordings or route state).
     """
     if not 0 < max_bytes <= 0x10000:
         raise ValueError("resident lightmap budget must fit one ROM bank")
+    leaf_counts = None
+    if visibility is not None:
+        rows = np.frombuffer(
+            visibility.payload,
+            dtype=np.uint8,
+            count=visibility.row_count * visibility.stride,
+        ).reshape(visibility.row_count, visibility.stride)
+        masks = rows[1:, 4:4 + visibility.row_bytes]
+        leaf_counts = np.unpackbits(masks, axis=1, bitorder="little")[:, :streamed.face_count].sum(axis=0)
     by_grid: dict[tuple[bool, bytes], list[int]] = {}
     for face in range(streamed.face_count):
+        if face in excluded:
+            continue
         at = face * LIGHTMAP.size
         bank, address, width, height, _, _ = LIGHTMAP.unpack_from(directory, at)
         if bank == 0xFF:
@@ -95,24 +201,35 @@ def select_general_resident_lightmaps(directory, streamed, *, max_bytes: int, ni
             key = (False, raw)
         by_grid.setdefault(key, []).append(face)
 
-    ordered = sorted(
-        by_grid.items(),
-        key=lambda item: (len(item[0][1]) / len(item[1]), len(item[0][1]), item[1][0]),
-    )
-    # Match build_resident_lightmaps layout: all 6-bit (3-byte aligned) grids
-    # first, followed by all nibble-packed grids (byte aligned).
-    raw_bytes = 0
-    nibble_bytes = 0
+    if leaf_counts is not None:
+        ordered = sorted(
+            by_grid.items(),
+            key=lambda item: (
+                -sum(int(leaf_counts[face]) for face in item[1]) / len(item[0][1]),
+                len(item[0][1]),
+                item[1][0],
+            ),
+        )
+    else:
+        ordered = sorted(
+            by_grid.items(),
+            key=lambda item: (len(item[0][1]) / len(item[1]), len(item[0][1]), item[1][0]),
+        )
+    # Raw grids are emitted in first-face order, not score order. Only
+    # the last raw grid can omit padding before the byte-aligned nibbles.
+    padded_bytes = tail_padding = 0
+    last_raw_face = -1
     selected: list[int] = []
     for (is_nibble, grid), faces in ordered:
-        if is_nibble:
-            next_raw, next_nibble = raw_bytes, nibble_bytes + len(grid)
-        else:
-            aligned = raw_bytes + (-raw_bytes % 3)
-            next_raw, next_nibble = aligned + len(grid), nibble_bytes
-        if next_raw + next_nibble <= max_bytes:
-            raw_bytes, nibble_bytes = next_raw, next_nibble
-            selected.extend(faces)
+        padding = 0 if is_nibble else -len(grid) % 3
+        last = not is_nibble and faces[0] > last_raw_face
+        size = padded_bytes + len(grid) + padding
+        if size - (padding if last else tail_padding) > max_bytes:
+            continue
+        if last:
+            last_raw_face, tail_padding = faces[0], padding
+        padded_bytes = size
+        selected.extend(faces)
     return tuple(sorted(selected))
 
 
@@ -294,9 +411,14 @@ class WorldLightmapPlan:
     face_count: int
     lit_faces: int
     maximum_samples: int
+    compact_directory: bytes = b""
+
+    def expanded(self):
+        """Group-aligned grids share the same offsets in units of four samples."""
+        return tuple(decode_groups(chunk, len(chunk) * 4 // 3) for chunk in self.chunks)
 
     def include(self, offsets: tuple[int | None, ...]) -> bytes:
-        """Offset is physical source offset in QPL1 before byte pairing."""
+        """Expanded QPL1 byte offsets before pairing. Bounds stay in packed bytes."""
         if len(offsets) != len(self.chunks):
             raise ValueError("world lightmap offsets and canonical banks disagree")
         sizes, seeks = [], []
@@ -304,8 +426,8 @@ class WorldLightmapPlan:
             if bool(chunk) != (offset is not None):
                 raise ValueError("missing nonempty world lightmap MSU extent")
             size = len(chunk)
-            seek = 0 if offset is None else 64 + 2 * offset
-            if offset is not None and not 0x400000 <= offset < offset + size <= ((1 << 32) - 64) // 2:
+            seek = 0 if offset is None else 32 + offset
+            if offset is not None and not 0x400000 <= offset < offset + size * 4 // 3 <= ((1 << 32) - 64) // 2:
                 raise ValueError("world lightmap samples escape the MSU seek range")
             sizes.append(f"${size:04X}")
             seeks.append(f"${seek:08X}")
@@ -315,7 +437,7 @@ class WorldLightmapPlan:
                 f"WORLD_LIGHTMAP_CHUNK_COUNT = {len(self.chunks)}\n"
                 ".macro WORLD_LIGHTMAP_CHUNK_SIZES\n"
                 f"        .word {', '.join(sizes)}\n.endmacro\n"
-                ".macro WORLD_LIGHTMAP_CHUNK_SEEKS\n"
+                ".macro WORLD_LIGHTMAP_CHUNK_BASES\n"
                 f"        .dword {', '.join(seeks)}\n.endmacro\n").encode("ascii")
 
 
@@ -352,7 +474,7 @@ def build_world_lightmap_plan(data: Path) -> WorldLightmapPlan:
 
 
 def decode_groups(raw: bytes, count: int) -> bytes:
-    """Mirror the 65816 decoder and expose final-group overread bugs."""
+    """Produce the signed light samples read by the GSU without padding the tail."""
     if len(raw) != (3 * count + 3) // 4 or count < 0:
         raise ValueError("invalid world lightmap group range")
     result = bytearray()

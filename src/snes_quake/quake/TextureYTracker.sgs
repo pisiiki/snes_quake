@@ -82,6 +82,32 @@ TextureYClassifyQuadEntry:
         sub     #8
         movew   R3, (R9)
   .ifdef START_X3_BAKED_GENERAL
+    .ifdef PLAYABLE_WORLD_SCREEN_CACHE
+        ; Peel initial nonzero direction, then run the tight loop inside
+        ; FlatX3MonotoneRaster's already-resident 512B CACHE window.
+TextureYClassifyFindDir:
+        movew   R1, (R10)
+        to      R4
+        from    R1
+        sub     R3
+        move    R3, R1
+        with    R10
+        add     #10
+        moves   R4, R4
+        bne     TextureYClassifyDirReady
+        dec     R12
+        beq     TextureYClassifyMonotone
+        nop
+        moves   R6, R6
+        beq     TextureYClassifyMonotone
+        nop
+        bra     TextureYClassifyFindDir
+        nop
+TextureYClassifyDirReady:
+        move    R5, #3                  ; Third sign change proves nonmonotonicity.
+        iwt     R13, #FlatX3TextureYClassifyLoop
+        GSU_ABSOLUTE_GOTO FlatX3TextureYClassifyLoop
+    .else
         move    R4, #0                  ; Previous nonzero edge delta.
         move    R5, #3                  ; Third sign change proves nonmonotonicity.
 TextureYClassifyLoop:
@@ -110,6 +136,7 @@ TextureYClassifyNext:
         dec     R12
         bne     TextureYClassifyLoop
         nop
+    .endif
   .else
         ; Peel initial nonzero direction so TextureYClassifyLoop skips R4 == 0
         ; checks and redundant direction stores on same-sign edges.
@@ -165,6 +192,7 @@ TextureYClassifyMonotone:
         ret
         nop
   .endif
+.if !(.defined(START_X3_BAKED_GENERAL) && .defined(PLAYABLE_WORLD_SCREEN_CACHE))
 TextureYClassifyFlatEdge:
         ; A quad with a horizontal edge has at most three nonzero directions.
         moves   R6, R6
@@ -172,6 +200,7 @@ TextureYClassifyFlatEdge:
         nop
         bra     TextureYClassifyNext
         nop
+.endif
 .endif
 TextureYClassifyNonmonotone:
   .ifdef START_X3_BAKED_GENERAL

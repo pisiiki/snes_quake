@@ -122,12 +122,16 @@ class GameplaySession::Impl
     static constexpr unsigned input_vblanks = 60 / simulation_hz;
     bool queued_input{};
     bool collect_sound{};
+    bool reference_visuals{};
     std::uint64_t sound_generation{};
     std::vector<GameplaySound> pending_sounds;
+    Vec3 sound_position_q3(const GamePoint& position) const;
     void play_sound(std::string_view name, GameWord entity = 512, std::uint8_t channel = 3,
                     std::uint8_t volume = 255, std::uint8_t attenuation = 64,
                     std::optional<Vec3> position = std::nullopt);
     void play_vm_sound(GameWord sound);
+    void castle_player_hit();
+    GameWord health_before_projectiles{};
     GameplayInputClock input_clock;
     std::uint64_t services{};
     std::uint64_t sky_phase_q24{};
@@ -138,12 +142,14 @@ class GameplaySession::Impl
     unsigned start_torch_clock{};
     GameWord buttons{}, previous_buttons{}, contact{}, door_pose{}, button_pose{}, brush_row{}, shell_mask{};
     enum class PickupNotice : GameWord {
-        shells = 1, nails, nailgun, armor, health15, health25, megahealth, quad, biosuit, backpack, super_shotgun
+        shells = 1, nails, nailgun, armor, health15, health25, megahealth, quad, biosuit, backpack, super_shotgun,
+        rocket_pack = 13
     };
     std::array<GameWord, 4> pickup_notice_rows{}, pickup_notice_life{};
     GameWord pickup_notice_next{}, pickup_notice_revision{}, pickup_bonus_ticks{};
     void notify_pickup(PickupNotice message);
-    GameWord health_mask{}, health_sound{}, armor_mask{}, armor_angle_step{}, nail_mask{}, super_shotgun_visible{};
+    std::uint32_t health_mask{};
+    GameWord health_sound{}, armor_mask{}, armor_angle_step{}, nail_mask{}, super_shotgun_visible{};
     std::array<GameWord, 2> mega_timers{};
     GameWord items_high{}, powerup_mask{}, quad_warn_next{}, quad_warning_pulses{}, suit_warn_next{}, suit_warning_pulses{};
     std::array<GameWord, 2> entrance_pose{};
@@ -157,13 +163,24 @@ class GameplaySession::Impl
     GameWord ordinary_lights{}, ordinary_shot_cooldown{}, ordinary_hint_wait{};
     GameWord t3_trigger_state{};
     GameWord fluorescent_phase{};
-    std::array<GameWord, 32> exit_poses{};
-    std::array<int, 64> exit_offsets_q4{};
+    std::array<GameWord, 40> exit_poses{}, castle_mover_age{};
+    std::array<GameWord, 40> castle_crush_wait{};
+    std::array<int, 80> exit_offsets_q4{};
+    std::uint32_t castle_revision{};
     unsigned key_platform_phase{}, key_platform_age{}, key_platform_wait{};
     bool e1m3_stair_button_hit{};
+    GameWord castle_button{};
+    GameWord castle_panel{};
+    GameWord lift_phase{}, lift_wait{}, lift_height_q5{};
+    std::array<GameWord, 2> castle_door_phase{}, castle_door_wait{};
+    std::array<GameWord, 3> castle_door_cooldowns{};
     std::array<GameWord, 16> e1m2_group_age{}, e1m2_group_wait{};
     unsigned e1m2_key{};
+    GameWord spike_reset{}, spike_volleys{}, spike_lamps{};
+    void castle_trap_tick();
     GameWord exit_targets{}, exit_wait{};
+    GameWord alert_uses{};
+    bool alert_waiting{};
     bool exit_started{};
     GameWord shots{}, pellets{}, hits{}, impact_events{}, shot_clock{}, shot_rng{}, nav_rng{}, shot_view{};
     GameWord shot_yaw{}, shot_pitch{}, effect_word{}, flash{}, damage_flash{};
@@ -171,6 +188,7 @@ class GameplaySession::Impl
     {
         GamePoint origin{}, delta{}, remainder{};
         GameWord life{}, yaw{};
+        bool settled{};
     };
     std::array<NailProjectile, 60> nails{};
     struct CombatImpact
@@ -199,6 +217,7 @@ class GameplaySession::Impl
     bool initial_pose_set{}, pending_yaw_valid{};
     GameWord pending_yaw{}, hub_teleports{}, hub_teleport_cooldown{};
     GamePoint teleport_departure_eye{};
+    GamePoint teleport_arrival_eye{};
     GameWord hub_arrival_cooldown_tick{};
     std::string pending_map;
     std::vector<GameplayHubTrigger> hub_skills, hub_teleporters, hub_exits;
@@ -232,6 +251,7 @@ class GameplaySession::Impl
     std::size_t draft_map{};
     bool entities_enabled{true}, brushes_enabled{true};
     bool always_run{true};
+    bool god_mode{};
     unsigned menu_scale{}, technique{4}, draft_technique{4};
     bool draft_entities{true}, draft_brushes{true};
     int budget{}, depth{}, saved_local_bytes{};
@@ -284,7 +304,9 @@ class GameplaySession::Impl
     {
         const auto p = actor + field;
         if (p & 1 || p / 2 >= edicts.size())
-            throw std::runtime_error("gameplay edict offset out of bounds");
+            throw std::runtime_error("gameplay edict offset out of bounds: actor=" + std::to_string(actor) +
+                                     " field=" + std::to_string(field) +
+                                     " edictBytes=" + std::to_string(edicts.size() * sizeof(GameWord)));
         return p / 2;
     }
     GameWord& e(std::size_t actor, std::size_t field)
@@ -331,7 +353,10 @@ class GameplaySession::Impl
         return assets().manifest.at("metadata").at("gameplay");
     }
     void reset(std::string_view map, unsigned skill);
-    void video_tick(const GameplayInput& input, std::optional<std::span<const GameplayInput>> tape = std::nullopt);
+    void advance_video_clock();
+    void decay_flash();
+    void video_tick(const GameplayInput& input, std::optional<std::span<const GameplayInput>> tape = std::nullopt,
+                    bool controls_only = false);
     void sample_controls(const GameplayInput& input, GameWord triggered, unsigned look_clock);
     bool service_tick();
     void queue_restart();
@@ -354,9 +379,20 @@ class GameplaySession::Impl
     void armor_touch();
     void nail_touch();
     void super_shotgun_touch();
+    void ogre_fire();
+    static constexpr GameWord spray_actor = 4*512, burst_actor = 5*512;
+    void ogre_spray();
+    void ogre_effects_tick(unsigned elapsed_units);
+    void ogre_effect_poses(GameplayRenderSnapshot&, std::size_t capacity) const;
+    Json ogre_effect_state() const;
+    void scrag_fire();
+    void scrag_tick(GameWord actor);
+    void grenade_flight(NailProjectile& grenade);
+    void grenade_explode(NailProjectile& grenade);
+    void projectile_damage(GameWord target, GameWord owner, GameWord damage);
     void nail_tick();
     void nail_attack(bool fire);
-    int environmental_damage(int points);
+    void apply_environmental_damage(int points);
     void shot_tick();
     void qc_step();
     void invoke(GameWord function);
@@ -374,6 +410,14 @@ class GameplaySession::Impl
     bool vertical_pusher_blocked(const GamePoint& eye, const Json& mover, std::size_t index,
                                 int& offset, int next);
     void e1m2_machinery_tick();
+    void castle_lift_tick(GamePoint& eye, const Json& machinery);
+    void castle_doors_tick(GamePoint& eye, const Json& machinery);
+    bool castle_push(GamePoint& eye, std::size_t index, const Json& mover, const GamePoint& delta);
+    bool castle_move(GamePoint& eye, std::size_t index, const Json& mover, int age);
+    void monster_use(GameWord actor, GameWord activator);
+    void ambush_tick(unsigned elapsed);
+    void ambush_poses(GameplayRenderSnapshot& result, std::size_t capacity) const;
+    void dispatch_monster_alerts();
     void e1m3_mover_tick(std::size_t index, const Json& mover, int age);
     void e1m4_platforms_tick(const GamePoint& eye, const Json& movers);
     bool e1m4_platform_blocked(const GamePoint& eye, const Json& mover, std::size_t index, int next);
@@ -407,6 +451,7 @@ class GameplaySession::Impl
     void grunt_builtin(std::int16_t function);
     void dog_advance(GameWord actor);
     bool grunt_clear_of_player(GameWord actor, const GamePoint& position);
+    bool grunt_try_commit(GameWord actor, const GamePoint& base, const GamePoint& target, bool turn_only);
     bool grunt_check_bottom(GameWord actor, const GamePoint& position);
     void grunt_store_origin(GameWord actor, const GamePoint& position);
     GameWord patrol_word(GameWord token, unsigned offset);
@@ -423,7 +468,8 @@ class GameplaySession::Impl
     bool grunt_move(GameWord actor, GameWord angle, GameWord distance, bool turn_only = false);
     void grunt_move_to_goal(GameWord actor, GameWord distance);
     void grunt_change_yaw(GameWord actor);
-    static constexpr unsigned pack_life = 402, pack_shells = 404, pack_origin = 406, pack_velocity = 412;
+    static constexpr unsigned pack_life = 402, pack_ammo = 404, pack_origin = 406, pack_velocity = 412;
+    static constexpr unsigned scrag_ticks = 420, scrag_enemy = 422, scrag_center = 424, scrag_right = 430;
     void powerup_touch();
     void powerup_tick();
     void powerup_attack();

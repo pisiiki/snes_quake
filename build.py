@@ -75,7 +75,7 @@ def main(argv=None):
     sys.path.insert(0, str(root / "tools"))
     os.environ["SNES_WORKSPACE"] = str(root)
     from snes_tooling import Workspace
-    from snes_tooling.quake.build_quake_playable import build
+    from snes_tooling.quake.build_quake_playable import build_scheduled
     from snes_tooling.quake.quake_release_dependencies import LIBSFX
     from snes_tooling.quake.quake_release_layout import SHAREWARE_ARCHIVE
     from snes_tooling.quake.quake_shareware import LHA_MEMBERS, SharewareArchive
@@ -113,7 +113,7 @@ def main(argv=None):
             spec = ToolchainSpec(root / "pyproject.toml", tomllib.load(stream)["tool"]["snes"])
         ensure_libsfx(Workspace(root), spec, Path("git"), platform_name=host_platform(),
                       provision=True, override=libsfx)
-        report = publish_named_cartridge(build(libsfx=libsfx, allow_dirty=options.allow_dirty))
+        report = publish_named_cartridge(build_scheduled(libsfx=libsfx, allow_dirty=options.allow_dirty))
         print(f"Public build passed; report={report}; elapsed={time.monotonic() - started:.3f}s")
         return 0
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:

@@ -5,9 +5,10 @@
 .segment "GSU_T4_PROJECTION_CODE"
 .export T4ConvexProjectComponentCached, ConvexProjectComponent
 .export TextureShadeProjectRightCall, TextureShadeProjectUpCall
+T4ProjectionSlot:
 .if .defined(PLAYABLE_E1M1_SHADED_PROJECTOR) && ((BSP_RENDER_SCALE = 2) || (BSP_RENDER_SCALE = 3))
 .include "quake/t4/X3ProjectionBody.i"
-        DEFINE_CACHED_COMPONENT_PROJECTOR T4ConvexProjectComponentCached, T4TextureProjectionDivideLoaded, T4TextureProjectionDivideReady, BSP_RENDER_SCALE
+        DEFINE_CACHED_COMPONENT_PROJECTOR T4ConvexProjectComponentCached, T4TextureProjectionDivideLoaded, T4TextureProjectionDivideReady, BSP_RENDER_SCALE, 1
 T4ProjectionCachedEnd:
   .ifdef PLAYABLE_WORLD_SCREEN_CACHE
 ; Technique-4 unclipped world-face screen replay in the free $DA15..$DA7F tail
@@ -40,48 +41,50 @@ ReplayWorldScreenShadedRAM:
         movew   R1, (R4)                ; screen_y_Q7
         inc     R0
         ramb                            ; bank $71
-        movew   (R5), R6                ; TEXTURE_SCREEN.x
-        inc     R5
-        inc     R5
-        movew   (R5), R1                ; TEXTURE_SCREEN.y
-        inc     R5
-        inc     R5
         movew   R8, (R7)                ; depth
         inc     R7
         inc     R7
         movew   R0, (R7)                ; S
-        movew   (R5), R0                ; TEXTURE_SCREEN.S
         inc     R7
         inc     R7
-        inc     R5
-        inc     R5
-        movew   R0, (R7)                ; T
-        movew   (R5), R0                ; TEXTURE_SCREEN.T
-        inc     R5
-        inc     R5
-        movew   (R5), R8                ; TEXTURE_SCREEN.depth
-        with    R7
-        add     #6                      ; R7 += 10 total
-        from    R3
-        cmp     R1
-        bpl     @MaxReady
-        inc     R10
-        move    R3, R1
-@MaxReady:
+        movew   R4, (R7)                ; T
+        movew   (R5), R6                ; TEXTURE_SCREEN.x
         from    R1
         cmp     R2
         bpl     @MinReady
-        inc     R10                     ; R10 += 2 total
+        inc     R10
         move    R2, R1
-        from    R5
-        to      R9
-        sub     #8                      ; &TEXTURE_SCREEN[i].x
+        move    R9, R5                  ; &TEXTURE_SCREEN[i].x
 @MinReady:
+        inc     R5
+        inc     R5
+        movew   (R5), R1                ; TEXTURE_SCREEN.y
+        from    R3
+        cmp     R1
+        bpl     @MaxReady
+        inc     R10                     ; R10 += 2 total
+        move    R3, R1
+@MaxReady:
+        inc     R5
+        inc     R5
+        movew   (R5), R0                ; TEXTURE_SCREEN.S
+        with    R7
+        add     #6                      ; R7 += 10 total
+        inc     R5
+        inc     R5
+        movew   (R5), R4                ; TEXTURE_SCREEN.T
+        inc     R5
+        inc     R5
+        movew   (R5), R8                ; TEXTURE_SCREEN.depth
         inc     R5
         dec     R12
         bne     @Loop
         inc     R5                      ; R5 += 10 total
+  .ifdef PLAYABLE_COMPACT_Q12_RECIPROCALS
+        move    R8, R3                  ; Shared projection tail consumes the live maximum.
+  .else
         sm      (CONVEX_MAX_Y), R3
+  .endif
         sm      (CONVEX_FORWARD_PTR), R9
         GSU_ABSOLUTE_GOTO TextureShadeProjectLoopDone
   .endif
@@ -209,8 +212,8 @@ T4ProjectionCachedEnd:
 .else
 .assert T4ConvexProjectComponentCached = TextureRasterPolygon, lderror, "T4 projector moved away from the retired T2 raster"
 .endif
-.assert .loword(T4ConvexProjectComponentCached) = GSU_T4_PROJECTION_CODE_OFFSET, lderror, "T4 projector cache prefix moved"
-.assert * - T4ConvexProjectComponentCached <= GSU_T4_PROJECTION_CODE_CAPACITY, error, "T4 projector exceeds its cache suffix"
+.assert .loword(T4ProjectionSlot) = GSU_T4_PROJECTION_CODE_OFFSET, lderror, "T4 projector cache prefix moved"
+.assert * - T4ProjectionSlot <= GSU_T4_PROJECTION_CODE_CAPACITY, error, "T4 projector exceeds its cache suffix"
 .ifdef PLAYABLE_E1M1_SHADED_PROJECTOR
 .assert .loword(T4ProjectionCachedEnd) <= (.loword(TextureShadeProjectLoopCache) & $FFF0) + GSU_CACHE_BYTES, lderror, "T4 projector leaves the shaded projection cache window"
 .else

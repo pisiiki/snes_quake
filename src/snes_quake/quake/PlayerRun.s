@@ -6,18 +6,24 @@ RUN_AIR_CAP = 24
 RUN_MAX_AXIS = 1600
 
 .macro WALK_RUN_DOT first, second
-        stz     a:w_dot
-        stz     a:w_dot_high
         .repeat 2, axis
         lda     a:first+2*axis
+    .if .xmatch({first}, {second})
+        tax
+    .else
         ldx     a:second+2*axis
+    .endif
         jsr     WalkMultiply
-        lda     a:w_dot
+        lda     z:w_mul_low
+    .if axis
         clc
-        adc     z:w_mul_low
+        adc     a:w_dot
+    .endif
         sta     a:w_dot
-        lda     a:w_dot_high
-        adc     z:w_mul_high
+        lda     z:w_mul_high
+    .if axis
+        adc     a:w_dot_high
+    .endif
         sta     a:w_dot_high
         .endrepeat
 .endmacro
@@ -182,58 +188,81 @@ WalkRunSpeed:
         rts
 
 WalkSquaredMagnitude:
-.if .defined(PLAYABLE_E1M1_WIDE_Q3) .and .defined(PLAYABLE_E1M1_TRACE_LAYOUT) .and .defined(PLAYABLE_MAP_ID)
+.if .defined(PLAYABLE_MAP_ID)
         lda     a:w_dot_high
+  .if .defined(PLAYABLE_E1M1_WIDE_Q3) && (.defined(PLAYABLE_E1M1_TRACE_LAYOUT) || .defined(PLAYABLE_E1M2_OBLIQUE_OPT))
         cmp     #$1000
+  .else
+        cmp     #4
+  .endif
         bcs     @Fallback
         jsl     WalkSquaredMagnitudeFast
         rts
 @Fallback:
 .pushseg
-.segment "BSP_CPU_POINT_ALIGNED_DIVIDE"
+.segment "BSP_CPU_WALK_RUN"
 WalkSquaredMagnitudeFast:
         RW_assume a16i16
+  .if .defined(PLAYABLE_E1M1_WIDE_Q3) && (.defined(PLAYABLE_E1M1_TRACE_LAYOUT) || .defined(PLAYABLE_E1M2_OBLIQUE_OPT))
+        cmp     #4
+        bcc     @Small
         cmp     #$0400
         bcs     @SeedPrefix
         asl
         asl
         jsl     GruntSeedRoot
+        jsr     @Seed
         bra     @RootLow
 @SeedPrefix:
         clc
         jsl     GruntSeedRoot
-        jsr     @OneStep
-@RootLow:
-        pha
-        lda     a:w_dot
-        sta     z:w_mul_high
-        pla
-        ldx     #8
-@Loop:
-        jsr     @OneStep
-        dex
-        bne     @Loop
-        tya
-        sta     a:w_run_speed
-        rtl
-@OneStep:
-        asl     z:w_mul_high
-        rol
-        asl     z:w_mul_high
-        rol
+        jsr     @Seed
+        ldx     #1
+        jsr     @Loop
+        bra     @RootLow
+@Seed:
         pha
         tya
         asl
-        tay
-        asl
-        inc
         sta     z:w_mul_b
         pla
+        rts
+  .endif
+@Small:
+        ; For a high word of 0..3 the initial root is 0 or 1.
+        ldx     #0
+        cmp     #1
+        bcc     :+
+        dec
+        ldx     #2
+:       stx     z:w_mul_b
+@RootLow:
+        ldx     a:w_dot
+        stx     z:w_mul_high
+        ldx     #8
+        jsr     @Loop
+        lda     z:w_mul_b
+        lsr
+        sta     a:w_run_speed
+        rtl
+@Loop:
+        ; A holds the remainder, w_mul_b twice the partial root q.
+        ; The next digit is one exactly when 4*remainder+bits > 4*q.
+        .repeat 2
+        asl     z:w_mul_high
+        rol
+        .endrepeat
+        asl     z:w_mul_b
         cmp     z:w_mul_b
         bcc     :+
+        beq     :+
         sbc     z:w_mul_b
-        iny
-:       rts
+        dec
+        inc     z:w_mul_b
+        inc     z:w_mul_b
+:       dex
+        bne     @Loop
+        rts
 .popseg
 .endif
         stz     a:w_run_speed
@@ -309,9 +338,16 @@ WalkRunEdgeSupport:
         ; the shorter edge probe as well as the ordinary corner probe.
         jsl     ShotCornerSupportCertificate
         bcs     :+
+.elseif .defined(PLAYABLE_E1M2_FOOTING_BYTES)
+        lda     #0
+        jsl     E1M2Footing
+        bcs     :+
+.elseif .defined(PLAYABLE_START_FOOTING_BYTES)
+        jsl     StartEdgeSupport
+        bcs     :+
 .endif
         jsr     ShotHull::WalkTrace
-.ifdef PLAYABLE_E1M1_CORNER_SUPPORT
+.if .defined(PLAYABLE_E1M1_CORNER_SUPPORT) .or .defined(PLAYABLE_E1M2_FOOTING_BYTES) .or .defined(PLAYABLE_START_FOOTING_BYTES)
 :
 .endif
         .repeat 3, axis

@@ -163,7 +163,7 @@ LightmapSampleLowerRightSame:
         move    R11, R6
         bra     LightmapSampleLowerReady
         nop
-.if .defined(PLAYABLE_LIGHTMAP_ZERO_T) && (BSP_RENDER_SCALE = 2)
+.if .defined(PLAYABLE_LIGHTMAP_ZERO_T) && ((BSP_RENDER_SCALE = 2) || (BSP_RENDER_SCALE = 3))
 LightmapSampleLowerSame = *
         GSU_ABSOLUTE_GOTO LightmapSampleHorizontalOnly
 .else
@@ -172,7 +172,7 @@ LightmapSampleLowerSame:
         move    R11, R9
 .endif
 LightmapSampleLowerReady:
-.if (.defined(QUAKE_MSU_WORLD_KEEP) || .defined(PLAYABLE_SIGNED_LIGHTMAP_INTERPOLATION)) && (BSP_RENDER_SCALE = 2)
+.if (.defined(QUAKE_MSU_WORLD_KEEP) || .defined(PLAYABLE_SIGNED_LIGHTMAP_INTERPOLATION)) && ((BSP_RENDER_SCALE = 2) || (BSP_RENDER_SCALE = 3))
 .include "quake/MsuLightmapSixBit.sgs"
 .else
         ; Exact rounded difference interpolation. SUB supplies the signed
@@ -258,7 +258,7 @@ LightmapSampleDone:
         nop
         nop
 
-.if .defined(PLAYABLE_LIGHTMAP_ZERO_T) && (BSP_RENDER_SCALE = 2)
+.if .defined(PLAYABLE_LIGHTMAP_ZERO_T) && ((BSP_RENDER_SCALE = 2) || (BSP_RENDER_SCALE = 3))
 .assert .defined(PLAYABLE_SIGNED_LIGHTMAP_INTERPOLATION), error, "Horizontal-only interpolation needs the signed sampler window"
 ; A zero T fraction consumes only the upper row. The shared one-axis
 ; entry installs UL and halves the still-unscaled S fraction in R5.

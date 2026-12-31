@@ -50,7 +50,12 @@ def verified_actor_roster(gameplay, aliases, coverage):
         frames = [actor.get("frame") for actor in roster]
         if any(type(frame) is not int or not 0 <= frame <= 255 for frame in frames):
             raise ValueError("ambient source frame must be an integer byte")
-        if sorted(set(frames)) != sorted(coverage):
+        if weapons := gameplay.get("campaignWeapons"):
+            names = aliases["instrumentation"]["modelNames"]
+            if (len(roster) != 1 or names != [roster[0]["model"], weapons["spikeModel"]]
+                    or list(coverage) != [(0, frames[0]), (1, 0)]):
+                raise ValueError("campaign key and spike differ from their native sprite rows")
+        elif sorted(set(frames)) != sorted(coverage):
             raise ValueError("ambient source frames differ from the complete sprite catalog")
     else:
         if ambient and not gameplay.get("stockKnights"):
@@ -63,6 +68,32 @@ def verified_actor_roster(gameplay, aliases, coverage):
                 expected.extend((index, actor["frame"]) for index, actor in enumerate(ambient, 1))
             if weapons := gameplay.get("campaignWeapons"):
                 expected.append((aliases["instrumentation"]["modelNames"].index(weapons["spikeModel"]), 0))
+            items = [*gameplay.get("stockArmor", ()), *gameplay.get("stockPowerups", ())]
+            if "stockSuperShotgun" in gameplay:
+                items.append(gameplay["stockSuperShotgun"]["pickup"])
+            for index, item in enumerate(items, 1 + len(ambient) + bool(weapons)):
+                if item["spriteRow"] != len(expected) or aliases["instrumentation"]["modelNames"][index] != item["model"]:
+                    raise ValueError("knight map pickup differs from its native sprite row")
+                expected.append((index, item["frame"]))
+            if any(actor["model"] == "progs/ogre.mdl" for actor in roster):
+                from snes_tooling.quake.quake_grunt_assets import CASTLE_SPRITES
+                names = aliases["instrumentation"]["modelNames"]
+                for name, frames in CASTLE_SPRITES:
+                    expected.extend((names.index(name), frame) for frame in frames)
+                if gameplay.get("stockExitMachinery", {}).get("ambushes"):
+                    from snes_tooling.quake.quake_teleport_particles import FRAMES, MODEL, STRIPS
+                    expected.extend((names.index(MODEL), frame) for frame in range(FRAMES * STRIPS))
+                    from snes_tooling.quake import quake_explosion_particles as explosion
+                    count = sum(map(len, explosion.tile_frames()))
+                    expected.extend((names.index(explosion.MODEL), frame) for frame in range(count))
+                    from snes_tooling.quake import quake_combat_particles as impacts
+                    if impacts.MODEL in names:
+                        expected.extend((names.index(impacts.MODEL), frame)
+                                        for frame in range(impacts.FRAMES * len(impacts.STYLES)))
+                    if "progs/flame.mdl" in names:
+                        from snes_tooling.quake.quake_start_torches import CASTLE_FLAMES
+                        for _, name, _, _, count in CASTLE_FLAMES:
+                            expected.extend((names.index(name), frame) for frame in range(count))
             if list(coverage) != expected:
                 raise ValueError("production knight billboard rows disagree with the native pose map")
             roster = [*roster, *ambient]
@@ -173,7 +204,26 @@ def original_location(physical):
     return 0x60 + (physical - 64) // 2, 0x8000 if physical & 1 else 0
 
 
-def restore_pointers(chunks, regions, physical, *, tail_bytes=0):
+def sprite_copies(segments, chunks, rom, msu):
+    """Check resident raster bytes before reversing the production palette."""
+    from snes_tooling.quake.quake_playable_layout import gsu_address
+    copies = {}
+    for name, row in segments.items():
+        if not name.startswith("BSP_SPRITE_COPY_"):
+            continue
+        index, relative, size = row["sourceChunk"], row["sourceOffset"], row["bytes"]
+        bank, address = gsu_address(row["offset"])
+        key = bank, address, size
+        if (row["storage"] != "gsu" or row["gsuBank"] != bank or row["gsuAddress"] != address
+                or key in copies or not 0 < index < len(chunks) or relative < 0
+                or relative + size > HALFBANK or name != f"BSP_SPRITE_COPY_{index}_{relative}"
+                or chunks[index][relative:relative + size] != package_segment(row, rom, msu)):
+            raise ValueError("invalid resident sprite copy")
+        copies[key] = (0x80 + index, relative)
+    return copies
+
+
+def restore_pointers(chunks, regions, physical, *, tail_bytes=0, copies=None):
     """Invert only the same QBA1 pointer fields relocated by the ROM linker."""
     source = b"".join(chunks)
     out = bytearray(source)
@@ -182,6 +232,8 @@ def restore_pointers(chunks, regions, physical, *, tail_bytes=0):
         raise ValueError("invalid production QBA1 header")
 
     def restore(bank, address, *, pixels=0):
+        if pixels and copies:
+            bank, address = copies.get((bank, address, pixels), (bank, address))
         if bank >= 0x80:
             index = bank - 0x80
             if tail_bytes and index == len(regions) and pixels and address + pixels <= tail_bytes:
@@ -257,6 +309,132 @@ def package_segment(segment, rom, msu):
         raise ValueError("unsupported playable segment storage")
     require_identity(payload, segment, "stored " + segment["segment"])
     return payload
+
+
+def traffic_layout(build, module, segments, regions, labels, rom, msu, packing):
+    """Keep fetch costs before canonical recovery strips linked residency tags."""
+    visibility = next((v for v in build.get("visibilityStreams", ()) if v["module"] == module), None)
+    if not visibility or "BSP_WORLD_FACES" not in segments:
+        return None  # Older cartridges lack the gameplay streams.
+    rows = package_segment(dict(visibility, storage="msu", segment="visibility"), rom, msu)
+    stride = visibility["stride"]
+    if stride < 6 or len(rows) != stride * visibility["rows"]:
+        raise ValueError("invalid MSU visibility row layout")
+    costs = [6 + 5 * rows[pos + 5] if visibility.get("sparse") else 4 + visibility["rowBytes"]
+             for pos in range(0, len(rows), stride)]
+    if max(costs) > stride:
+        raise ValueError("MSU visibility payload exceeds its stride")
+
+    def read(name):
+        return package_segment(segments[name], rom, msu) if name in segments else b""
+
+    face = segments["BSP_WORLD_FACES"]
+    descriptors = face.get("affineUvDescriptors", False)
+    mode = face.get("affineUvModeBits", 0)
+    stream_uv = segments.get("BSP_WORLD_TEXCOORD_0", {}).get("storage") == "msu"
+    keys = []
+    for first, count, flat, _, flags in struct.iter_unpack("<HBBBB", read("BSP_WORLD_FACES")):
+        # Affine axes and the packed descriptor (including raw ROM shards)
+        # reconstruct coordinates without any read of the contour archive.
+        local = flags & mode or (descriptors and ((count & 0xE0) or (flat & 0xF0)))
+        keys.append(first + 1 if stream_uv and not local else 0)
+    grids = [0] * len(keys)
+    if segments.get("BSP_WORLD_LIGHTMAP_0", {}).get("storage") == "msu":
+        from snes_tooling.quake.quake_playable_world_lightmap import expand_stream_directory
+        directory = read("BSP_WORLD_LIGHTMAP_DIRECTORY") + read("BSP_WORLD_LIGHTMAP_DIRECTORY_TAIL")
+        directory = expand_stream_directory(directory, len(keys))
+        # $FF is missing. High-bit records select local samples or switches.
+        grids = [w * h if bank < 128 else 0
+                 for bank, _, w, h, _, _ in struct.iter_unpack("<BHBBbb", directory)]
+        if len(grids) != len(keys):
+            raise ValueError("MSU traffic and face directory lengths differ")
+    def sound_offset(label):
+        from snes_tooling.quake.quake_playable_layout import gsu_offset
+        addr = labels[label]
+        return addr - 0xC00000 if addr >= 0xC00000 else gsu_offset((addr >> 16) & 127, addr & 65535)
+
+    effects = []
+    if b"IndustrialForeground" in labels:
+        # IndustrialSound.s stores the count in three-byte SPC packets.
+        offset = sound_offset(b"IndustrialForeground")
+        effects = [3 * struct.unpack_from("<H", rom, offset + 4 * i + 2)[0] for i in range(16)]
+        if b"IndustrialAuxCues" in labels:
+            offset = sound_offset(b"IndustrialAuxCues")
+            effects.extend(struct.unpack_from("<H", rom, offset + 8 * i + 6)[0] for i in range(3))
+    planes = (packing.get("face_pvs", {}).get("liquid_boundary_union") or {}).get("cameraPlanes", [])
+    traffic = dict(visibilityBytes=costs, contactPlanes=planes, coordinateKeys=keys, lightmapBytes=grids,
+                   spriteRomBytes=[r["bytes"] if r["storage"] == "gsu" else 0 for r in regions],
+                   effectBytes=effects)
+    offsets = sorted(r["sourceChunk"] * HALFBANK + r["sourceOffset"]
+                     for k, r in segments.items() if k.startswith("BSP_SPRITE_COPY_"))
+    if offsets:
+        traffic["spriteRomOffsets"] = offsets
+    return traffic
+
+
+def recover_castle_sprites(report, gameplay, aliases, labels, segments, rom, msu, palette_inverse):
+    """Check all three ROM lookups before exporting the production sprite data."""
+    from snes_tooling.quake.quake_castle_sprites import (
+        ALIGNMENT, FIRST_EXTRA, RECORD, VIEWS, frame_groups, raster_sizes,
+    )
+    from snes_tooling.quake.quake_grunt_assets import castle_frame_rows
+    from snes_tooling.quake.quake_playable_layout import gsu_offset
+    from snes_tooling.quake.quake_playable_sprite_stream import cache_bytes
+    from snes_tooling.quake.quake_weapon_obj import permute_alias_pixels
+
+    directory = package_segment(report["directory"], rom, msu)
+    pixels = package_segment(report["pixels"], rom, msu)
+    first = report["firstBank"]
+    if first != aliases["format"]["chunkCount"] + 1:
+        raise ValueError("castle pose banks overlap the original sprites or their split tail")
+    placement = report["pixels"]["offset"]
+    table = labels[b"SpriteStreamBankTable"]
+    offset = gsu_offset((table >> 16) & 127, table & 65535) + 4 * first
+    for chunk in range(0, len(pixels), HALFBANK):
+        if struct.unpack_from("<I", rom, offset)[0] != 64 + 2 * (placement + chunk):
+            raise ValueError("castle pose seek differs from its stored sprite bank")
+        offset += 4
+
+    constants = {}
+    frames = bytearray(castle_frame_rows(constants))
+    offsets = [0, *(constants[f"QC_{name}_FRAME_OFFSET"] for name in ("SOLDIER", "OGRE", "FIEND", "SCRAG"))]
+    bases = {}
+    views = []
+    for (model, group), start in zip(frame_groups(), offsets, strict=True):
+        bases[model] = len(views) // VIEWS
+        model_id = aliases["instrumentation"]["modelNames"].index(model)
+        for index, frame in enumerate(group):
+            frames[start + frame] = FIRST_EXTRA + index
+            views.extend((model_id, frame, view) for view in range(VIEWS))
+    paths = segments["BSP_QUAKEC_MOVER_PATHS"]
+    start = labels[b"GruntFrameRows"] - paths["linkerAddress"]
+    rows = package_segment(paths, rom, msu)[start:start + len(frames)]
+    if start < 0 or rows != frames or sha256(rows).hexdigest() != report["frameMapSha256"]:
+        raise ValueError("castle pose selectors differ from the stock attack, pain or death sequences")
+    actors = bytes(bases[actor["model"]] for actor in gameplay["stockGrunts"])
+    if report["actors"] != len(actors) or directory[:len(actors)] != actors:
+        raise ValueError("castle pose directory differs from the native roster")
+    sizes = raster_sizes(aliases["rasterDensity"]["mdlWorldUnitsPerTexel"])
+    if directory[len(actors):len(actors) + len(sizes)] != sizes:
+        raise ValueError("castle pose density lookup changed")
+    directory = directory[len(actors) + len(sizes):]
+    if len(directory) != len(views) * RECORD.size:
+        raise ValueError("castle pose directory has missing or extra views")
+
+    records = bytearray()
+    limit = cache_bytes(report["module"])
+    for key, row in zip(views, RECORD.iter_unpack(directory), strict=True):
+        pointer, w, h, left, top = row
+        width, height = sizes[w], sizes[h]
+        offset = pointer * ALIGNMENT - first * HALFBANK
+        within = offset % HALFBANK
+        size = width * height
+        if not (0 < size <= limit and within + size <= HALFBANK and 0 <= offset <= len(pixels) - size):
+            raise ValueError("castle pose exceeds its sprite bank or selected-sprite cache")
+        records.extend(struct.pack("<IBBBBBBBbb", offset, *key, width, height, w, h, left, top))
+    if palette_inverse is not None:
+        pixels = permute_alias_pixels(pixels, [(0, len(pixels))], palette_inverse)
+    return {"QuakeBSPCastlePoses.bin": bytes(records), "QuakeBSPCastlePixels.bin": pixels}
 
 
 def weapon_palette_inverse(rom, entry):
@@ -424,7 +602,8 @@ def recover(package, output, input_closure=None, *, requested_maps=None):
                 raise ValueError("START ambient sprite control bank must be resident")
             chunks = [payload.ljust(HALFBANK, b"\xff") for payload in chunks]
         restored = restore_pointers(
-            chunks, regions, aliases["format"]["storagePhysicalHalfbanks"], tail_bytes=len(tail)
+            chunks, regions, aliases["format"]["storagePhysicalHalfbanks"], tail_bytes=len(tail),
+            copies=sprite_copies(segments, chunks, rom, msu),
         )
         if palette_inverse is not None:
             from snes_tooling.quake.quake_weapon_obj import alias_pixel_ranges, permute_alias_pixels
@@ -465,13 +644,23 @@ def recover(package, output, input_closure=None, *, requested_maps=None):
             or b"QuakeBSPTexturePaletteEnd" not in labels
         ):
             raise ValueError("module CPU symbols omit the production texture palette")
+        castle = [entry for entry in build.get("castlePoses", []) if entry["module"] == module]
+        if castle:
+            if len(castle) != 1 or name != "e1m2":
+                raise ValueError("castle pose data must bind exactly one E1M2 module")
+            poses = recover_castle_sprites(castle[0], gameplay, aliases, labels, segments, rom, msu, palette_inverse)
+            for filename, payload in poses.items():
+                outputs[f"{name}/{filename}"] = payload
         address = labels[b"QuakeBSPTexturePalette"]
         if labels[b"QuakeBSPTexturePaletteEnd"] - address != 512:
             raise ValueError("production palette symbol extent is not 512 bytes")
         containers = [
             row
             for row in segments.values()
-            if row["linkerAddress"] <= address
+            # Streamed segments may share linker addresses with resident data.
+            # Only an explicitly named palette can be recovered from MSU.
+            if (row.get("storage") != "msu" or row["segment"] == "BSP_CPU_MAP_PALETTE")
+            and row["linkerAddress"] <= address
             and address + 512 <= row["linkerAddress"] + row["bytes"]
         ]
         if len(containers) != 1:
@@ -537,6 +726,8 @@ def recover(package, output, input_closure=None, *, requested_maps=None):
         ]
         if aliases.get("mode") == "animated-level-ambient":
             single_view.extend(family["model"] for family in aliases["frameFamilies"] if family["views"] == 1)
+        elif name == "e1m2":
+            single_view.extend(m for m in model_names if m in ("progs/flame.mdl", "progs/flame2.mdl"))
         for key, views in coverage.items():
             model = model_names[key[0]] if len(model_names) > 1 else model_names[0]
             direct = model in single_view
@@ -545,9 +736,12 @@ def recover(package, output, input_closure=None, *, requested_maps=None):
         roster = verified_actor_roster(gameplay, aliases, coverage)
         if any(actor["model"] not in model_names for actor in roster):
             raise ValueError("production actor model is absent from alias metadata")
+        traffic = traffic_layout(build, module, segments, regions, labels, rom, msu,
+                                 world_metadata.get("world", {}).get("packing", {}))
         maps.append(
             dict(
                 map=name,
+                **({"msuTraffic": traffic} if traffic else {}),
                 referenceData=name,
                 mode=aliases["mode"],
                 rows=header[3],

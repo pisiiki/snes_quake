@@ -2,6 +2,13 @@
 .include "libSFX.i"
 .include "SNES_FX3.i"
 .include "MemoryMap.i"
+; Standalone map probes retain full telemetry. The playable builder selects
+; the profile for both scales before assembling each map.
+.ifndef RENDERER_TELEMETRY
+RENDERER_TELEMETRY = 1
+.endif
+.export RENDERER_TELEMETRY
+
 .pushseg
 .zeropage
 SFX_joy1cont:       .res 2
@@ -19,11 +26,12 @@ SFX_joy1trig:       .res 2
 .export MSU_WORLD_KEEP_MASK, MSU_WORLD_KEEP_READY, MSU_WORLD_KEEP_COUNT, MSU_WORLD_KEEP_ORDINAL
 .endif
 .include "quake/SoundJoin.i"
-.include "quake/CameraCollision.i"
 .include "quake/GameplayInput.i"
-.if .defined(PLAYABLE_E1M1_TRACE_LAYOUT) && .defined(PLAYABLE_MAP_ID) && .defined(QC_QUEUED_INPUT)
-  .if .defined(PLAYABLE_LARGE_DISTANCE_CACHE) || .defined(PLAYABLE_FAST_WALK_PPU_MUL)
+.if .defined(PLAYABLE_MAP_ID) && .defined(QC_QUEUED_INPUT)
+  .if .defined(PLAYABLE_E1M1_TRACE_LAYOUT) || (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID)
+    .if .defined(PLAYABLE_LARGE_DISTANCE_CACHE) || .defined(PLAYABLE_FAST_WALK_PPU_MUL)
 PLAYABLE_E1M1_M7_LATCH_RESTORE = 1
+    .endif
   .endif
 .endif
 .if .defined(PLAYABLE_WEAPON_OBJ) && .defined(QC_QUEUED_INPUT) && .defined(QC_E1M2_GROUP_COUNT) && (!.defined(QC_E1M3_GOLD_KEY))
@@ -73,7 +81,7 @@ GSU_BOOT_PARAMETERS = GSU_DATA_BASE + GSU_BOOT_PARAMETERS_OFFSET
 VRAM_TILES_A        = $0000
 VRAM_TILES_B        = $8000
 VRAM_TILEMAP        = $F800
-VRAM_FLY3_TILEMAP   = VRAM_TILEMAP
+VRAM_X3_TILEMAP   = VRAM_TILEMAP
 VRAM_TEXTURE_TILES_A = $0000
 VRAM_TEXTURE_TILES_B = $4000
 VRAM_TEXTURE_TILEMAP = $F000
@@ -101,7 +109,7 @@ BSP_STAGING_FLAT_LIMIT = 49
 BSP_STAGING_TEXTURE_LIMIT = 132
 BSP_WORLD_ROM_BANK_BYTES = $8000
 BSP_BRUSH_ROWSTATE_CPU_ADDRESS = (BSP_BRUSH_ROWSTATE_BANK + $80) * $10000 + BSP_BRUSH_ROWSTATE_ADDRESS
-BSP_BRUSH_FLYSTATE_CPU_ADDRESS = (BSP_BRUSH_FLYSTATE_BANK + $80) * $10000 + BSP_BRUSH_FLYSTATE_ADDRESS
+BSP_BRUSH_COMPLETE_STATE_CPU_ADDRESS = (BSP_BRUSH_COMPLETE_STATE_BANK + $80) * $10000 + BSP_BRUSH_COMPLETE_STATE_ADDRESS
 .assert __GSUCODE_SIZE__ <= GSU_CODE_CAPACITY, lderror, "GSU BSP code exceeds bank-$70 partition"
 .assert .loword(__GSUCODE_RUN__) = GSU_CODE_OFFSET, lderror, "GSU BSP code address disagrees with MemoryMap.i"
 .assert __GSU_T4_PROJECTION_CODE_SIZE__ <= GSU_T4_PROJECTION_CODE_CAPACITY, lderror, "Technique-4 projector exceeds its resident cache prefix"
@@ -152,13 +160,17 @@ BSP_BRUSH_FLYSTATE_CPU_ADDRESS = (BSP_BRUSH_FLYSTATE_BANK + $80) * $10000 + BSP_
 .assert __GSU_BRUSH_CODE_SIZE__ <= GSU_BRUSH_CODE_CAPACITY, lderror, "Dynamic-brush GSU overlay exceeds bank-$70 partition"
 .assert .loword(__GSU_BRUSH_CODE_RUN__) = GSU_BRUSH_CODE_OFFSET, lderror, "Dynamic-brush GSU overlay address disagrees with MemoryMap.i"
 .assert __GSU_BRUSH_CODE_LOAD__ = BSP_ROM_LOAD_GSU_BRUSH_CODE, lderror, "Dynamic-brush GSU overlay moved out of ROM123"
-.assert __GSU_BRUSH_CODE_RUN__ + __GSU_BRUSH_CODE_SIZE__ <= __GSU_ALIAS_FLY_CODE_RUN__, lderror, "Dynamic-brush overlay overlaps deferred fly alias code"
-.assert __GSU_ALIAS_FLY_CODE_SIZE__ <= GSU_ALIAS_FLY_CODE_CAPACITY, lderror, "Fly alias GSU overlay exceeds the brush-code tail"
-.assert .loword(__GSU_ALIAS_FLY_CODE_RUN__) = GSU_ALIAS_FLY_CODE_OFFSET, lderror, "Fly alias GSU overlay moved away from the brush-code tail"
-.ifndef BSP_ROM_LOAD_BANK_GSU_ALIAS_FLY_CODE
-BSP_ROM_LOAD_BANK_GSU_ALIAS_FLY_CODE = $FD
+.assert __GSU_BRUSH_CODE_RUN__ + __GSU_BRUSH_CODE_SIZE__ <= __GSU_ALIAS_VISIBILITY_CODE_RUN__, lderror, "Dynamic-brush overlay overlaps deferred live alias code"
+.ifdef PLAYABLE_MAP_ID
+.import __F3_GSU_BRUSH_CODE_RUN__, __F3_GSU_BRUSH_CODE_SIZE__, __F3_GSU_ALIAS_VISIBILITY_CODE_RUN__
+.assert __F3_GSU_BRUSH_CODE_RUN__ + __F3_GSU_BRUSH_CODE_SIZE__ <= __F3_GSU_ALIAS_VISIBILITY_CODE_RUN__, lderror, "X3 dynamic-brush overlay overlaps deferred live alias code"
 .endif
-.assert ^__GSU_ALIAS_FLY_CODE_LOAD__ = BSP_ROM_LOAD_BANK_GSU_ALIAS_FLY_CODE, lderror, "Fly alias GSU overlay moved out of ROM123"
+.assert __GSU_ALIAS_VISIBILITY_CODE_SIZE__ <= GSU_ALIAS_VISIBILITY_CODE_CAPACITY, lderror, "Live alias GSU overlay exceeds the brush-code tail"
+.assert .loword(__GSU_ALIAS_VISIBILITY_CODE_RUN__) = GSU_ALIAS_VISIBILITY_CODE_OFFSET, lderror, "Live alias GSU overlay moved away from the brush-code tail"
+.ifndef BSP_ROM_LOAD_BANK_GSU_ALIAS_VISIBILITY_CODE
+BSP_ROM_LOAD_BANK_GSU_ALIAS_VISIBILITY_CODE = $FD
+.endif
+.assert ^__GSU_ALIAS_VISIBILITY_CODE_LOAD__ = BSP_ROM_LOAD_BANK_GSU_ALIAS_VISIBILITY_CODE, lderror, "Live alias GSU overlay moved out of ROM123"
 .assert __GSU_TEXTURE_TAIL_CODE_SIZE__ <= GSU_TEXTURE_TAIL_CODE_CAPACITY, lderror, "Texture-tail GSU helper exceeds hidden scanlines"
 .assert .loword(__GSU_TEXTURE_TAIL_CODE_RUN__) = GSU_TEXTURE_TAIL_CODE_OFFSET, lderror, "Texture-tail GSU helper address disagrees with MemoryMap.i"
 .ifndef BSP_ROM_LOAD_BANK_GSU_TEXTURE_TAIL_CODE
@@ -175,12 +187,20 @@ F3_PLAYABLE_PAIRED_WORLD_CODE = 1
 .assert __F3_GSU_PAIRED_WORLD_CODE_SIZE__ <= $0400, lderror, "X3 paired world code exceeds its run area"
   .endif
 .endif
+.if .defined(PLAYABLE_RESIDENT_WORLD_X3) && .defined(PLAYABLE_MAP_ID)
+F3_PLAYABLE_RESIDENT_WORLD = 1
+F3_PLAYABLE_RESIDENT_WORLD_X3 = 1
+.if .defined(PLAYABLE_RESIDENT_WORLD_SNAPSHOT)
+F3_PLAYABLE_RESIDENT_WORLD_SNAPSHOT = 1
+.endif
+F3_FinishResidentWorldCommand = FinishResidentWorldCommand
+.endif
 .assert __GSU_TURBULENCE_HOT_CODE_SIZE__ <= GSU_TURBULENCE_HOT_CODE_CAPACITY, lderror, "Turbulence sampler exceeds the reciprocal-mirror tail"
 .assert .loword(__GSU_TURBULENCE_HOT_CODE_RUN__) = GSU_TURBULENCE_HOT_CODE_OFFSET, lderror, "Turbulence sampler address disagrees with MemoryMap.i"
 .assert ^__GSU_TURBULENCE_HOT_CODE_LOAD__ = BSP_ROM_LOAD_BANK_GSU_TURBULENCE_HOT_CODE, lderror, "Turbulence sampler moved out of ROM2"
 .assert ^__GSU_LIGHTMAP_UNPACK_ROM_CODE_LOAD__ = $80+BSP_LIGHTMAP_UNPACK_ROM_BANK, lderror, "Six-bit lightmap unpacker moved out of ROM36"
 .ifdef PLAYABLE_RESIDENT_NIBBLE_LIGHTMAPS
-.assert __GSU_LIGHTMAP_UNPACK_ROM_CODE_SIZE__ <= 640, lderror, "Packed lightmap code exceeds its ROM allocation"
+.assert __GSU_LIGHTMAP_UNPACK_ROM_CODE_SIZE__ <= 784, lderror, "Packed lightmap code exceeds its ROM allocation"
 .else
 .assert __GSU_LIGHTMAP_UNPACK_ROM_CODE_SIZE__ <= 512, lderror, "Six-bit lightmap unpacker exceeds one GSU cache window"
 .endif
@@ -216,9 +236,9 @@ BSP_PHYSICAL_FACE_OWNER_BYTES = BSP_WORLD_FACE_COUNT * BSP_WORLD_FACE_OWNER_RECO
 .assert BSP_WORLD_TEXTURE_COORD_3_BYTES <= BSP_WORLD_ROM_BANK_BYTES, error, "Level UV bank 3 overflow"
 .assert BSP_WORLD_FACE_TEXTURE_ID_BYTES = BSP_WORLD_FACE_COUNT, error, "Face texture IDs lost world-face identity"
 .assert BSP_WORLD_TEXTURE_DIRECTORY_BYTES = BSP_WORLD_TEXTURE_COUNT * BSP_WORLD_TEXTURE_DIRECTORY_RECORD_BYTES, error, "Exact texture directory count disagrees"
-.assert BSP_WORLD_TEXTURE_PIXEL_CHUNK_COUNT = 12 + .defined(BSP_WORLD_SLIPGATE_FRAME_0), error, "Fly texture bank layout changed"
+.assert BSP_WORLD_TEXTURE_PIXEL_CHUNK_COUNT = 12 + .defined(BSP_WORLD_SLIPGATE_FRAME_0), error, "Live texture bank layout changed"
 .assert BSP_WORLD_LIGHTMAP_DIRECTORY_BYTES = BSP_WORLD_FACE_COUNT * BSP_WORLD_LIGHTMAP_DIRECTORY_RECORD_BYTES, error, "Lightmap directory lost world-face identity"
-.assert BSP_WORLD_LIGHTMAP_DIRECTORY_BYTES <= 2*BSP_WORLD_ROM_BANK_BYTES, error, "Fly lightmap directory exceeds one GSU bank"
+.assert BSP_WORLD_LIGHTMAP_DIRECTORY_BYTES <= 2*BSP_WORLD_ROM_BANK_BYTES, error, "Live lightmap directory exceeds one GSU bank"
 .assert BSP_WORLD_LIGHTMAP_CHUNK_COUNT <= 5, error, "World lightmaps exceed their ROM bank reservation"
 .assert BSP_WORLD_PLANE_COUNT * BSP_WORLD_PLANE_RECORD_BYTES <= BSP_WORLD_ROM_BANK_BYTES, error, "Full-map planes exceed one ROM bank"
 .assert BSP_WORLD_LEAF_COUNT * BSP_WORLD_LEAF_RECORD_BYTES <= BSP_WORLD_ROM_BANK_BYTES, error, "Full-map leaves exceed one ROM bank"
@@ -230,22 +250,22 @@ BSP_PHYSICAL_FACE_OWNER_BYTES = BSP_WORLD_FACE_COUNT * BSP_WORLD_FACE_OWNER_RECO
 .assert BSP_WORLD_PVS_GUARD_RECORD_COUNT > 0, error, "Full-map face-PVS guard table must not be empty"
 .assert BSP_WORLD_PVS_GUARD_BYTES = BSP_WORLD_PVS_GUARD_RECORD_COUNT * BSP_WORLD_PVS_GUARD_RECORD_BYTES, error, "Full-map face-PVS guard records disagree"
 .assert BSP_WORLD_PVS_DIRECTORY_BYTES + BSP_WORLD_PVS_GUARD_BYTES <= BSP_WORLD_ROM_BANK_BYTES, error, "Full-map face-PVS directory and guards exceed one ROM bank"
-.assert BSP_WORLD_PVS_CHUNK_COUNT <= 5, error, "Fly face-PVS data exceeds its ROM reservation"
-.assert BSP_COLLISION_MIN_X = BSP_WORLD_COORD_MIN_X, error, "Fly collision X minimum disagrees with the camera clamp"
-.assert BSP_COLLISION_MIN_Y = BSP_WORLD_COORD_MIN_Y, error, "Fly collision Y minimum disagrees with the camera clamp"
-.assert BSP_COLLISION_MIN_Z = BSP_WORLD_COORD_MIN_Z, error, "Fly collision Z minimum disagrees with the camera clamp"
-.assert BSP_COLLISION_MAX_X = BSP_WORLD_COORD_MAX_X, error, "Fly collision X maximum disagrees with the camera clamp"
-.assert BSP_COLLISION_MAX_Y = BSP_WORLD_COORD_MAX_Y, error, "Fly collision Y maximum disagrees with the camera clamp"
-.assert BSP_COLLISION_MAX_Z = BSP_WORLD_COORD_MAX_Z, error, "Fly collision Z maximum disagrees with the camera clamp"
-.assert BSP_COLLISION_COLUMN_ID_BITS >= 1 .and BSP_COLLISION_COLUMN_ID_BITS <= 10, error, "Fly collision column IDs escape the packed runtime width"
-.assert BSP_COLLISION_MAP_BYTES = (BSP_COLLISION_COLUMN_COUNT * BSP_COLLISION_COLUMN_ID_BITS + 7) / 8, error, "Fly collision map lost an XY column"
-.assert BSP_COLLISION_DICTIONARY_BYTES = (BSP_COLLISION_DICTIONARY_COUNT * BSP_COLLISION_Z_COUNT + 7) / 8, error, "Fly collision dictionary size disagrees"
-.assert BSP_COLLISION_DICTIONARY_OFFSET = BSP_COLLISION_MAP_BYTES, error, "Fly collision dictionary no longer follows its map"
-.assert BSP_COLLISION_PAYLOAD_BYTES = BSP_COLLISION_MAP_BYTES + BSP_COLLISION_DICTIONARY_BYTES, error, "Fly collision payload size disagrees"
-.assert BSP_COLLISION_PACKED_CHUNK_COUNT >= 1 .and BSP_COLLISION_PACKED_CHUNK_COUNT <= 2, error, "Fly collision payload exceeds its ROM reservation"
-.assert BSP_COLLISION_PACKED_0_BYTES <= BSP_WORLD_ROM_BANK_BYTES, error, "Fly collision payload head exceeds one halfbank"
-.assert BSP_COLLISION_PACKED_1_BYTES <= BSP_WORLD_ROM_BANK_BYTES, error, "Fly collision payload tail exceeds one halfbank"
-.assert BSP_COLLISION_PAYLOAD_BYTES <= $10000, error, "Fly collision payload exceeds one WRAM bank"
+.assert BSP_WORLD_PVS_CHUNK_COUNT <= 5, error, "Live face-PVS data exceeds its ROM reservation"
+.assert BSP_COLLISION_MIN_X = BSP_WORLD_COORD_MIN_X, error, "Live collision X minimum disagrees with the world bounds"
+.assert BSP_COLLISION_MIN_Y = BSP_WORLD_COORD_MIN_Y, error, "Live collision Y minimum disagrees with the world bounds"
+.assert BSP_COLLISION_MIN_Z = BSP_WORLD_COORD_MIN_Z, error, "Live collision Z minimum disagrees with the world bounds"
+.assert BSP_COLLISION_MAX_X = BSP_WORLD_COORD_MAX_X, error, "Live collision X maximum disagrees with the world bounds"
+.assert BSP_COLLISION_MAX_Y = BSP_WORLD_COORD_MAX_Y, error, "Live collision Y maximum disagrees with the world bounds"
+.assert BSP_COLLISION_MAX_Z = BSP_WORLD_COORD_MAX_Z, error, "Live collision Z maximum disagrees with the world bounds"
+.assert BSP_COLLISION_COLUMN_ID_BITS >= 1 .and BSP_COLLISION_COLUMN_ID_BITS <= 10, error, "Live collision column IDs escape the packed runtime width"
+.assert BSP_COLLISION_MAP_BYTES = (BSP_COLLISION_COLUMN_COUNT * BSP_COLLISION_COLUMN_ID_BITS + 7) / 8, error, "Live collision map lost an XY column"
+.assert BSP_COLLISION_DICTIONARY_BYTES = (BSP_COLLISION_DICTIONARY_COUNT * BSP_COLLISION_Z_COUNT + 7) / 8, error, "Live collision dictionary size disagrees"
+.assert BSP_COLLISION_DICTIONARY_OFFSET = BSP_COLLISION_MAP_BYTES, error, "Live collision dictionary no longer follows its map"
+.assert BSP_COLLISION_PAYLOAD_BYTES = BSP_COLLISION_MAP_BYTES + BSP_COLLISION_DICTIONARY_BYTES, error, "Live collision payload size disagrees"
+.assert BSP_COLLISION_PACKED_CHUNK_COUNT >= 1 .and BSP_COLLISION_PACKED_CHUNK_COUNT <= 2, error, "Live collision payload exceeds its ROM reservation"
+.assert BSP_COLLISION_PACKED_0_BYTES <= BSP_WORLD_ROM_BANK_BYTES, error, "Live collision payload head exceeds one halfbank"
+.assert BSP_COLLISION_PACKED_1_BYTES <= BSP_WORLD_ROM_BANK_BYTES, error, "Live collision payload tail exceeds one halfbank"
+.assert BSP_COLLISION_PAYLOAD_BYTES <= $10000, error, "Live collision payload exceeds one WRAM bank"
 ; ROM3 holds configured-demo timing. Full world data starts at ROM4, and every
 ; linker segment is bounded to one 32 KiB LoROM window.
 .assert __BSP_DEMO_TIMING_LOAD__ = BSP_ROM_LOAD_BSP_DEMO_TIMING, lderror, "configured demo timing moved out of ROM3"
@@ -271,7 +291,9 @@ BSP_PHYSICAL_FACE_OWNER_BYTES = BSP_WORLD_FACE_COUNT * BSP_WORLD_FACE_OWNER_RECO
 .assert __BSP_WORLD_PVS_3_LOAD__ = BSP_ROM_LOAD_BSP_WORLD_PVS_3, lderror, "Full-map face-PVS chunk 3 moved out of ROM19"
 .assert __BSP_WORLD_FACE_OWNERS_LOAD__ = BSP_ROM_LOAD_BSP_WORLD_FACE_OWNERS, lderror, "World face owners moved"
 .assert __BSP_WORLD_NODE_PARENTS_LOAD__ = BSP_ROM_LOAD_BSP_WORLD_NODE_PARENTS, lderror, "Full-map node parents moved out of ROM21"
+.ifndef PLAYABLE_MAP_ID
 .assert __BSP_WORLD_SHADING_LOAD__ = BSP_ROM_LOAD_BSP_WORLD_SHADING, lderror, "Full-map shading moved out of ROM22"
+.endif
 .assert __BSP_WORLD_TEXCOORD_0_LOAD__ = BSP_ROM_LOAD_BSP_WORLD_TEXCOORD_0, lderror, "Texture coordinates moved out of ROM23"
 .assert __BSP_WORLD_TEXCOORD_1_LOAD__ = BSP_ROM_LOAD_BSP_WORLD_TEXCOORD_1, lderror, "Texture coordinates moved out of ROM24"
 .assert __BSP_WORLD_TEXTURE_AUX_LOAD__ = BSP_ROM_LOAD_BSP_WORLD_TEXTURE_AUX, lderror, "Texture auxiliary data moved out of ROM25"
@@ -282,7 +304,7 @@ BSP_PHYSICAL_FACE_OWNER_BYTES = BSP_WORLD_FACE_COUNT * BSP_WORLD_FACE_OWNER_RECO
 .assert __BSP_WORLD_TEXTURE_3_LOAD__ = BSP_ROM_LOAD_BSP_WORLD_TEXTURE_3, lderror, "Exact texture bank 3 moved"
 .assert __BSP_WORLD_TEXTURE_4_LOAD__ = BSP_ROM_LOAD_BSP_WORLD_TEXTURE_4, lderror, "Exact texture bank 4 moved"
 .assert __BSP_WORLD_TEXTURE_5_LOAD__ = BSP_ROM_LOAD_BSP_WORLD_TEXTURE_5, lderror, "Exact texture bank 5 moved"
-.assert __BSP_WORLD_LIGHTMAP_DIRECTORY_LOAD__ = BSP_ROM_LOAD_BSP_WORLD_LIGHTMAP_DIRECTORY, lderror, "Fly lightmap directory moved"
+.assert __BSP_WORLD_LIGHTMAP_DIRECTORY_LOAD__ = BSP_ROM_LOAD_BSP_WORLD_LIGHTMAP_DIRECTORY, lderror, "Live lightmap directory moved"
 .assert __BSP_WORLD_LIGHTMAP_0_LOAD__ = BSP_ROM_LOAD_BSP_WORLD_LIGHTMAP_0, lderror, "Lightmap bank 0 moved"
 .assert __BSP_WORLD_LIGHTMAP_1_LOAD__ = BSP_ROM_LOAD_BSP_WORLD_LIGHTMAP_1, lderror, "Lightmap bank 1 moved"
 .assert __BSP_WORLD_LIGHTMAP_2_LOAD__ = BSP_ROM_LOAD_BSP_WORLD_LIGHTMAP_2, lderror, "Lightmap bank 2 moved"
@@ -299,8 +321,8 @@ BSP_PHYSICAL_FACE_OWNER_BYTES = BSP_WORLD_FACE_COUNT * BSP_WORLD_FACE_OWNER_RECO
 .assert __BSP_DIVIDE_Q12_RECIPROCAL_3_LOAD__ = $800000 + (GSU_DIVIDE_Q12_RECIPROCAL_FIRST_ROM_BANK+3)*$10000 + GSU_DIVIDE_Q12_RECIPROCAL_ROM_ADDRESS, lderror, "Q12 reciprocal bank 3 moved"
 .endif
 .ifndef PLAYABLE_MAP_ID
-.assert __BSP_COLLISION_PACKED_0_LOAD__ = BSP_ROM_LOAD_BSP_COLLISION_PACKED_0, lderror, "Fly collision payload chunk 0 moved"
-.assert __BSP_COLLISION_PACKED_1_LOAD__ = BSP_ROM_LOAD_BSP_COLLISION_PACKED_1, lderror, "Fly collision payload chunk 1 moved"
+.assert __BSP_COLLISION_PACKED_0_LOAD__ = BSP_ROM_LOAD_BSP_COLLISION_PACKED_0, lderror, "Live collision payload chunk 0 moved"
+.assert __BSP_COLLISION_PACKED_1_LOAD__ = BSP_ROM_LOAD_BSP_COLLISION_PACKED_1, lderror, "Live collision payload chunk 1 moved"
 .endif
 .assert __BSP_WORLD_VERTICES_SIZE__ <= BSP_WORLD_ROM_BANK_BYTES, lderror, "Full-map vertex segment exceeds its ROM bank"
 .assert __BSP_WORLD_INDICES_0_SIZE__ <= BSP_WORLD_ROM_BANK_BYTES, lderror, "Full-map index head exceeds its ROM bank"
@@ -331,19 +353,21 @@ BSP_PHYSICAL_FACE_OWNER_BYTES = BSP_WORLD_FACE_COUNT * BSP_WORLD_FACE_OWNER_RECO
 .assert __BSP_DEMO_TIMING_SIZE__ + __BSP_LIGHTMAP_COLORMAPS_SIZE__ <= BSP_WORLD_ROM_BANK_BYTES, lderror, "Demo timing and lightmap colormaps exceed ROM3"
 .assert __BSP_DEMO_TIMING_SIZE__ <= BSP_WORLD_ROM_BANK_BYTES, lderror, "configured demo timing exceeds its ROM bank"
 .ifndef PLAYABLE_MAP_ID
-.assert __BSP_COLLISION_PACKED_0_SIZE__ = BSP_COLLISION_PACKED_0_BYTES, lderror, "Fly collision payload chunk 0 has the wrong size"
-.assert __BSP_COLLISION_PACKED_1_SIZE__ = BSP_COLLISION_PACKED_1_BYTES, lderror, "Fly collision payload chunk 1 has the wrong size"
+.assert __BSP_COLLISION_PACKED_0_SIZE__ = BSP_COLLISION_PACKED_0_BYTES, lderror, "Live collision payload chunk 0 has the wrong size"
+.assert __BSP_COLLISION_PACKED_1_SIZE__ = BSP_COLLISION_PACKED_1_BYTES, lderror, "Live collision payload chunk 1 has the wrong size"
 .endif
 .assert __BSP_WORLD_FACE_OWNERS_SIZE__ = BSP_PHYSICAL_FACE_OWNER_BYTES, lderror, "Full-map face-owner segment has the wrong size"
 .assert __BSP_WORLD_NODE_PARENTS_SIZE__ = BSP_WORLD_NODE_COUNT * BSP_WORLD_NODE_PARENT_RECORD_BYTES, lderror, "Full-map node-parent segment has the wrong size"
+.ifndef PLAYABLE_MAP_ID
 .assert __BSP_WORLD_SHADING_SIZE__ = BSP_WORLD_SHADING_BYTES, lderror, "Full-map shading segment has the wrong size"
+.endif
 .assert __BSP_WORLD_TEXCOORD_0_SIZE__ = BSP_WORLD_TEXTURE_COORD_0_BYTES, lderror, "Texture-coordinate bank 0 has the wrong size"
 .assert __BSP_WORLD_TEXCOORD_1_SIZE__ = BSP_WORLD_TEXTURE_COORD_1_BYTES, lderror, "Texture-coordinate bank 1 has the wrong size"
 .if BSP_WORLD_LIGHTMAP_DIRECTORY_BYTES <= BSP_WORLD_ROM_BANK_BYTES
 .assert __BSP_WORLD_LIGHTMAP_DIRECTORY_SIZE__ = BSP_WORLD_LIGHTMAP_DIRECTORY_BYTES, lderror, "Lightmap directory segment has the wrong size"
 .else
-.assert __BSP_WORLD_LIGHTMAP_DIRECTORY_SIZE__ + __BSP_WORLD_LIGHTMAP_DIRECTORY_TAIL_SIZE__ = BSP_WORLD_LIGHTMAP_DIRECTORY_BYTES, lderror, "Fly lightmap directory size disagrees"
-.assert __BSP_WORLD_LIGHTMAP_DIRECTORY_TAIL_LOAD__ = BSP_ROM_LOAD_BSP_WORLD_LIGHTMAP_DIRECTORY_TAIL, lderror, "Fly lightmap directory tail moved"
+.assert __BSP_WORLD_LIGHTMAP_DIRECTORY_SIZE__ + __BSP_WORLD_LIGHTMAP_DIRECTORY_TAIL_SIZE__ = BSP_WORLD_LIGHTMAP_DIRECTORY_BYTES, lderror, "Live lightmap directory size disagrees"
+.assert __BSP_WORLD_LIGHTMAP_DIRECTORY_TAIL_LOAD__ = BSP_ROM_LOAD_BSP_WORLD_LIGHTMAP_DIRECTORY_TAIL, lderror, "Live lightmap directory tail moved"
 .endif
 .assert __BSP_WORLD_LIGHTMAP_0_SIZE__ <= BSP_WORLD_ROM_BANK_BYTES, lderror, "Lightmap bank 0 exceeds its ROM bank"
 .assert __BSP_WORLD_LIGHTMAP_1_SIZE__ <= BSP_WORLD_ROM_BANK_BYTES, lderror, "Lightmap bank 1 exceeds its ROM bank"
@@ -468,9 +492,6 @@ Main:
 .endif
         jsl     ShotgunSoundInit
 .endif
-        RW_forced a16i16
-        lda     #$FFFF
-        sta     f:GSU_DATA_BASE+GSU_BRUSH_PVS_LEAF_OFFSET
         ; StageStaticAssets fills the Q12 mirror through $8BFF, including the
         ; sampler's reserved $8B00 tail. Install the sampler only afterward.
         RW_forced a16i16
@@ -484,18 +505,20 @@ Main:
         lda     #BSP_START_YAW_INDEX*CAMERA_ANGLE_LEGACY_STEP
         sta     yaw_index
         stz     pitch_level
-        lda     #BSP_FLY_START_X_Q8
+        lda     #BSP_CAMERA_START_X_Q8
         sta     camera_x
-        lda     #BSP_FLY_START_Y_Q8
+        lda     #BSP_CAMERA_START_Y_Q8
         sta     camera_y
-        lda     #BSP_FLY_START_Z_Q8
+        lda     #BSP_CAMERA_START_Z_Q8
         sta     camera_z
         stz     control_divider
-        jsr     InitFlyMouse
+        jsr     InitMouseLook
         RW_forced a16i16
         stz     control_revision
+        ; Keep zero-valued coverage fields visible to host inspectors.
         stz     coverage_debug
         stz     render_coverage_mode
+.if RENDERER_TELEMETRY
         stz     scheduled_frame_valid
         stz     scheduled_frame_coverage_mode
         stz     scheduled_frame_brush_visual_state
@@ -513,7 +536,11 @@ Main:
 .endif
         lda     #$0001
         sta     temporal_reuse_enabled
+.endif
         stz     demo_mode               ; Always zero for probes that also inspect older ROMs.
+        lda     #$FFFF
+        sta     slot_demo_pose
+        sta     slot_demo_pose+2
         stz     demo_track_pose
         stz     demo_schedule_revision
         stz     video_tick
@@ -553,7 +580,9 @@ Main:
         sta     mdl_entities_enabled
         sta     runtime_menu_draft_entities
 .endif
+.if RENDERER_TELEMETRY
         stz     dynamic_brush_revision
+.endif
         stz     brush_visual_state
         stz     producer_slot
         stz     ready_slot
@@ -574,29 +603,38 @@ Main:
         stz     present_counter
         stz     presented_weapon_frame
         stz     gsu_job_counter
+.if RENDERER_TELEMETRY
         stz     staging_dma_counter
+.endif
         stz     vram_chunk_counter
         stz     page_flip_counter
         stz     presented_coverage_mode
         stz     slot_coverage_mode
         stz     slot_coverage_mode+2
         stz     video_active
+.if RENDERER_TELEMETRY
         stz     active_leaf
         stz     active_pvs_face_count
         stz     active_pvs_revision
         stz     active_selection_revision
         stz     active_pvs_encoded_bytes
+.endif
         stz     active_packet_vertex_count
         stz     active_packet_index_count
         stz     active_packet_face_count
         stz     active_packet_plane_count
+.if RENDERER_TELEMETRY
         stz     active_packet_overflow_face
         stz     active_packet_overflow_vertex
         stz     active_packet_overflow_index
+.endif
         stz     active_packet_revision
+.if RENDERER_TELEMETRY
         stz     active_packet_camera_revision
+.endif
         stz     active_packet_guard_status
         stz     active_packet_error
+.if RENDERER_TELEMETRY
         lda     #GSU_OBSERVATION_UNAVAILABLE
         sta     active_bsp_node_count
         sta     active_packet_drawable_count
@@ -604,8 +642,9 @@ Main:
         sta     active_packet_near_count
         sta     active_packet_screen_count
         sta     active_packet_painter_node_count
+.endif
         jsr     InitTemporalReuse
-        jsr     InitFlyViewport
+        jsr     InitRenderViewport
         jsr     ApplyBootParameters
         ; Runtime state is authoritative. Derive every menu draft only after
         ; optional frame-zero overrides have been applied and before InitVideo
@@ -620,6 +659,11 @@ Main:
         lda     #$0000
         sta     f:GSU_TELEMETRY+6
         sta     f:GSU_TELEMETRY+28      ; No packet is valid across power-up.
+.ifdef PLAYABLE_WEAPON_OBJ
+        ; The first world pass precedes WeaponObjBoot. Retained cart RAM
+        ; must not select a mask from the previous session.
+        sta     f:GSU_DATA_BASE+WEAPON_OBJ_CORE_FLAG
+.endif
         lda     #GSU_OBSERVATION_UNAVAILABLE
         sta     f:GSU_TELEMETRY+30
         sta     f:GSU_DATA_BASE+GSU_TELEMETRY_NODE_COUNT
@@ -720,8 +764,10 @@ DeferPrefetchedGameplay:
         and     #$FFFE
         cmp     #2
         bne     @Rejected
+.if RENDERER_TELEMETRY
         lda     render_coverage_mode
         bne     @Rejected
+.endif
         lda     active_packet_guard_status
         cmp     #GSU_PACKET_GUARD_VALUE
         bne     @Rejected
@@ -760,7 +806,7 @@ InstallPairedWorldOverlay:
         RW_assume a16i16
         BSP_STATIC_COPY __GSU_PAIRED_WORLD_CODE_RUN__, __GSU_PAIRED_WORLD_CODE_LOAD__, __GSU_PAIRED_WORLD_CODE_SIZE__
   .ifdef PLAYABLE_E1M1_SHADED_PROJECTOR
-    .if PLAYABLE_MAP_ID <> PLAYABLE_E1M1_MAP_ID
+    .if (PLAYABLE_MAP_ID <> PLAYABLE_E1M1_MAP_ID) && (PLAYABLE_MAP_ID <> PLAYABLE_START_MAP_ID) && (PLAYABLE_MAP_ID <> PLAYABLE_E1M2_MAP_ID)
         jsl     StageWorldScreenBuildCode
     .endif
   .endif
@@ -835,9 +881,15 @@ StageStaticAssets:
         BSP_STATIC_COPY GSU_SIN, CameraAngleSin, CAMERA_ANGLE_STEPS
         BSP_STATIC_COPY GSU_COS, CameraAngleCos, CAMERA_ANGLE_STEPS
         BSP_STATIC_COPY GSU_RECIPROCAL, QuakeBSPReciprocal, GSU_RECIPROCAL_RAM_BYTES
+.if RENDERER_TELEMETRY
         BSP_STATIC_COPY GSU_EXPAND_NIBBLE, QuakeBSPExpandRight, 16
+.endif
         BSP_STATIC_COPY GSU_TURBULENCE_TABLE, QuakeBSPTurbulenceTable, BSP_TURBULENCE_TABLE_BYTES
+.if .defined(PLAYABLE_PAIRED_CARRY_TABLE) && .defined(PLAYABLE_MAP_ID)
+        BSP_STATIC_COPY GSU_TURBULENCE_TABLE+BSP_TURBULENCE_TABLE_BYTES, PairedCarryWords, 124
+.else
         BSP_STATIC_COPY GSU_TURBULENCE_TABLE+BSP_TURBULENCE_TABLE_BYTES, QuakeBSPTurbulenceTable, BSP_TURBULENCE_TABLE_BYTES
+.endif
         BSP_STATIC_COPY GSU_TEXTURE_COORD_MAP, QuakeBSPTextureCoordinateMap, GSU_TEXTURE_COORD_MAP_BYTES
         ; Persistent cartridge RAM may contain an old denominator/reciprocal
         ; pair. Zero both records so the first positive edge denominator misses.
@@ -858,6 +910,15 @@ StageStaticAssets:
         BSP_STATIC_COPY SpriteStreamColormapShadow, GSU_TEXTURE_COLORMAP, SPRITE_STREAM_CACHE_BYTES
 .endif
         rts
+.ifdef PANEL_CHR_SEEK
+; This position-independent image runs from scratch WRAM only after the
+; level exit. All local calls name offsets within the same linked image.
+.pushseg
+.segment "BSP_CPU_PANEL"
+PanelImage:
+.popseg
+.define PANEL_ENTRY(symbol) PANEL_CODE + (symbol - PanelImage)
+.endif
 .include "quake/TemporalReuse.s"
 .ifdef QUAKE_MSU_CACHE
 .include "quake/MsuSurfaceCache.s"
@@ -874,18 +935,26 @@ InitGSU:
         lda     #GSU_LOGICAL_SCBR
         sta     FX3_SCBR
         stz     FX3_SCMR
+.ifdef PLAYABLE_MAP_ID
+        ; FX3 fast multiply (CFGR bit 5). Keep IRQ masking and CLSR unchanged.
+        lda     #%10100000
+.else
         lda     #%10000000
+.endif
         sta     FX3_CFGR
         lda     #$01                    ; Select the FX3 high-speed clock.
         sta     FX3_CLSR
         rts
 ;-------------------------------------------------------------------------------
 .include "quake/FramePipeline.s"
-.include "Data/Fly3x/quake/FramePipeline.s.inc"
-.include "quake/FlyViewport.s"
+.include "Data/X3/quake/FramePipeline.s.inc"
+.include "quake/RenderViewport.s"
 ;-------------------------------------------------------------------------------
+; The CPU and release verifier need the packet counts, revision, guards
+; and reuse key. Only full diagnostic probes consume the remaining mirrors.
 CaptureSelectorTelemetry:
         RW_forced a16i16
+.if RENDERER_TELEMETRY
         lda     f:GSU_TELEMETRY+2
         sta     active_leaf
         lda     f:GSU_TELEMETRY+4
@@ -897,6 +966,7 @@ CaptureSelectorTelemetry:
         ; Publish the selector revision after every field it commits.
         lda     f:GSU_TELEMETRY+8
         sta     active_selection_revision
+.endif
         lda     f:GSU_TELEMETRY+14
         sta     active_packet_vertex_count
         lda     f:GSU_TELEMETRY+16
@@ -905,6 +975,7 @@ CaptureSelectorTelemetry:
         sta     active_packet_face_count
         lda     f:GSU_TELEMETRY+20
         sta     active_packet_plane_count
+.if RENDERER_TELEMETRY
         lda     f:GSU_TELEMETRY+22
         sta     active_packet_overflow_face
         lda     f:GSU_TELEMETRY+24
@@ -913,6 +984,7 @@ CaptureSelectorTelemetry:
         sta     active_packet_overflow_index
         lda     f:GSU_TELEMETRY+30
         sta     active_packet_camera_revision
+.endif
         lda     f:GSU_TELEMETRY+32
         sta     active_packet_guard_status
         lda     f:GSU_TELEMETRY+44
@@ -935,8 +1007,7 @@ CaptureSelectorTelemetry:
 
 ;-------------------------------------------------------------------------------
 ; Joypad sampling remains at 60 Hz even when rendering or presentation takes
-; several video frames. Start toggles native demo1 playback/manual flight;
-; Select cycles the supported albedo, lightmapped, and untextured renderers.
+; several video frames. Start opens the runtime menu.
 BSPVBlank:
 .ifdef PLAYABLE_MAP_ID
         phb
@@ -976,9 +1047,9 @@ BSPVBlank:
 .endif
 @MenuVBlank:
 .ifndef PLAYABLE_MAP_ID
-        jsr     UpdateFlySkyClock
-        jsr     UpdateFlyAliasClock
-        jsr     UpdateFlyTurbulenceClock
+        jsr     UpdateLiveSkyClock
+        jsr     UpdateLiveAliasClock
+        jsr     UpdateLiveTurbulenceClock
 .endif
         jsr     BSPWaitReadJoypad1
         jsr     UpdateRuntimeMenu
@@ -1002,9 +1073,11 @@ BSPVBlank:
 @MenuStillOpen:
         jmp     BSPVBlankInputReady
 @GameplayVBlank:
-        jsr     UpdateFlySkyClock
-        jsr     UpdateFlyAliasClock
-        jsr     UpdateFlyTurbulenceClock
+.ifndef PLAYABLE_MAP_ID
+        jsr     UpdateLiveSkyClock
+        jsr     UpdateLiveAliasClock
+        jsr     UpdateLiveTurbulenceClock
+.endif
 @ControlsDone:
         RW_forced a8i16
 .ifdef PLAYABLE_WEAPON_OBJ
@@ -1157,7 +1230,11 @@ BSPVBlank:
 .endif
         cmp     #BSP_UPLOAD_FORMAT_TEXTURE_X3
         bne     @Upload
-        VRAM_memcpy VRAM_FLY3_TILEMAP, BSP_CPU_CODE_ADDRESS(Fly3Tilemap), $0800
+.if .defined(PLAYABLE_MAP_ID) && .defined(PLAYABLE_WEAPON_OBJ)
+        jsl     BuildPlayableX3Tilemap
+.else
+        VRAM_memcpy VRAM_X3_TILEMAP, BSP_CPU_CODE_ADDRESS(X3Tilemap), $0800
+.endif
         jmp     @SoundVBlank
 .ifndef PLAYABLE_MAP_ID
 @ReloadFlatMap:
@@ -1194,6 +1271,15 @@ BSPVBlank:
         RW_forced a8i16
         lda     SFX_inidisp
         sta     INIDISP
+.ifdef PLAYABLE_MAP_ID
+        ; The foreground samples these phases only after the NMI returns.
+        ; Leave the early lines to VRAM, then advance once before input.
+        RW      a16
+        jsr     UpdateLiveSkyClock
+        jsr     UpdateLiveAliasClock
+        jsr     UpdateLiveTurbulenceClock
+        RW      a8
+.endif
         ; If auto-joypad already finished (e.g. after DMA), read JOY1L inline.
         ; Otherwise defer to V-IRQ at scanline 229 so S-CPU resumes simulation
         ; instead of spinning ~3 scanlines on HVBJOY.
@@ -1250,8 +1336,8 @@ BSPServiceControls:
         ora     weapon_obj_menu_pending
 .endif
         bne     BSPControlsInputReady
-        jsr     PollFlyMouse
-FlyControlsVisible:
+        jsr     PollMouseLook
+GameplayControlsVisible:
 .if BSP_QUAKEC_GAMEPLAY && !.defined(QC_QUEUED_INPUT)
         lda     quake_restart_pending
         bne     BSPControlsInputReady
@@ -1376,7 +1462,9 @@ mdl_entities_enabled: .res 2
 dynamic_brush_revision: .res 2
 brush_visual_state: .res 2
 coverage_debug:     .res 2
+.ifndef QC_QUEUED_INPUT
 control_dirty:      .res 2
+.endif
 demo_mode:          .res 2
 demo_track_pose:    .res 2
 demo_schedule_revision: .res 2
@@ -1436,8 +1524,6 @@ staging_camera:     .res CAMERA_COMMAND_BYTES
 staging_camera_q8:  .res 6
 staging_brush_visual_state: .res 2
 staging_coverage_mode: .res 2
-staging_demo_pose:  .res 2
-staging_demo_due_tick: .res 2
 staging_demo_epoch: .res 2
 overlap_selector_active: .res 2
 prefetched_selector_valid: .res 2
@@ -1447,16 +1533,21 @@ slot_brush_visual_state: .res 4
 presented_brush_visual_state: .res 2
 slot_coverage_mode: .res 4
 presented_coverage_mode: .res 2
-render_demo_pose:   .res 2
-render_demo_due_tick: .res 2
 render_demo_epoch:  .res 2
+; Legacy debugger fields share the two immutable slot sentinels. No frame
+; stage owns demo timing. The epoch below still invalidates stale frames.
+render_demo_pose:
+staging_demo_pose:
+presented_demo_pose:
 slot_demo_pose:     .res 4
+render_demo_due_tick:
+staging_demo_due_tick:
+presented_demo_due_tick:
 slot_demo_due_tick: .res 4
 slot_demo_epoch:    .res 4
-presented_demo_pose: .res 2
 presented_weapon_frame: .res 2
-presented_demo_due_tick: .res 2
 presented_demo_epoch: .res 2
+; Reserve the same WRAM in both profiles so hot indexed addresses stay fixed.
 scheduled_frame_camera: .res CAMERA_COMMAND_BYTES
 scheduled_frame_camera_q8: .res 6
 scheduled_frame_coverage_mode: .res 2
@@ -1517,12 +1608,17 @@ sky_phase_override_float32: .res 4
 .include "quake/QuakeCGameplay.s"
 .endif
 .ifdef PLAYABLE_SPRITE_STREAM
-.if .defined(QC_SECRET_DOOR_COUNT) || .defined(QC_CAMPAIGN_ITEMS)
+.ifdef QC_SECRET_DOOR_COUNT
 ; The combat VM occupies high WRAM. DMA6 can read the same shadow from low WRAM.
 .segment "LORAM"
 SpriteStreamColormapStorage: .res SPRITE_STREAM_CACHE_BYTES
 SpriteStreamColormapShadow = $7E0000 + .loword(SpriteStreamColormapStorage)
 .assert SpriteStreamColormapShadow + SPRITE_STREAM_CACHE_BYTES <= $7E2000, lderror, "Colormap shadow exceeds the low WRAM mirror"
+.elseif .defined(PLAYABLE_MAP_ID) && (((PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID) && .defined(PLAYABLE_LIGHTMAP_REGIONS)) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID))
+; Move E1M2's 3.5 KiB and start's 1.5 KiB colormap shadow to bank $7E so bank
+; $7F expands WorldLightmapCacheData (and E1M2's packed sprite ring).
+.segment "PLAYABLE_STREAM_CACHE"
+SpriteStreamColormapShadow: .res SPRITE_STREAM_CACHE_BYTES
 .else
 .segment "EXRAM"
 SpriteStreamColormapShadow: .res SPRITE_STREAM_CACHE_BYTES
@@ -1545,8 +1641,12 @@ StagedFrame1:       .res BSP_FRAME_STAGE_BYTES
 SightTraceCache: .res QC_GRUNT_COUNT*SIGHT_TRACE_ROW_BYTES
 .endif
 ;-------------------------------------------------------------------------------
+.ifndef PLAYABLE_MAP_ID
+; Playable movement uses the 256-angle tables in CameraAngles.s. Keep the
+; unused 32-angle copy out of the ROM space shared with world contours.
 .segment "RODATA"
 BSP_CAMERA_MOVE_TABLES
+.endif
 .segment "BSPDATA"
 .segment "BSP_CPU_MAP_PALETTE"
 QuakeBSPPalette:
@@ -1554,11 +1654,16 @@ QuakeBSPPalette:
 .ifdef PLAYABLE_E1M1_SHADED_PROJECTOR
 StageWorldScreenBuildCode:
         RW_assume a16i16
+        ; Reloading the Q12 mirror overwrites the X2 screen coordinates,
+        ; even on a stationary camera after the death view. The packet
+        ; view gate owns both Q6 vertices and their projected positions.
         phb
         lda     #GSU_X2_WORLD_SCREEN_CODE_CAPACITY - 1
         ldx     #.loword(WorldScreenBuildCodeLoad)
         ldy     #.loword(GSU_RENDER_BASE + GSU_X2_WORLD_SCREEN_CODE_OFFSET)
         mvn     #^BSP_CPU_CODE_ADDRESS(WorldScreenBuildCodeLoad), #^(GSU_RENDER_BASE + GSU_X2_WORLD_SCREEN_CODE_OFFSET)
+        inc                             ; MVN leaves A=$FFFF.
+        sta     f:GSU_DATA_BASE+GSU_PACKET_VIEW_CACHE_VALID_OFFSET
         plb
         rtl
 .endif
@@ -1582,10 +1687,12 @@ QuakeBSPReciprocal:
 QuakeBSPReciprocalEnd:
 .assert QuakeBSPReciprocalEnd - QuakeBSPReciprocal = GSU_RECIPROCAL_BYTES, error, "Projection reciprocal asset has the wrong size"
 .assert ^QuakeBSPReciprocal = ^(QuakeBSPReciprocalEnd - 1), lderror, "Projection reciprocal asset crosses a GSU ROM bank"
+.if RENDERER_TELEMETRY
 QuakeBSPExpandLeft:
         .incbin "Data/QuakeBSPExpandLeft.bin"
 QuakeBSPExpandRight:
         .incbin "Data/QuakeBSPExpandRight.bin"
+.endif
 ; Complete E1M3 world-model archive for runtime BSP/PVS traversal.
 ; It remains cartridge-resident; the selector stages only the active bounded
 ; camera packet into GSU RAM.
@@ -1612,20 +1719,40 @@ QuakeBSPWorldFacesEnd:
 .assert QuakeBSPWorldFacesEnd - QuakeBSPWorldFaces = BSP_WORLD_FACE_COUNT * BSP_WORLD_FACE_RECORD_BYTES, error, "Full-map face asset size disagrees with generated counts"
 .segment "BSP_WORLD_FACE_PLANES"
 QuakeBSPWorldFacePlanes:
+.ifdef PLAYABLE_COMPACT_FACE_PLANES
+        .incbin "Data/PlayableWorldFacePlanes.bin"
+.else
         .incbin "Data/QuakeBSPWorldFacePlanes.bin"
+.endif
 QuakeBSPWorldFacePlanesEnd:
+.ifdef PLAYABLE_COMPACT_FACE_PLANES
+.assert QuakeBSPWorldFacePlanesEnd - QuakeBSPWorldFacePlanes = PLAYABLE_COMPACT_FACE_PLANES, error, "Compact face plane size disagrees with layout"
+.else
 .assert QuakeBSPWorldFacePlanesEnd - QuakeBSPWorldFacePlanes = BSP_WORLD_FACE_COUNT * BSP_WORLD_FACE_PLANE_RECORD_BYTES, error, "Full-map face-plane asset size disagrees with generated counts"
+.endif
 .segment "BSP_WORLD_NODES"
 QuakeBSPWorldNodes:
         .incbin "Data/QuakeBSPWorldNodes.bin"
 QuakeBSPWorldNodesEnd:
+.ifdef PLAYABLE_COMPACT_NODES
+.assert QuakeBSPWorldNodesEnd - QuakeBSPWorldNodes = BSP_WORLD_NODE_COUNT * 8 + 2, error, "Packed node size disagrees with generated counts"
+.else
 .assert QuakeBSPWorldNodesEnd - QuakeBSPWorldNodes = BSP_WORLD_NODE_COUNT * BSP_WORLD_NODE_RECORD_BYTES, error, "Full-map node asset size disagrees with generated counts"
+.endif
 
 .segment "BSP_WORLD_PLANES"
 QuakeBSPWorldPlanes:
+.ifdef PLAYABLE_WORLD_PLANE_BYTES
+.assert PLAYABLE_WORLD_PLANE_BYTES .mod BSP_WORLD_PLANE_RECORD_BYTES = 0, error, "Partial world plane record"
+.assert PLAYABLE_WORLD_PLANE_BYTES <= BSP_WORLD_PLANE_COUNT * BSP_WORLD_PLANE_RECORD_BYTES, error, "World plane prefix exceeds source"
+        .incbin "Data/QuakeBSPWorldPlanes.bin", 0, PLAYABLE_WORLD_PLANE_BYTES
+QuakeBSPWorldPlanesEnd:
+.assert QuakeBSPWorldPlanesEnd - QuakeBSPWorldPlanes = PLAYABLE_WORLD_PLANE_BYTES, error, "World plane prefix size mismatch"
+.else
         .incbin "Data/QuakeBSPWorldPlanes.bin"
 QuakeBSPWorldPlanesEnd:
 .assert QuakeBSPWorldPlanesEnd - QuakeBSPWorldPlanes = BSP_WORLD_PLANE_COUNT * BSP_WORLD_PLANE_RECORD_BYTES, error, "Full-map plane asset size disagrees with generated counts"
+.endif
 .segment "BSP_WORLD_LEAVES"
 QuakeBSPWorldLeaves:
         .incbin "Data/QuakeBSPWorldLeaves.bin"
@@ -1671,7 +1798,7 @@ QuakeBSPWorldPVS3:
         .incbin "Data/QuakeBSPWorldPVS3.bin"
 .segment "BSP_WORLD_PVS_4"
         .incbin "Data/QuakeBSPWorldPVS4.bin"
-.assert __BSP_WORLD_PVS_4_LOAD__ = BSP_ROM_LOAD_BSP_WORLD_PVS_4, lderror, "Fly PVS bank 4 moved"
+.assert __BSP_WORLD_PVS_4_LOAD__ = BSP_ROM_LOAD_BSP_WORLD_PVS_4, lderror, "Live PVS bank 4 moved"
 .include "Data/QuakeBSPSkyAssets.s"
 .include "Data/QuakeBSPTurbulenceAssets.s"
 .include "Data/QuakeBSPSkyFloatPhases.s"
@@ -1685,11 +1812,13 @@ QuakeBSPWorldNodeParents:
         .incbin "Data/QuakeBSPWorldNodeParents.bin"
 QuakeBSPWorldNodeParentsEnd:
 .assert QuakeBSPWorldNodeParentsEnd - QuakeBSPWorldNodeParents = BSP_WORLD_NODE_COUNT * BSP_WORLD_NODE_PARENT_RECORD_BYTES, error, "Full-map node-parent asset size disagrees with generated counts"
+.ifndef PLAYABLE_MAP_ID
 .segment "BSP_WORLD_SHADING"
 QuakeBSPWorldShading:
         .incbin "Data/QuakeBSPWorldShading.bin"
 QuakeBSPWorldShadingEnd:
 .assert QuakeBSPWorldShadingEnd - QuakeBSPWorldShading = BSP_WORLD_SHADING_BYTES, error, "Full-map shading asset size disagrees with generated constants"
+.endif
 .segment "BSP_WORLD_TEXCOORD_0"
 QuakeBSPWorldTextureCoordinates0:
         .incbin "Data/QuakeBSPWorldTextureCoordinates0.bin"
@@ -1820,7 +1949,7 @@ QuakeBSPLightmapColormapEnd:
 .assert QuakeBSPLightmapColormapEnd - QuakeBSPLightmapColormap = GSU_LIGHTMAP_COLORMAP_BYTES, error, "Natural lightmap colormap size disagrees"
 .endif
 .include "quake/DivideQ12ReciprocalAssets.s"
-.include "quake/FlyMouseState.s"
+.include "quake/MouseLookState.s"
 .include "quake/CameraAngles.s"
 .include "quake/DynamicBrushAssets.s"
 .ifndef PLAYABLE_EMPTY_COMPOSED
@@ -1833,12 +1962,12 @@ QuakeBSPLightmapColormapEnd:
 QuakeBSPCollisionPacked0:
         .incbin "Data/QuakeBSPCollisionPacked0.bin"
 QuakeBSPCollisionPacked0End:
-.assert QuakeBSPCollisionPacked0End - QuakeBSPCollisionPacked0 = BSP_COLLISION_PACKED_0_BYTES, error, "Fly collision payload chunk 0 size disagrees"
+.assert QuakeBSPCollisionPacked0End - QuakeBSPCollisionPacked0 = BSP_COLLISION_PACKED_0_BYTES, error, "Live collision payload chunk 0 size disagrees"
 .segment "BSP_COLLISION_PACKED_1"
 QuakeBSPCollisionPacked1:
         .incbin "Data/QuakeBSPCollisionPacked1.bin"
 QuakeBSPCollisionPacked1End:
-.assert QuakeBSPCollisionPacked1End - QuakeBSPCollisionPacked1 = BSP_COLLISION_PACKED_1_BYTES, error, "Fly collision payload chunk 1 size disagrees"
+.assert QuakeBSPCollisionPacked1End - QuakeBSPCollisionPacked1 = BSP_COLLISION_PACKED_1_BYTES, error, "Live collision payload chunk 1 size disagrees"
 .endif
 .include "Data/QuakeBSPSoundtrackAssets.s"
 .assert BSP_SOUND_ENABLED = 0, error, "Legacy demo soundtrack playback is unavailable"
@@ -1852,125 +1981,12 @@ QuakeBSPCollisionPacked1End:
 .endif
 .endif
 .include "quake/FramePipelineState.s"
-.ifdef PLAYABLE_MAP_ID
-  .if .defined(PLAYABLE_FLAT_BRUSH_PROJECTIVE_EDGE) && ((PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID))
+.include "quake/SharedFlatPatch.s"
+.include "quake/WorldStreamPrefetch.s"
 .pushseg
-.segment "BSP_CPU_WALK_RUN"
-; Apply 5 bank-local -> bank-$70 Flat patches.
-; SharedFlatPatchMeta (5 * 5 = 25B): .byte len-1, .word skip_src, .word orig_src.
-; Input: A = 0 (Install) or 2 (Restore), X = 5-word dest table in BSP_CPU_WALK_RUN.
-SharedFlatPatchRun:
-        RW_assume a16i16
-        phb
-        pha
-        ldy     #0
-@Next:
-        phk
-        plb
-        phy
-        phx
-        lda     a:0, x
-        pha
-        tya
-        clc
-        adc     7, s
-        tax
-        lda     a:.loword(SharedFlatPatchMeta)+1, x
-        tax
-        lda     a:.loword(SharedFlatPatchMeta), y
-        and     #$00FF
-        ply
-        mvn     #^SharedFlatPatchRun, #$70
-        pla
-        inc     a
-        inc     a
-        tax
-        pla
-        clc
-        adc     #5
-        tay
-        cpy     #25
-        bcc     @Next
-        ; Patch or restore BrushRenderFragment's 33B material-skip branch and direct build target.
-        phk
-        plb
-        pla
-        bne     @RestoreDirect
-        ldy     a:6, x                  ; .loword(FlyBrushBuildDepthView)
-        lda     a:4, x                  ; .loword(FlatBrushDirectBuildTarget)
-        phx
-        tax
-        tya
-        sta     f:GSU_DATA_BASE, x
-        plx
-        lda     a:0, x                  ; .loword(FlatBrushRenderSkipMaterialSite)
-        tax
-        lda     #$2305                  ; bra +35 -> BrushFragmentTextureReady
-        sta     f:GSU_DATA_BASE, x
-        RW      a8
-        lda     #$01                    ; nop in bra delay slot
-        sta     f:GSU_DATA_BASE+2, x
-        RW      a16
-        plb
-        rtl
-@RestoreDirect:
-        ldy     a:8, x                  ; .loword(BrushBuildFragmentView)
-        lda     a:4, x                  ; .loword(FlatBrushDirectBuildTarget)
-        phx
-        tax
-        tya
-        sta     f:GSU_DATA_BASE, x
-        plx
-        ldy     a:2, x                  ; .loword(BrushLoadFaceMaterial)
-        lda     a:0, x                  ; .loword(FlatBrushRenderSkipMaterialSite)
-        tax
-        lda     #$FF94                  ; LINK #4; IWT R15
-        sta     f:GSU_DATA_BASE, x
-        tya                             ; .loword(BrushLoadFaceMaterial)
-        sta     f:GSU_DATA_BASE+2, x
-        plb
-        rtl
-SharedFlatPatchMeta:
-        .byte   8
-        .word   .loword(SharedFlatProjectSkip), .loword(SharedFlatProjectOrig)
-        .byte   8
-        .word   .loword(SharedFlatCopySkip), .loword(SharedFlatCopyOrig)
-        .byte   5
-        .word   .loword(SharedFlatStageSkip), .loword(SharedFlatStageOrig)
-        .byte   5
-        .word   .loword(SharedFlatLoadSkip), .loword(SharedFlatLoadOrig)
-        .byte   2
-        .word   .loword(SharedFlatSwapSkip), .loword(SharedFlatSwapOrig)
-SharedFlatProjectSkip:
-        ; with R10; add #8; with R5; add #4; bra +7; nop
-        .byte   $2A, $3E, $58, $25, $3E, $54, $05, $07, $01
-SharedFlatProjectOrig:
-        ; with R10; add #4; ldw (R10); stw (R5); inc R10; inc R10; inc R5; inc R5
-        .byte   $2A, $3E, $54, $4A, $35, $DA, $DA, $D5, $D5
-SharedFlatCopySkip:
-        ; with R9; add #6; with R10; add #6; bra +8; nop
-        .byte   $29, $3E, $56, $2A, $3E, $56, $05, $08, $01
-SharedFlatCopyOrig:
-        ; inc R9; inc R9; inc R10; inc R10; ldw (R9); stw (R10); inc R9; inc R9; inc R10
-        .byte   $D9, $D9, $DA, $DA, $49, $3A, $D9, $D9, $DA
-SharedFlatStageSkip:
-        ; with R10; add #8; bra +19; nop
-        .byte   $2A, $3E, $58, $05, $13, $01
-SharedFlatStageOrig:
-        ; lms R0, (TEXTURE_LEFT_S); stw (R10); inc R10; inc R10
-        .byte   $3D, $A0, <FlatBrushLeftSByte, $3A, $DA, $DA
-SharedFlatLoadSkip:
-        ; with R10; add #10; bra +21; nop
-        .byte   $2A, $3E, $5A, $05, $15, $01
-SharedFlatLoadOrig:
-        ; inc R10; inc R10; ldw (R10); sms (TEXTURE_LEFT_S), R0
-        .byte   $DA, $DA, $4A, $3E, $A0, <FlatBrushLeftSByte
-SharedFlatSwapSkip:
-        ; bra +22; nop
-        .byte   $05, $16, $01
-SharedFlatSwapOrig:
-        ; lms R2, (TEXTURE_LEFT_S)
-        .byte   $3D, $A2, <FlatBrushLeftSByte
+.segment "LORAM"
+shot_volley_x:          .res 2
+shot_volley_tick:       .res 2
+shot_volley_stage:      .res 2
+gsu_clear_output_pending: .res 2
 .popseg
-  .endif
-.endif

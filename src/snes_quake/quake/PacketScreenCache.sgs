@@ -165,6 +165,23 @@ PacketScreenMaxReady:
         loop
         inc     R8
 
+.ifdef PLAYABLE_E1M1_SHADED_PROJECTOR
+        move    R2, R5
+  .ifdef PLAYABLE_COMPACT_Q12_RECIPROCALS
+        move    R8, R6
+  .else
+        sm      (CONVEX_MAX_Y), R6
+  .endif
+        sm      (CONVEX_FORWARD_PTR), R7
+        sm      (CONVEX_CURRENT_PTR), R9
+        sm      (CONVEX_SCREEN_END_PTR), R10
+        lm      R0, (CONVEX_COUNT)
+        sm      (CONVEX_SCREEN_COUNT), R0
+        sm      (CONVEX_EDGE_COUNT), R12 ; LOOP exhausted the full contour.
+        lm      R0, (GSU_PACKET_SCREEN_RETURN)
+        sm      (TEXTURE_PROJECT_RETURN), R0
+        move    R0, R10
+.else
         sm      (CONVEX_MIN_Y), R5
         sm      (CONVEX_MAX_Y), R6
         sm      (CONVEX_FORWARD_PTR), R7
@@ -175,9 +192,10 @@ PacketScreenMaxReady:
         sm      (CONVEX_EDGE_COUNT), R12 ; LOOP exhausted the full contour.
         lm      R0, (GSU_PACKET_SCREEN_RETURN)
         sm      (TEXTURE_PROJECT_RETURN), R0
-        iwt     R8, #.loword(PacketScreenTail)
+.endif
+        iwt     R4, #.loword(PacketScreenTail)
         ibt     R9, #$70
-        from    R8
+        from    R4
         ljmp    R9
         nop
 PacketScreenReplayEnd:

@@ -1,4 +1,4 @@
-"""Duplicate selected canonical E1M1 S/T rows into bank-safe FX3 ROM shards."""
+"""Duplicate selected canonical world S/T rows into bank-safe FX3 ROM shards."""
 
 from collections import defaultdict
 from dataclasses import dataclass
@@ -15,11 +15,11 @@ from snes_tooling.quake.quake_playable_world_coordinates import (
 )
 
 RAW_CONTOUR_MARKER = AFFINE_DESCRIPTOR_COUNT
-RAW_CONTOUR_BUDGET = 6656
 RAW_CONTOUR_BUCKETS = 64
+RAW_CONTOUR_POINTER = Struct("<HB")
+RAW_CONTOUR_BUDGET = RAW_CONTOUR_BUCKETS * (255 + RAW_CONTOUR_POINTER.size)
 RAW_CONTOUR_DIRECTORY = "BSP_WORLD_RAW_CONTOUR_DIRECTORY"
 RAW_CONTOUR_SHARD = "BSP_WORLD_RAW_CONTOUR_SHARD_"
-RAW_CONTOUR_POINTER = Struct("<HB")
 
 
 @dataclass(frozen=True)
@@ -82,7 +82,15 @@ def _shard_payload(rows):
     return bytes(header + payload)
 
 
-def build_raw_contours(allocator, plan, directory, visibility):
+def contour_budget(allocator, share, remaining):
+    """Leave other modules room for their directory and most visible contours."""
+    windows = allocator.free_windows(low=0, high=GSU_ROM_BYTES)
+    minimum = RAW_CONTOUR_BUCKETS * RAW_CONTOUR_POINTER.size
+    available = sum(size for _, size in windows if size >= minimum)
+    return min(RAW_CONTOUR_BUDGET, available * share // remaining)
+
+
+def build_raw_contours(allocator, plan, directory, visibility, *, map_name, budget=RAW_CONTOUR_BUDGET):
     """Prefer broadly visible contours within the exact raw byte budget."""
     uv = _contour_bytes({path.name: path.read_bytes()
                          for path in directory.glob(f"{WORLD_COORDINATE_PREFIX}*.bin")})
@@ -98,7 +106,9 @@ def build_raw_contours(allocator, plan, directory, visibility):
         row = _candidate(plan, uv, face, record)
         if row is not None:
             candidates.append(row)
-    candidates.sort(key=lambda row: (-int(leaf_counts[row[0]]), row[0]))
+    # Rank by PVS visibility density per byte so more broadly visible faces fit
+    # into the GSU ROM raw contour budget without tape-specific heuristics.
+    candidates.sort(key=lambda row: (-int(leaf_counts[row[0]]) / (2 + len(row[1])), -int(leaf_counts[row[0]]), row[0]))
 
     directory_bytes = RAW_CONTOUR_BUCKETS * RAW_CONTOUR_POINTER.size
     selected = []
@@ -108,13 +118,15 @@ def build_raw_contours(allocator, plan, directory, visibility):
         face, contour = row
         bucket = _bucket(face)
         added = 2 + len(contour) + (bucket not in sizes)
-        if total + added <= RAW_CONTOUR_BUDGET and sizes.get(bucket, 0) + added <= 255:
+        if total + added <= budget and sizes.get(bucket, 0) + added <= 255:
             selected.append(row)
             total += added
             sizes[bucket] = sizes.get(bucket, 0) + added
 
+    if not selected:
+        raise ValueError(f"{map_name.upper()} has no eligible raw contours")
     original = allocator.intervals.copy()
-    while selected:
+    while True:
         shards = defaultdict(list)
         for row in sorted(selected):
             shards[_bucket(row[0])].append(row)
@@ -126,13 +138,13 @@ def build_raw_contours(allocator, plan, directory, visibility):
                 name: allocator.allocate(size, name, low=0, high=GSU_ROM_BYTES, alignment=2)
                 for name, size in sorted(sizes.items(), key=lambda item: (-item[1], item[0]))
             }
-        except RomAllocationError:
+        except RomAllocationError as error:
             allocator.intervals = original.copy()
+            if len(selected) == 1:
+                raise ValueError(f"cannot place {map_name.upper()} raw contours: {error}") from error
             selected.pop()
-            continue
-        break
-    else:
-        raise ValueError("no bank-safe ROM placement for E1M1 raw contours")
+        else:
+            break
 
     pointers = bytearray(directory_bytes)
     for bucket in shards:

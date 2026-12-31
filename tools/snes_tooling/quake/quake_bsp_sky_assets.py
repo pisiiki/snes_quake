@@ -31,16 +31,16 @@ SKY_ROW_TOKEN_PROTOCOL = "quake-sky-row-delimiters-v1"
 SKY_ROW_TOKEN_ROLES = ("BODY", "START", "END", "SINGLE")
 MAX_QUAKE_SURFACE_TIME = 0x7FFFFFFF
 SNES_NTSC_FRAMES_PER_SECOND = 60.0988138974405
-FLY_CLOCK_FRACTION_BITS = 8
-FLY_CLOCK_FRACTION_DENOMINATOR = 1 << FLY_CLOCK_FRACTION_BITS
-FLY_CLOCK_STEP_Q24 = round(
+LIVE_CLOCK_FRACTION_BITS = 8
+LIVE_CLOCK_FRACTION_DENOMINATOR = 1 << LIVE_CLOCK_FRACTION_BITS
+LIVE_CLOCK_STEP_Q24 = round(
     SKY_SPEED
     * (1 << SKY_FIXED_FRACTION_BITS)
-    * FLY_CLOCK_FRACTION_DENOMINATOR
+    * LIVE_CLOCK_FRACTION_DENOMINATOR
     / SNES_NTSC_FRAMES_PER_SECOND
 )
-FLY_CLOCK_PHASE_STEP_Q16 = FLY_CLOCK_STEP_Q24 >> FLY_CLOCK_FRACTION_BITS
-FLY_CLOCK_FRACTION_STEP_Q8 = FLY_CLOCK_STEP_Q24 & (FLY_CLOCK_FRACTION_DENOMINATOR - 1)
+LIVE_CLOCK_PHASE_STEP_Q16 = LIVE_CLOCK_STEP_Q24 >> LIVE_CLOCK_FRACTION_BITS
+LIVE_CLOCK_FRACTION_STEP_Q8 = LIVE_CLOCK_STEP_Q24 & (LIVE_CLOCK_FRACTION_DENOMINATOR - 1)
 
 
 class SkyAssetError(ValueError):
@@ -147,18 +147,18 @@ def advance_fly_clock(
 
     if not 0 <= phase_low23 < SKY_FIXED_PERIOD:
         raise SkyAssetError("fly sky phase is outside unsigned low-23 storage")
-    if not 0 <= fraction_q8 < FLY_CLOCK_FRACTION_DENOMINATOR:
+    if not 0 <= fraction_q8 < LIVE_CLOCK_FRACTION_DENOMINATOR:
         raise SkyAssetError("fly sky residual is outside unsigned Q8 storage")
     if not isinstance(ticks, int) or ticks < 0:
         raise SkyAssetError("fly sky tick count must be a nonnegative integer")
     accumulator = (
-        (phase_low23 << FLY_CLOCK_FRACTION_BITS)
+        (phase_low23 << LIVE_CLOCK_FRACTION_BITS)
         + fraction_q8
-        + ticks * FLY_CLOCK_STEP_Q24
-    ) % (SKY_FIXED_PERIOD << FLY_CLOCK_FRACTION_BITS)
+        + ticks * LIVE_CLOCK_STEP_Q24
+    ) % (SKY_FIXED_PERIOD << LIVE_CLOCK_FRACTION_BITS)
     return (
-        accumulator >> FLY_CLOCK_FRACTION_BITS,
-        accumulator & (FLY_CLOCK_FRACTION_DENOMINATOR - 1),
+        accumulator >> LIVE_CLOCK_FRACTION_BITS,
+        accumulator & (LIVE_CLOCK_FRACTION_DENOMINATOR - 1),
     )
 
 

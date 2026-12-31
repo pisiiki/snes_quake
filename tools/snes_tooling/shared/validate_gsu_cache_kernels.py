@@ -93,7 +93,7 @@ def validate_cache_kernels(
     segment_name: str | None = None,
     require: bool = True,
 ) -> list[CacheKernel]:
-    records = load_debug_records(path)
+    records = load_debug_records(path, kinds=("seg", "sym"))
     marker_records: dict[str, dict[str, dict[str, str]]] = {}
 
     for symbol in records.get("sym", []):

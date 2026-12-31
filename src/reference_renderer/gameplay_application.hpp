@@ -18,6 +18,7 @@ struct GameplayApplicationOptions
     bool face_colors{};
     bool no_sound{};
     float sound_volume{0.7F};
+    bool mip_demand{};
 };
 
 int run_gameplay_application(const GameplayApplicationOptions& options);

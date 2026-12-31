@@ -51,7 +51,12 @@ WalkEyePalette:
 @Slime: lda     #$40
         bra     @Store
 @Dry:   lda     #0
-@Store: sta     f:walk_eye_palette
+@Store:
+.ifdef walk_eye_palette_pending
+        sta     f:walk_eye_palette_pending
+.else
+        sta     f:walk_eye_palette
+.endif
         rts
 .endif
 
@@ -59,8 +64,22 @@ WalkEyePalette:
 ; normal coefficients, and a signed 32-bit distance. Leaves keep Quake's
 ; contents codes. The signed-dot scratch occupies unused hub coordinate lanes.
 WalkSwimVolume:
+.ifdef PLAYABLE_E1M2_LIQUID_BSP
+        ; Keep the original waist coordinates for the eye test.
+        .repeat 3, Axis
+        lda     a:w_swim_coords+2*Axis
+        eor     #$8000
+        sta     a:w_swim_coords+6+2*Axis
+        .endrepeat
+        jsl     WalkLiquidNodes
+        rts
+.else
         ldx     #QC_LIQUID_ROOT
-@Node:  lda     f:WalkLiquidNodes+4,x
+@Node:
+.ifdef QC_CASTLE_EMITTERS
+        QC_YIELD_COORDINATE_STREAM
+.endif
+        lda     f:WalkLiquidNodes+4,x
         cmp     #6
         beq     @Oblique
         tay
@@ -107,6 +126,7 @@ WalkSwimVolume:
         bpl     :+
         jmp     @Back
 :       jmp     @Front
+.endif
 
 ; WaterMove damages on a strict one-second slime deadline. Entering any
 ; fluid clears dmgtime after that tick's damage and plays its body cue.
@@ -156,3 +176,17 @@ WalkLiquidEffects:
         lda     #13
 @Sound: jsl     GameplayPlayTrackLong
 @Done:  rtl
+
+.ifdef QC_CASTLE_EMITTERS
+QCE1M2YieldGroups:
+        stz     a:qc_exit_updated
+        QC_YIELD_COORDINATE_STREAM
+        rts
+QCE1M2YieldGroup:
+        QC_YIELD_COORDINATE_STREAM
+        stx     a:qc_e1m2_group_index
+        rts
+QCE1M2YieldMover:
+        QC_YIELD_COORDINATE_STREAM
+        jmp     QCCastleMove
+.endif

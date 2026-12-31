@@ -2,7 +2,7 @@
 
 from struct import unpack_from
 
-ROM_BYTES = 5744
+ROM_BYTES = 8928
 SEGMENT = "BSP_CPU_QUAKEC_AI_BLOCKS"
 
 # Source statement identities from the untouched shareware program. The
@@ -35,6 +35,9 @@ RANGE_FIRST = 738
 RANGE_TESTS = ((0x1174, 0x03A8, 0x0126),
                (0x1176, 0x03AA, 0x0128),
                (0x1178, 0x03AC, 0x012A))
+CASTLE_RANGE_TESTS = ((0x11F8, 0x0508, 0x010C),
+                      (0x11FA, 0x050A, 0x010E),
+                      (0x11FC, 0x050C, 0x0110))
 
 VISIBLE_FIRST = 761
 VISIBLE_SIGNATURE = (
@@ -47,48 +50,80 @@ VISIBLE_SIGNATURE = (
 )
 
 
-def prove_visible_tail(records, source, literal_calls, indexed):
+def prove_visible_tail(records, source, literal_calls, indexed, *, allow_relocated=False):
     """Check both branch targets, both return operands and the traceline call."""
     by_source = {statement: int(offset) // 8 for offset, statement in source.items()}
-    start = by_source[VISIBLE_FIRST]
+    start = by_source.get(VISIBLE_FIRST)
     size = len(VISIBLE_SIGNATURE)
-    descriptor = literal_calls.get(start + 4)
-    if (records[start:start + size] != VISIBLE_SIGNATURE
-            or any(by_source.get(VISIBLE_FIRST + i) != start + i for i in range(size))
-            or start * 8 != 0x0770 or descriptor is None
-            or unpack_from("<H", indexed, descriptor)[0] != 0xFFF0):
+    if start is None or any(by_source.get(VISIBLE_FIRST + i) != start + i for i in range(size)):
+        if allow_relocated:
+            return None
         raise ValueError("stock visible continuation or its traceline descriptor changed")
-    return start, descriptor
+    descriptor = literal_calls.get(start + 4)
+    if descriptor is None or unpack_from("<H", indexed, descriptor)[0] != 0xFFF0:
+        if allow_relocated:
+            return None
+        raise ValueError("stock visible continuation or its traceline descriptor changed")
+    window = records[start:start + size]
+    if not allow_relocated:
+        if window != VISIBLE_SIGNATURE or start * 8 != 0x0770:
+            raise ValueError("stock visible continuation or its traceline descriptor changed")
+        return start, descriptor, {
+            "inopen": 0x006C, "inwater": 0x006E, "tmp_or": 0x03E0,
+            "trace_frac": 0x005C, "one": 0x00FC, "tmp_eq": 0x03E2, "zero": 0x00FA,
+        }
+    # Match relocated 12-statement visible() tail by exact opcode and control-flow structure.
+    if ([row[0] for row in window] != [0x40, 0x40, 0x40, 0x40, 0x6E, 0x7C, 0x64, 0xFFFF, 0x14, 0x64, 0x56, 0x56]
+            or [row[2] for row in window[:4]] != [0x0008, 0x000E, 0x0014, 0x001A]):
+        return None
+    inopen, inwater, tmp_or = window[5][1:]
+    if window[6][1] != tmp_or or window[6][2] != 8 * (start + 8):
+        return None
+    trace_frac, one_g, tmp_eq = window[8][1:]
+    if (window[9][1] != tmp_eq or window[9][2] != 8 * (start + 11)
+            or window[10][1] != one_g):
+        return None
+    zero_g = window[11][1]
+    return start, descriptor, {
+        "inopen": inopen, "inwater": inwater, "tmp_or": tmp_or,
+        "trace_frac": trace_frac, "one": one_g, "tmp_eq": tmp_eq, "zero": zero_g,
+    }
 
 
-def _render_visible_tail(descriptor):
+def _render_visible_tail(start, descriptor, params):
     # The existing argument stores are already charged. Let the linked VM
     # handle each short-budget path and the unrecorded branch with its own PC.
+    call_pc = 8 * (start + 5)
+    unrec_pc = 8 * (start + 7)
+    ret_one_pc = 8 * (start + 11)
+    ret_zero_pc = 8 * (start + 12)
     return (
         "QCVisibleTail:", "lda z:qc_budget", "cmp #2", "bcc @Interpret",
-        "dec z:qc_budget", "lda #$0798", "sta z:qc_pc", "pha", f"ldx #${descriptor:04X}",
+        "dec z:qc_budget", f"lda #${call_pc:04X}", "sta z:qc_pc", "pha", f"ldx #${descriptor:04X}",
         "jsr QuakeCInvokeDescriptor", "pla", "sta z:qc_pc", "lda a:.loword(quakec_fault)",
         "bne @Fault", "lda z:qc_budget", "cmp #6", "bcc @Interpret",
-        "lda #$03E0", "sta z:qc_c", "lda a:qcg+$006C", "beq @Fraction",
-        "lda a:qcg+$006E", "beq @Fraction", "lda #$0040", "sta a:qcg+$03E0",
+        f"lda #${params['tmp_or']:04X}", "sta z:qc_c", f"lda a:qcg+${params['inopen']:04X}", "beq @Fraction",
+        f"lda a:qcg+${params['inwater']:04X}", "beq @Fraction", "lda #$0040", f"sta a:qcg+${params['tmp_or']:04X}",
         "lda z:qc_budget", "sec", "sbc #2", "sta z:qc_budget",
-        "lda #$07A8", "jmp QuakeCDispatchTarget",
-        "@Fraction:", "stz a:qcg+$03E0", "lda #$03E2", "sta z:qc_c",
-        "lda a:qcg+$005C", "cmp a:qcg+$00FC", "beq @Visible",
-        "stz a:qcg+$03E2", "ldx #$00FA", "ldy #$07D0", "bra @Return",
-        "@Visible:", "lda #$0040", "sta a:qcg+$03E2", "ldx #$00FC", "ldy #$07C8",
+        f"lda #${unrec_pc:04X}", "jmp QuakeCDispatchTarget",
+        "@Fraction:", f"stz a:qcg+${params['tmp_or']:04X}", f"lda #${params['tmp_eq']:04X}", "sta z:qc_c",
+        f"lda a:qcg+${params['trace_frac']:04X}", f"cmp a:qcg+${params['one']:04X}", "beq @Visible",
+        f"stz a:qcg+${params['tmp_eq']:04X}", f"ldx #${params['zero']:04X}", f"ldy #${ret_zero_pc:04X}", "bra @Return",
+        "@Visible:", "lda #$0040", f"sta a:qcg+${params['tmp_eq']:04X}", f"ldx #${params['one']:04X}", f"ldy #${ret_one_pc:04X}",
         "@Return:", "sty z:qc_pc", "lda z:qc_budget", "sec", "sbc #5", "sta z:qc_budget",
         "jmp QCOpReturnCopy", "@Interpret:", "jmp QuakeCDispatch", "@Fault:", "rts",
         "QCVisibleTailEnd:",
     )
 
 
-def linked_ai_blocks(records, source, fields, globals_bytes, reserved=()):
+def linked_ai_blocks(records, source, fields, globals_bytes, reserved=(), *, allow_missing=False):
     by_source = {statement: int(offset) // 8 for offset, statement in source.items()}
     occupied = set(reserved)
     blocks = {}
     for statement, opcodes in BLOCKS.items():
         if statement not in by_source:
+            if allow_missing:
+                continue
             raise ValueError(f"missing stock AI block at statement {statement}")
         start = by_source[statement]
         block = records[start:start + len(opcodes)]
@@ -229,7 +264,8 @@ def _range_return(value, following, charge):
             "jml QCOpReturnCopy")
 
 
-def prove_squared_range(records, source, functions, globals_data, writable, literal_calls, indexed):
+def prove_squared_range(records, source, functions, globals_data, writable, literal_calls, indexed,
+                        *, frame=0x036C, tests=RANGE_TESTS):
     """Prove the discarded length stays within the restored range frame."""
     by_source = {statement: int(offset) // 8 for offset, statement in source.items()}
     first = by_source.get(730)
@@ -238,7 +274,7 @@ def prove_squared_range(records, source, functions, globals_data, writable, lite
     end = first + 22
     begin_pc, end_pc = 8 * first, 8 * end
     frames = {row[:6] for row in functions if begin_pc <= row[0] < end_pc}
-    if frames != {(first * 8, 0x036C, 16, 1, 0, 2)}:
+    if frames != {(first * 8, frame, 16, 1, 0, 2)}:
         return None
     if first == 0 or records[first - 1][0] not in (0, 86, 122, 0xFFFF):
         return None
@@ -252,7 +288,7 @@ def prove_squared_range(records, source, functions, globals_data, writable, lite
     descriptor = literal_calls.get(call)
     if descriptor is None or indexed[descriptor:descriptor+2] != b"\xf4\xff":
         return None
-    thresholds = [bound for bound, _, _ in RANGE_TESTS]
+    thresholds = [bound for bound, _, _ in tests]
     if any(bound in writable or bound + 2 > len(globals_data) for bound in thresholds):
         return None
     bounds = tuple(unpack_from("<h", globals_data, bound)[0] for bound in thresholds)
@@ -261,29 +297,116 @@ def prove_squared_range(records, source, functions, globals_data, writable, lite
     return call, bounds
 
 
-def _render_squared_range(call, bounds):
+def prove_castle_range(records, source, functions, globals_data, writable, literal_calls, indexed, vector_calls):
+    """Only replace the castle's vlen and its exact conditional return sequence."""
+    by_source = {statement: int(offset) // 8 for offset, statement in source.items()}
+    first = by_source.get(730)
+    if first is None or any(by_source.get(730 + i) != first + i for i in range(22)):
+        return None
+    begin_pc, end_pc = 8 * first, 8 * (first + 22)
+    frames = [row[:6] for row in functions if begin_pc <= row[0] < end_pc]
+    if len(frames) != 1 or frames[0][0] != begin_pc or frames[0][2:] != (16, 1, 0, 2):
+        return None
+    frame = frames[0][1]
+    call = by_source[740]
+    if call not in vector_calls or call < 2 or call + 12 > len(records):
+        return None
+    window = records[call - 2 : call + 12]
+    # Verify SUB_V -> STORE_V(PARM0) -> CALL1(vlen) -> STORE_F(RETURN -> len_local) -> 3x(LT, IFNOT, RETURN) -> RETURN.
+    if (window[0][0] != 18 or window[1] != (64, window[0][3], 8, 0)
+            or window[2][0] != 104 or window[2][2:] != (0, 0)
+            or window[3][0] != 62 or window[3][1] != 2 or window[3][3] != 0):
+        return None
+    len_local = window[3][2]
+    if not frame <= len_local < frame + 16:
+        return None
+    tests = []
+    for i in range(1, 4):
+        lt_row, ifnot_row, ret_row = window[3 * i + 1 : 3 * i + 4]
+        if (lt_row[0] != 44 or lt_row[1] != len_local
+                or ifnot_row != (100, lt_row[3], 8 * (call + 2 + 3 * i), 0)
+                or ret_row[0] != 86 or ret_row[2:] != (0, 0)):
+            return None
+        tests.append((lt_row[2], lt_row[3], ret_row[1]))
+    far_row = window[13]
+    if far_row[0] != 86 or far_row[2:] != (0, 0):
+        return None
+    far_val = far_row[1]
+    tests = tuple(tests)
+    if any(off % 2 or off + 2 > len(globals_data)
+           for t in tests for off in t) or far_val % 2 or far_val + 2 > len(globals_data):
+        return None
+    proof = prove_squared_range(records, source, functions, globals_data, writable, literal_calls, indexed,
+                                frame=frame, tests=tests)
+    if not proof:
+        return None
+    # Nonrecursive frame elision can leave locals in place after return.
+    # Reject any other reference to the discarded scalar length.
+    if any(len_local in row[1:] for row in records[:call - 2] + records[call + 12:]):
+        return None
+    return proof[0], proof[1], tests, far_val
+
+
+def castle_range_entry(records, proof, globals_bytes):
+    """Fold SUB_V and STORE_V into a proved Castle vlen call."""
+    call = proof[0]
+    op, a, b, c = records[call - 2]
+    # The interleaved argument stores must not overwrite an operand or result.
+    if (op != 18 or records[call - 1] != (64, c, 8, 0)
+            or any(t % 2 or not 14 <= t <= globals_bytes - 6 for t in (a, b, c))):
+        return {}
+    # Dispatch charged SUB_V. Leave STORE_V and CALL1 independently enterable
+    # and keep the original exhaustion point when either charge would fail.
+    body = [*_guard_budget(3, "QCLinkedOp9"), "sbc #2", "sta z:qc_budget",
+            f"ldy #${b:04X}", "sty z:qc_b", f"ldy #${c:04X}", "sty z:qc_c"]
+    for i in (0, 2, 4):
+        body.extend((f"lda a:qcg+${a+i:04X}", "sec", f"sbc a:qcg+${b+i:04X}",
+                     f"sta a:qcg+${c+i:04X}", f"sta a:qcg+{8+i}"))
+    body.extend((f"ldx #${8*call:04X}", f"lda #${8*(call+1):04X}", "sta z:qc_pc",
+                 "jml QCRangeSquaredLength"))
+    return {call - 2: ("QCLinkedOp9", tuple(body))}
+
+
+def render_castle_range(proof):
+    call, bounds, tests, far_val = proof
+    body = _render_squared_range(call, bounds, tests=tests, far=far_val)
+    return ''.join(f"{line}\n" if line.endswith(':') else f"        {line}\n" for line in body).encode('ascii')
+
+
+def _render_squared_range(call, bounds, *, tests=RANGE_TESTS, far=0x012C, axis_gate=False):
     # CALL and the argument copy already ran their budget checks. The skipped
     # STORE_F targets the saved local frame. RETURN overwrites all ABI words.
     body = ["lda z:qc_budget", "cmp #9", "bcc @Original",
             "lda a:qcg+QC_GLOBAL_SELF", ".ifdef QC_EXPLOBOX",
             "cmp #QC_EXPLOBOX", "beq @Original", ".endif",
             "cmp #QC_GRUNT", "bcc @Original", "cmp #QC_GRUNT_DROP", "bcc @Squared",
-            "@Original:", "jml QCOpCallDescriptorStore", "@Squared:",
-            "jsl GruntRangeSquareSum", "bcc :+", "jmp @Far", ":"]
+            "@Original:", "jml QCOpCallDescriptorStore", "@Squared:"]
+    if axis_gate:
+        # All proved tests are strict. One large component already fails them
+        # all. Otherwise every magnitude fits the unshifted square kernel.
+        limit = max(bounds)
+        body.extend((".if (.defined(PLAYABLE_E1M1_TRACE_LAYOUT) || .defined(PLAYABLE_E1M2_OBLIQUE_OPT)) && .defined(PLAYABLE_MAP_ID)",
+                     "QCRangeFastPath:"))
+        for offset in (0, 2, 4):
+            body.extend((f"lda a:qcg+{8 + offset}", "bpl :+", "eor #$ffff", "inc", ":",
+                         f"cmp #${limit:04X}", "bcs @Outside", f"sta a:gr_vector+{offset}"))
+        body.extend(("jsl GruntSquareAllThreeFitted", "bra :+", "@Outside:", "jmp @Far", ":", ".else"))
+    body.extend(("jsl GruntRangeSquareSum", "bcc :+", "jmp @Far", ":"))
+    if axis_gate:
+        body.append(".endif")
     tail = call + 2
-    for index, (bound, (_, result, value)) in enumerate(zip(bounds, RANGE_TESTS, strict=True)):
+    for index, (bound, (_, result, value)) in enumerate(zip(bounds, tests, strict=True)):
         square = bound * bound
         following = 8 * (tail + 3 * (index + 1))
-        body.extend((f"ldy #${result:04X}", "sty z:qc_c",
-                     "lda a:gr_sum_hi", f"cmp #${square >> 16:04X}", "bcc :+", "bne :++",
+        body.extend(("lda a:gr_sum_hi", f"cmp #${square >> 16:04X}", "bcc :+", "bne :++",
                      "lda a:gr_sum_lo", f"cmp #${square & 0xFFFF:04X}", "bcs :++",
-                     ":", "lda #$0040", f"sta a:qcg+${result:04X}",
+                     ":", f"ldy #${result:04X}", "sty z:qc_c", "lda #$0040", f"sta a:qcg+${result:04X}",
                      *_range_return(value, following, 2 + 2 * (index + 1)),
                      ":", f"stz a:qcg+${result:04X}"))
     body.extend(("bra @ReturnFar", "@Far:"))
-    body.extend(f"stz a:qcg+${result:04X}" for _, result, _ in RANGE_TESTS)
-    body.extend(("@ReturnFar:", f"ldy #${RANGE_TESTS[-1][1]:04X}", "sty z:qc_c",
-                 *_range_return(0x012C, 8 * (tail + 10), 8)))
+    body.extend(f"stz a:qcg+${result:04X}" for _, result, _ in tests)
+    body.extend(("@ReturnFar:", f"ldy #${tests[-1][1]:04X}", "sty z:qc_c",
+                 *_range_return(far, 8 * (tail + 10), 8)))
     return body
 
 
@@ -305,11 +428,16 @@ def render_ai_blocks(blocks, fallbacks, special_bodies=None, squared_range=None,
         body.extend(line if line == ":" else "        " + line for line in instructions)
     if visible_tail:
         near.extend(line if line.endswith(":") else "        " + line
-                    for line in _render_visible_tail(visible_tail[1]))
+                    for line in _render_visible_tail(*visible_tail))
     if squared_range is not None:
         body.append("QCRangeSquaredLength:")
+        if len(squared_range) == 4:
+            call, bounds, tests, far_val = squared_range
+            range_body = _render_squared_range(call, bounds, tests=tests, far=far_val, axis_gate=True)
+        else:
+            range_body = _render_squared_range(*squared_range, axis_gate=True)
         body.extend(line if line.endswith(":") else "        " + line
-                    for line in _render_squared_range(*squared_range))
+                    for line in range_body)
     near.extend(cfg[0])
     body.extend(cfg[1])
     body.extend((f'.assert * - QCAIBlocksStart <= {ROM_BYTES}, error, "AI blocks exceed their ROM reservation"',))

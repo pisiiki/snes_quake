@@ -19,6 +19,12 @@ DeathViewEye:
         beq     @Lower
         bpl     @Bind
 @Lower:
+.ifdef PANEL_CHR_SEEK
+        ; An exit on the fatal tick owns the camera for both passes.
+        lda     f:intermission_phase
+        cmp     #2
+        beq     @Bind
+.endif
         inx
 @Bind:
         cpx     a:render_death_view

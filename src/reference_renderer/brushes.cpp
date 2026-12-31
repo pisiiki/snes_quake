@@ -1,4 +1,5 @@
 #include "brushes.hpp"
+#include "frame_textures.hpp"
 #include "world.hpp"
 #include "turbulence.hpp"
 #include "geometry.hpp"
@@ -557,7 +558,8 @@ ExactTextureSample sample_brush_texture(
         s,
         t,
         texture.turbulent,
-        texture.turbulent ? sample_source_turbulent_texture(texture, s, t, server_time) : index
+        texture.turbulent ? sample_source_turbulent_texture(texture, s, t, server_time) : index,
+        static_cast<std::size_t>(texture_id)
     };
 }
 
@@ -636,7 +638,7 @@ void write_brush_pixel(
 {
     const auto pixel = logical_pixel_index(x, y);
     const auto& face = model.faces.at(local_face);
-    const auto sample = sample_brush_texture(
+    auto sample = sample_brush_texture(
         world,
         scene,
         model,
@@ -646,6 +648,8 @@ void write_brush_pixel(
         server_time,
         entity.freeze_texture_animation
     );
+    if (auto* capture = FrameTextureCapture::active)
+        capture->source(pixel, world.textures.at(sample.texture_id), 0, sample, server_time);
     frame.faces[pixel] = face.source_face;
     frame.entities[pixel] = entity.entity;
     frame.models[pixel] = entity.inline_model;
@@ -784,16 +788,17 @@ ReferenceFrame render_source_reference_with_brushes(
     std::size_t sample_index,
     double server_time,
     bool flat,
-    bool enabled
+    bool enabled,
+    bool mipmaps
 )
 {
     if (!enabled)
     {
-        return render_source_reference(world, world_bvh, camera, flat, server_time);
+        return render_source_reference(world, world_bvh, camera, flat, server_time, mipmaps);
     }
     require_translation_only(entities, sample_index);
     const auto view = source_view_transform(camera);
-    auto frame = render_source_reference(world, world_bvh, camera, flat, server_time);
+    auto frame = render_source_reference(world, world_bvh, camera, flat, server_time, mipmaps);
     compose_source_brushes(world, scene, entities, sample_index, server_time, flat, view, frame);
     return frame;
 }
@@ -826,7 +831,8 @@ ReferenceFrame render_source_reference_with_brushes(
     std::size_t sample_index,
     bool flat,
     bool enabled,
-    std::optional<double> surface_time
+    std::optional<double> surface_time,
+    bool mipmaps
 )
 {
     if (sample_index >= replay.row_count())
@@ -844,7 +850,8 @@ ReferenceFrame render_source_reference_with_brushes(
         sample_index,
         server_time,
         flat,
-        enabled
+        enabled,
+        mipmaps
     );
 }
 

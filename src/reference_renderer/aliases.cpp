@@ -82,14 +82,14 @@ int alias_world_height(const AliasSprite& sprite)
     return sprite.world_height == 0 ? sprite.height : sprite.world_height;
 }
 
-std::size_t alias_fly_row(const AliasAssets& assets, const Camera& camera)
+std::size_t alias_view_row(const AliasAssets& assets, const Camera& camera)
 {
-    if (assets.rows.size() < kAliasFlyRowCount)
+    if (assets.rows.size() < kAliasViewCount)
     {
-        fail("QBA1 has no complete eight-angle fly row set");
+        fail("QBA1 has no complete eight-angle view row set");
     }
     const auto orbit = static_cast<std::size_t>(((table_index(camera.yaw) + 16) >> 5) & 7);
-    return assets.rows.size() - kAliasFlyRowCount + orbit;
+    return assets.rows.size() - kAliasViewCount + orbit;
 }
 
 std::uint64_t alias_read_u64(std::span<const std::uint8_t> bytes, std::size_t offset)
@@ -172,7 +172,7 @@ AliasAssets load_alias_assets(const fs::path& directory)
         return offset + size <= package_bytes &&
                offset / kAliasHalfbankBytes == (offset + size - 1) / kAliasHalfbankBytes;
     };
-    if (row_count < kAliasFlyRowCount ||
+    if (row_count < kAliasViewCount ||
         static_bytes != static_cast<std::size_t>(static_count) * kAliasStateBytes ||
         !directory_fits(row_directory, static_cast<std::size_t>(row_count) * kAliasRowBytes) ||
         !directory_fits(sprite_directory, static_cast<std::size_t>(sprite_count) * kAliasSpriteBytes))
@@ -226,6 +226,7 @@ AliasAssets load_alias_assets(const fs::path& directory)
             fail("QBA1 sprite has an empty projected extent");
         }
         const auto pixel_offset = alias_location_offset(bank, address, pixel_count, storage);
+        sprite.pixel_offset = pixel_offset;
         sprite.pixels.reserve(pixel_count);
         for (std::size_t pixel = 0; pixel < pixel_count; ++pixel)
         {
@@ -245,7 +246,7 @@ AliasAssets load_alias_assets(const fs::path& directory)
     assets.rows.reserve(row_count);
     for (std::size_t row_index = 0; row_index < row_count; ++row_index)
     {
-        const bool fly = row_index >= row_count - kAliasFlyRowCount;
+        const bool view_row = row_index >= row_count - kAliasViewCount;
         const auto offset = row_directory + row_index * kAliasRowBytes;
         const auto state_bank = bytes[offset];
         const auto state_count = bytes[offset + 1];
@@ -274,14 +275,14 @@ AliasAssets load_alias_assets(const fs::path& directory)
                 const auto base = alias_sprite_id(parsed);
                 if (base >= assets.sprites.size() ||
                     ((parsed.sprite & kAliasDirectionalTag) != 0 &&
-                     ((!fly && !level_schema) || base + kAliasFlyRowCount > assets.sprites.size())))
+                     ((!view_row && !level_schema) || base + kAliasViewCount > assets.sprites.size())))
                 {
                     fail("QBA1 state names an invalid sprite range");
                 }
                 if ((parsed.sprite & kAliasDirectionalTag) != 0)
                 {
                     const auto& first_view = assets.sprites[base];
-                    for (std::size_t view = 0; view < kAliasFlyRowCount; ++view)
+                    for (std::size_t view = 0; view < kAliasViewCount; ++view)
                     {
                         const auto& candidate = assets.sprites[base + view];
                         if (candidate.model != first_view.model || candidate.frame != first_view.frame ||
@@ -332,28 +333,28 @@ AliasAssets load_alias_assets(const fs::path& directory)
         }
         assets.rows.push_back(std::move(row));
     }
-    bool fly_facing_loaded = false;
+    bool facing_loaded = false;
     if (metadata_info)
     {
         const auto& metadata = *metadata_info;
         const auto& format = metadata.at("format");
-        const auto facing_bytes = level_schema ? kAliasFlyFacingBytes : format.at("flyFacingRecordBytes").get<std::size_t>();
+        const auto facing_bytes = level_schema ? kAliasFacingBytes : format.at("flyFacingRecordBytes").get<std::size_t>();
         if (level_schema && format.contains("flyFacingRecordBytes") &&
-            format.at("flyFacingRecordBytes").get<std::size_t>() != kAliasFlyFacingBytes)
+            format.at("flyFacingRecordBytes").get<std::size_t>() != kAliasFacingBytes)
             fail("level alias facing record width differs from its fixed binary ABI");
         const auto facing_count = format.at("flyFacingRecordCount").get<std::size_t>();
         const auto facing_offset = format.at("flyFacingPackageOffset").get<std::size_t>();
-        if (facing_bytes != kAliasFlyFacingBytes || facing_offset + facing_count * facing_bytes > bytes.size())
+        if (facing_bytes != kAliasFacingBytes || facing_offset + facing_count * facing_bytes > bytes.size())
         {
-            fail("QBA1 fly-facing table is invalid");
+            fail("QBA1 directional table is invalid");
         }
-        const auto first_fly_row = level_schema ? 0 : assets.rows.size() - kAliasFlyRowCount;
-        for (std::size_t row_index = first_fly_row; row_index < assets.rows.size(); ++row_index)
+        const auto first_view_row = level_schema ? 0 : assets.rows.size() - kAliasViewCount;
+        for (std::size_t row_index = first_view_row; row_index < assets.rows.size(); ++row_index)
         {
             auto& states = assets.rows[row_index].dynamic_states;
             if (states.size() != facing_count)
             {
-                fail("QBA1 fly row disagrees with the facing table");
+                fail("QBA1 view row disagrees with the facing table");
             }
             for (std::size_t state = 0; state < states.size(); ++state)
             {
@@ -361,7 +362,7 @@ AliasAssets load_alias_assets(const fs::path& directory)
                 states[state].yaw_cos_q6 = static_cast<std::int8_t>(bytes[facing_offset + state * facing_bytes + 1]);
             }
         }
-        fly_facing_loaded = true;
+        facing_loaded = true;
         if (level_schema)
         {
             // Standalone levels retain the same binary facing ABI and do not
@@ -427,13 +428,13 @@ AliasAssets load_alias_assets(const fs::path& directory)
             }
         }
     }
-    if (!fly_facing_loaded && std::ranges::any_of(assets.rows, [](const AliasRow& row) {
+    if (!facing_loaded && std::ranges::any_of(assets.rows, [](const AliasRow& row) {
             return std::ranges::any_of(row.dynamic_states, [](const AliasState& state) {
                 return (state.sprite & kAliasDirectionalTag) != 0;
             });
         }))
     {
-        fail("QBA1 directional states require fly-facing metadata");
+        fail("QBA1 directional states require directional metadata");
     }
     return assets;
 }
@@ -494,7 +495,6 @@ void compose_alias_billboards(
     const AliasAssets& assets,
     std::size_t sample_index,
     AliasCoverage* coverage,
-    std::optional<std::uint8_t> fly_rotation,
     const SourceAliasPlacementAt& source_placement
 )
 {
@@ -541,7 +541,6 @@ void compose_alias_billboards(
             frame.lightmap_texture_levels[pixel] = 0;
             frame.untextured_lightmap_indices[pixel] = kUntexturedBrightIndex;
         },
-        fly_rotation,
         source_placement
     );
     refresh_alias_frame_summary(frame);

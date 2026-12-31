@@ -3,6 +3,7 @@
 
 .segment "GSU_AUX_CODE"
 
+.ifndef PLAYABLE_EMPTY_COMPOSED
 ; Preserve every established GSU_BRUSH_CODE address: its world-token call site
 ; targets this cold wrapper without growing the overlay. Misses tail-call the
 ; unchanged world-face routine; hits duplicate only the state needed to render.
@@ -108,6 +109,7 @@ TextureTryRenderComposedFaceMiss:
         move    R0, #0
         bra     TextureTryRenderComposedFaceReturn
         nop
+.endif
 
 ; These dedicated low-RAM route words survive clip/project scratch and the
 ; endpoint stage. Jobs publish the ordinary pair once; a composed hit swaps in
@@ -122,9 +124,8 @@ TexturePublishOrdinaryQ12Routes:
         iwt     R3, #TextureDivideQ12Prepared
 .if .defined(PAIR_CACHED_T4_LOOP) && .defined(PLAYABLE_EMPTY_COMPOSED)
         GSU_ABSOLUTE_GOTO InitShortCarryPairsBank1
-TexturePublishComposedQ12Routes:
-        .res 11, $01
 .else
+  .ifndef PLAYABLE_EMPTY_COMPOSED
         bra     TexturePublishQ12RoutesStore
         nop
 TexturePublishComposedQ12Routes:
@@ -133,36 +134,24 @@ TexturePublishComposedQ12Routes:
         iwt     R3, #TextureComposedDivideQ12Prepared
         bra     TexturePublishQ12RoutesStore
         nop
-.endif
 TexturePublishQ12RoutesWithoutComposed:
         ; Publish the ordinary projective helpers when composed-surface reuse
         ; is unavailable. CPU dispatch restores exact technique eligibility
         ; before the next frame starts.
         move    R0, #0
         sm      (TEXTURE_COMPOSED_ALLOWED), R0
+  .endif
 TexturePublishQ12RoutesStore:
         sm      (TEXTURE_Q12_LOOKUP_ROUTINE), R1
         sm      (TEXTURE_Q12_LOADED_ROUTINE), R2
         sm      (TEXTURE_Q12_PREPARED_ROUTINE), R3
         ret
         nop
-
-; Return R0=1 after publishing the eight-byte descriptor for the source face.
-; R0=0 is the no-hit path, which leaves normal material setup to the caller.
-.if .defined(QUAKE_MSU_CACHE) .and (BSP_RENDER_SCALE = 2)
-        ; Keep the ordinary AUX overlay and pinned cache window addresses.
-        .res $66, $01
-.pushseg
-.segment "GSU_MSU_CODE"
 .endif
-TextureSelectComposedSurface:
+
 .ifdef PLAYABLE_EMPTY_COMPOSED
-        .assert BSP_COMPOSED_CACHE_SELECTED_FACE_COUNT = 0, error, "Playable composed cache is not empty"
-        move    R7, R11
-        bra     TextureSelectComposedSurfaceMiss
-        nop
   .if .defined(PLAYABLE_LAZY_WORLD_LIGHTMAP) && (BSP_RENDER_SCALE = 2)
-; Use the empty lookup's padding to stream only after geometry survives clipping.
+; Stream only after geometry survives clipping.
 WorldLightmapRasterTarget:
         sm      (TEXTURE_RASTER_RETURN), R11
         jal     TextureLoadFaceLightmap
@@ -171,6 +160,30 @@ WorldLightmapRasterTarget:
   .endif
   .ifdef PLAYABLE_RESIDENT_WORLD_LIGHTMAPS
 TextureLoadResidentWorldLightmap:
+    .if BSP_WORLD_LIGHTMAP_DIRECTORY_RECORD_BYTES = 6
+        ; Signed bank minus $90 is negative for plain grids, 0..15
+        ; for nibble grids and >=16 for a switched pair. Each group
+        ; uses one physical ROM bank fixed by the playable linker.
+        ibt     R1, #$90
+        from    R7
+        sub     R1
+        ibt     R7, #PLAYABLE_RESIDENT_GRID_BANK
+        bmi     @DecodeResident
+        lsr
+        iwt     R7, #($0100 | PLAYABLE_RESIDENT_GRID_BANK)
+      .ifdef CASTLE_GRID_BANK
+        sub     #8
+        bmi     @DecodeResident
+        nop
+        ibt     R7, #CASTLE_GRID_BANK
+        ibt     R1, #$40
+        from    R4                       ; Width from the directory decode.
+        or      R1
+        sm      (LIGHTMAP_WIDTH), R0
+      .endif
+@DecodeResident:
+        .assert * - TextureLoadResidentWorldLightmap <= 29, error, "Resident decoder exceeds X3 window"
+    .else
         ibt     R1, #$7F
         with    R7
         and     R1
@@ -189,16 +202,23 @@ TextureLoadResidentWorldLightmap:
         or      R1
 @DecodeResident:
     .endif
+    .endif
         QuakeDecodeWorldLightmap TextureLoadFaceLightmapCache
         GSU_ABSOLUTE_GOTO TextureLoadFaceLightmapAddressReady
   .endif
   .ifdef PLAYABLE_BRUSH_PROJECTED_X_BOUNDS
-        ; E1M1's empty composed lookup leaves this PRAM window unused.
         .include "quake/BrushProjectedXBounds.sgs"
   .endif
-        ; Keep the established miss/return labels and following cache alignment.
-        .res $5E - (* - TextureSelectComposedSurface), $01
 .else
+; Return R0=1 after publishing the eight-byte descriptor for the source face.
+; R0=0 is the no-hit path, which leaves normal material setup to the caller.
+.if .defined(QUAKE_MSU_CACHE) .and (BSP_RENDER_SCALE = 2)
+        ; Keep the ordinary AUX overlay and pinned cache window addresses.
+        .res $66, $01
+.pushseg
+.segment "GSU_MSU_CODE"
+.endif
+TextureSelectComposedSurface:
 .if .defined(QUAKE_MSU_CACHE) .and (BSP_RENDER_SCALE = 2)
         .assert .loword(TextureSelectComposedSurface) = MSU_SURFACE_LOOKUP_OFFSET, lderror, "MSU lookup moved"
 .endif
@@ -258,7 +278,6 @@ TextureSelectComposedSurfacePublish:
         jal     TexturePublishComposedQ12Routes
         nop
         move    R0, #1
-.endif
 TextureSelectComposedSurfaceReturn:
         move    R11, R7
         ret
@@ -269,39 +288,28 @@ TextureSelectComposedSurfaceMiss:
 .if .defined(QUAKE_MSU_CACHE) .and (BSP_RENDER_SCALE = 2)
 .popseg
 .endif
+.endif
 
-; R5/R6 are the first exact Q4 coordinate and R10 addresses the remaining
-; block coordinates. Keep setup and sampling resident across adjacent blocks.
+; The manifest names this pinned bank-$70 slot after its standalone owner.
+; Playable builds dedicate it to world masks and cold arithmetic helpers.
 .align GSU_CACHE_LINE_BYTES, $01
-TextureComposedSpanStart:
 GSU_CACHE_KERNEL_BEGIN GSU_ComposedSurfaceCache
-.assert TextureComposedSpanStart = GSU_ComposedSurfaceCache, lderror, "Composed entry precedes CACHE"
 .ifdef PLAYABLE_EMPTY_COMPOSED
-; Composed surfaces are disabled on playable builds; reuse this pinned
-; bank-$70 RAM slot for FlyWorldMaskClaimBytes so WorldPairedCache and
-; FlatMonotoneRaster reclaim 91 bytes of 512-byte cache RAM.
-TextureComposedDivideQ12Lookup:
-TextureComposedDivideQ12Prepared:
-TextureComposedDivideQ12Loaded:
-TextureComposedLightmapBlock8Setup:
-TextureComposedBlock8CoordinatesReady:
-TextureComposedCoordinateStateSetup:
-TextureComposedCarryFinish:
         ret
-  .if FLY_MASK_BATCH_WORLD_CLAIMS
-FlyWorldMaskClaimBytes:
+  .if OCCLUSION_MASK_BATCH_WORLD_CLAIMS
+WorldMaskClaimBytes:
         ; Keep CBR on the caller's edge-walker cache across scanlines.
-        ; Caller passes R0 = FLY_MASK_WORLD_ROW_MODE >> 1 (1=behind world, 2=in-front).
+        ; Caller passes R0 = OCCLUSION_MASK_WORLD_ROW_MODE >> 1 (1=behind world, 2=in-front).
         dec     R0
-        bne     FlyMaskInFrontBytes
+        bne     OcclusionMaskInFrontBytes
         nop
-        FLY_WORLD_MASK_CLAIM_BYTES
+        WORLD_MASK_CLAIM_BYTES
 
 ; Certified in-front span (0 <= left,right <= alias_depth): claim unclaimed
 ; world bits (mode=5) and/or set occluder mask bits (mode=4/5) at 8 pixels/byte
-; without per-pixel perspective divides.
-FlyMaskInFrontBytes:
-        lm      R7, (FLY_MASK_LAST_X)
+; without per-pixel perspective divides. Caller passes R5=mode (4/5), R7=last_x.
+OcclusionMaskInFrontBytes:
+        move    R9, R5
         sub     R0
         sub     R1
         to      R1
@@ -315,13 +323,10 @@ FlyMaskInFrontBytes:
         add     R0
         to      R12
         sub     #1
-        iwt     R10, #FLY_MASK_BITS
+        iwt     R10, #OCCLUSION_MASK_BITS
         with    R10
         add     R6
-        iwt     R11, #FLY_MASK_WORLD_BITS
-        with    R11
-        add     R6
-        lm      R5, (FLY_MASK_REMAINING)
+        lm      R5, (OCCLUSION_MASK_REMAINING)
         ibt     R8, #0
         move    R0, #BSP_GSU_ROM2_BANK
         romb
@@ -332,15 +337,18 @@ FlyMaskInFrontBytes:
         to      R13
         sub     R2
         move    R2, R1
-        iwt     R1, #.loword(.ident("FlyMaskPopcountTable"))
-        iwt     R6, #$00FF
-        lm      R0, (FLY_MASK_WORLD_ROW_MODE)
+        iwt     R1, #.loword(.ident("OcclusionMaskPopcountTable"))
+        from    R9
         and     #1
-        beq     FlyMaskInFrontStartBrush
+        beq     OcclusionMaskInFrontStartBrush
         nop
-        lm      R9, (FLY_MASK_WORLD_REMAINING)
+        iwt     R11, #OCCLUSION_MASK_WORLD_BITS
+        with    R11
+        add     R6
+        iwt     R6, #$00FF
+        lm      R9, (OCCLUSION_MASK_WORLD_REMAINING)
         moves   R13, R13
-FlyMaskInFrontClipLast:
+OcclusionMaskInFrontClipLast:
         bne     @ByteReady
         nop
         with    R2
@@ -350,14 +358,13 @@ FlyMaskInFrontClipLast:
         move    R3, R0
         not
         and     R2
-        beq     FlyMaskInFrontAdvance
+        beq     OcclusionMaskInFrontAdvance
         nop
         to      R14                     ; gsu-lint: allow-r14-rom-buffer
         add     R1
         move    R2, R0
-        to      R3
         or      R3
-        moveb   (R11), R3
+        moveb   (R11), R0
         getb
         with    R9
         sub     R0
@@ -365,30 +372,30 @@ FlyMaskInFrontClipLast:
         move    R3, R0
         not
         and     R2
-        beq     FlyMaskInFrontAdvance
+        beq     OcclusionMaskInFrontAdvance
         nop
         to      R14                     ; gsu-lint: allow-r14-rom-buffer
         add     R1
         ibt     R8, #1
-        to      R3
         or      R3
-        moveb   (R10), R3
+        moveb   (R10), R0
         getb
         with    R5
         sub     R0
-FlyMaskInFrontAdvance:
+OcclusionMaskInFrontAdvance:
         inc     R10
         inc     R11
         move    R2, R6
         dec     R13
-        bpl     FlyMaskInFrontClipLast
+        bpl     OcclusionMaskInFrontClipLast
         nop
-        sm      (FLY_MASK_WORLD_REMAINING), R9
-        bra     FlyMaskInFrontRowExit
+        sm      (OCCLUSION_MASK_WORLD_REMAINING), R9
+        bra     OcclusionMaskInFrontRowExit
         nop
-FlyMaskInFrontStartBrush:
+OcclusionMaskInFrontStartBrush:
+        iwt     R6, #$00FF
         moves   R13, R13
-FlyMaskInFrontBrushClipLast:
+OcclusionMaskInFrontBrushClipLast:
         bne     @BrushByteReady
         nop
         with    R2
@@ -403,9 +410,8 @@ FlyMaskInFrontBrushClipLast:
         to      R14                     ; gsu-lint: allow-r14-rom-buffer
         add     R1
         ibt     R8, #1
-        to      R3
         or      R3
-        moveb   (R10), R3
+        moveb   (R10), R0
         getb
         with    R5
         sub     R0
@@ -413,59 +419,55 @@ FlyMaskInFrontBrushClipLast:
         inc     R10
         move    R2, R6
         dec     R13
-        bpl     FlyMaskInFrontBrushClipLast
+        bpl     OcclusionMaskInFrontBrushClipLast
         nop
-FlyMaskInFrontRowExit:
-        GSU_ABSOLUTE_GOTO FlyMaskInFrontRowTail
-FlyMaskRowDone:
-        sm      (FLY_MASK_X), R7
-        GSU_ABSOLUTE_GOTO FlyBrushMaskNextRow
+OcclusionMaskInFrontRowExit:
+        GSU_ABSOLUTE_GOTO OcclusionMaskInFrontRowTail
+OcclusionMaskRowDone:
+        GSU_ABSOLUTE_GOTO BrushMaskNextRow
 
-; Shared row-depth classifier for world (R4=1) and brush (R4=0) alias-mask spans.
+; Shared row-depth classifier for world (R4<0) and brush (R4>=0) alias-mask spans.
 ; Detects both strictly-behind and strictly-in-front spans to bypass divides.
-; Caller passes R5 = TEXTURE_BASE_DEPTH, R3 = TEXTURE_RIGHT_SHADE; returns R5 = row mode.
-FlyWorldMaskPrepareRowDepthExt:
-        ibt     R4, #1
-        bra     FlyMaskClassifyRowDepth
+; Caller passes R5 = TEXTURE_BASE_DEPTH, R3 = TEXTURE_RIGHT_SHADE, R4 = OCCLUSION_MASK_LINK;
+; returns R5 = row mode.
+WorldMaskPrepareRowDepthExt:
+        ibt     R4, #$FF
+        bra     OcclusionMaskClassifyRowDepthExt
         nop
-FlyBrushMaskPrepareRowDepthExt:
+BrushMaskPrepareRowDepthExt:
         ibt     R4, #0
-FlyMaskClassifyRowDepth:
+OcclusionMaskClassifyRowDepthExt:
         moves   R2, R2
-        bmi     FlyMaskRowDepthFallback
+        bmi     OcclusionMaskRowDepthFallback
         nop
         move    R0, R5
         to      R1
         or      R3
-        bmi     FlyMaskRowDepthFallback
+        bmi     OcclusionMaskRowDepthFallback
         nop
-        lm      R1, (FLY_MASK_DEPTH)
+        lm      R1, (OCCLUSION_MASK_DEPTH)
         moves   R1, R1
-        bmi     FlyMaskRowDepthFallback
+        bmi     OcclusionMaskRowDepthFallback
         nop
         from    R1
         cmp     R0
-        bcs     FlyMaskCheckFront
+        bcs     OcclusionMaskCheckFront
         nop
         from    R1
         cmp     R3
-        bcs     FlyMaskRowDepthFallback
+        bcs     OcclusionMaskRowDepthFallback
         nop
         ; Both endpoints strictly behind alias (left > alias && right > alias).
-        dec     R4
-        bmi     FlyBrushMaskSkipBehindRow
+        moves   R4, R4
+        bpl     OcclusionMaskRowDone
         nop
         ibt     R5, #3
-        bra     FlyMaskPublishRowMode
+        ret
         nop
-FlyBrushMaskSkipBehindRow:
-        lm      R7, (FLY_MASK_LAST_X)
-        bra     FlyMaskRowDone
-        nop
-FlyMaskCheckFront:
+OcclusionMaskCheckFront:
         from    R1
         cmp     R3
-        bcc     FlyMaskRowDepthFallback
+        bcc     OcclusionMaskRowDepthFallback
         nop
         ; Both endpoints in front of alias (0 <= left,right <= alias).
         ; Store max(left, right) in TEXTURE_BASE_DEPTH for conservative ceiling.
@@ -474,18 +476,66 @@ FlyMaskCheckFront:
         nop
         move    R0, R3
 :       sm      (TEXTURE_BASE_DEPTH), R0
-        from    R4
-        to      R5
-        add     #4                      ; 4=brush in-front, 5=world in-front.
-FlyMaskPublishRowMode:
-        sm      (FLY_MASK_WORLD_ROW_MODE), R5
+        ibt     R5, #4                  ; 4=brush in-front, 5=world in-front.
+        moves   R4, R4
+        bpl     OcclusionMaskPublishRowMode
+        nop
+        inc     R5
+OcclusionMaskPublishRowMode:
         ret
-FlyMaskRowDepthFallback:
-        move    R5, R4
-        sm      (FLY_MASK_WORLD_ROW_MODE), R4
+        nop
+OcclusionMaskRowDepthFallback:
+        sm      (OCCLUSION_MASK_X), R6
+        sm      (OCCLUSION_MASK_LAST_X), R7
+        sm      (TEXTURE_BASE_DEPTH), R5
+        from    R3
+        sub     R5
+        sm      (TEXTURE_DELTA_DEPTH), R0
+        sm      (BRUSH_ARBITER_SCREEN_DEN), R2
+        ibt     R5, #0                  ; 0=brush per-pixel, 1=world per-pixel.
+        moves   R4, R4
+        bpl     :+
+        nop
+        inc     R5
+:       sm      (OCCLUSION_MASK_WORLD_ROW_MODE), R5
         GSU_ABSOLUTE_GOTO TexturePrepareDivideQ12
   .endif
   .ifdef PLAYABLE_E1M1_SHADED_PROJECTOR
+    .ifdef PLAYABLE_COMPACT_Q12_RECIPROCALS
+; Direct compact ROM reciprocal lookup for far vertices (depth >= 2049),
+; preserving R2/R5/R7/R9/R10 with zero RAM spills and one jump back to
+; TextureShadeDepthReady. Ultra-far depths (>= 8193) use the packed tail.
+TextureShadeDepthMissPackedTail:
+        sm      (CONVEX_MIN_Y), R2
+        sm      (CONVEX_CURRENT_PTR), R10
+        iwt     R10, #TextureShadeDepthMissReturn
+        GSU_ABSOLUTE_GOTO TextureDivideQ12PackedTailJump
+TextureShadeDepthMissReturn:
+        lm      R2, (CONVEX_MIN_Y)
+        lm      R10, (CONVEX_CURRENT_PTR)
+        GSU_ABSOLUTE_GOTO TextureShadeDepthReady
+.pushseg
+.segment "GSUCODE"
+      .ifdef PLAYABLE_WORLD_SCREEN_CACHE
+; Shared direct far-vertex lookup for X2/X3 WorldScreenCache (preserves R5/R7/R9/R10
+; and returns via R11 with zero RAM spills and zero cache flush for depth < 8193).
+WorldScreenDepthMissDirect:
+        from    R9
+        to      R1
+        sub     #1
+        iwt     R4, #GSU_DIVIDE_Q12_RECIPROCAL_ENTRIES_PER_BANK
+        from    R1
+        sub     R4
+        bcs     @WorldPackedTail
+        nop
+        GSU_ABSOLUTE_GOTO TextureShadeDepthMissBankReady
+@WorldPackedTail:
+        sm      (CONVEX_CURRENT_PTR), R10
+        iwt     R10, #BuildWorldScreenCacheMissReturnRAM
+        GSU_ABSOLUTE_GOTO TextureDivideQ12PackedTailJump
+      .endif
+.popseg
+    .else
 TextureShadeDepthMissCold:
         sm      (CONVEX_MIN_Y), R2
         move    R2, R9
@@ -496,25 +546,30 @@ TextureShadeDepthMissReturn:
         lm      R2, (CONVEX_MIN_Y)
         lm      R10, (CONVEX_CURRENT_PTR)
         GSU_ABSOLUTE_GOTO TextureShadeDepthReady
+    .endif
   .endif
   .if .defined(PLAYABLE_SHORT_LIGHTMAP_CARRY) && !(.defined(QUAKE_MSU_WORLD_KEEP) && (BSP_RENDER_SCALE = 2))
 .include "quake/TextureDivideUnsignedPlayableFallback.i"
   .endif
   .if (BSP_RENDER_SCALE = 2) || (BSP_RENDER_SCALE = 3)
+    .ifndef ENDPOINT_CACHED_SCREEN_CORRECT
 ; Cold ~15% screen-divide correction for TextureEndpointSampleScreenDivideReady.
-; Placed inside the PLAYABLE_EMPTY_COMPOSED slot for both source and relocated
-; builds so P_GSU_AUX_CODE / P_F3_GSU_AUX_CODE size identically.
 TextureEndpointScreenDivideCorrectCold:
         lm      R9, (CONVEX_MAX_X)
         lm      R0, (CONVEX_MIN_X)
         with    R9
         sub     R0
         move    R10, R11
-        jal     TextureDivideQ12CorrectionCold
+        jal     TextureEndpointDivideCorrect
         move    R11, R10
         GSU_ABSOLUTE_GOTO TextureEndpointSampleFactorReady
+    .endif
   .endif
 .else
+; R5/R6 are the first exact Q4 coordinate and R10 addresses the remaining
+; block coordinates. Keep setup and sampling resident across adjacent blocks.
+TextureComposedSpanStart = GSU_ComposedSurfaceCache
+TextureComposedSpanBody:
         lm      R0, (TEXTURE_ROM_BANK)
         romb
         lm      R5, (TEXTURE_SPAN_S)
@@ -806,8 +861,12 @@ TextureComposedBuildCoordinateTReady:
         .byte   $01                     ; one-byte NOP keeps the cache ABI size
 .endif
 .endif
+.ifndef PLAYABLE_EMPTY_COMPOSED
         .assert * - GSU_ComposedSurfaceCache <= 442, error, "Composed loop exceeds its pinned cache body"
         .res 442 - (* - GSU_ComposedSurfaceCache), $01
+.else
+        .assert * - GSU_ComposedSurfaceCache <= 442, error, "Composed loop exceeds its pinned cache body"
+.endif
 GSU_CACHE_KERNEL_END GSU_ComposedSurfaceCache
 .if .defined(QUAKE_MSU_CACHE) .and (BSP_RENDER_SCALE = 2)
 .pushseg

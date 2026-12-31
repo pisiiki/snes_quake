@@ -71,6 +71,12 @@ def pack_hull(payload, root, planes, selector_offset, selector_base):
         if node % 8 or not 0 <= node < planes:
             raise ValueError(f"invalid packed mover node ${node:04x}")
         tag, front, back, parameter = unpack_from("<4H", payload, node)
+        # The CPU cache slot is local to the native walker. The GSU
+        # consumes the same plane references through its own descriptors.
+        if 0xC000 <= tag < 0xC100:
+            if tag & 0xC1:
+                raise ValueError("invalid moving axial cache offset")
+            tag = 0xC000
         rows[node] = (tag, front, back, parameter)
         pending.extend((front, back))
     guards = [row[3] for row in rows.values() if row[0] == 0xFFF8]

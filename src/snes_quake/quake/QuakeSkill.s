@@ -38,12 +38,21 @@ TryQuakeRespawn:
 
 QueueQuakeRestart:
         RW_assume a16i16
+.ifdef PANEL_CHR_SEEK
+        ; Results reuse the HUD atlas. A warm map boot rebuilds all VRAM.
+        lda     f:intermission_phase
+        cmp     #2
+        bne     :+
+        lda     #PLAYABLE_MAP_ID
+        jmp     PlayableRequestMap
+:
+.endif
         ; Finish the gameplay reload in MainLoop, outside VBlank and FX3.
         lda     #1
         sta     quake_restart_pending
         inc     demo_schedule_revision
 .ifndef QC_QUEUED_INPUT
-        RecenterFlyCameraPose
+        ResetCameraPose
 .endif
         rts
 
@@ -64,7 +73,7 @@ RestartQuakeLevel:
         and     #$7F
         sta     NMITIMEN
         RW      a16
-        RecenterFlyCameraPose
+        ResetCameraPose
         RW      a8
         lda     SFX_nmitimen
         sta     NMITIMEN

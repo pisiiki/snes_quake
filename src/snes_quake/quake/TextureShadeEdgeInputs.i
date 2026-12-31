@@ -63,7 +63,7 @@ TextureIntersectActiveEdgeShadedSampleY:
         from    R6
         sub     R4
         sm      (CONVEX_DELTA_RIGHT), R0
-        move    R0, R1
+        move    R8, R1
         jal     TextureDivideQ12EdgeCachedWindow
 TextureScreenEdgeQuotientReady:
         ; Drop the low two bits to preserve the original promoted Q10 result.
@@ -119,7 +119,7 @@ TextureScreenEdgeQuotientReady:
         from    R6
         sub     R4
         sm      (CONVEX_DELTA_RIGHT), R0
-        move    R0, R1
+        move    R8, R1
         jal     TextureDivideQ12EdgeCachedWindow
 TextureScreenEdgeQuotientReady:
         ; Drop the low two bits to preserve the original promoted Q10 result.

@@ -19,27 +19,34 @@ import time
 from snes_tooling.quake.quake_bsp_brush_assets import VISUAL_TEXTURE_RECORD, decode_runtime_sections
 from snes_tooling.quake.quake_linked_ai_blocks import (
     SEGMENT as AI_BLOCK_SEGMENT, linked_ai_blocks, linked_range_bodies, prove_squared_range, prove_visible_tail,
-    render_ai_blocks, statement_code as ai_statement_code,
+    castle_range_entry, prove_castle_range, render_ai_blocks, render_castle_range, statement_code as ai_statement_code,
 )
 from snes_tooling.quake.quake_linked_ai_cfg import MIN_RESERVATION as AI_CFG_RESERVATION, prove_regions, render_regions
 from snes_tooling.quake.quake_linked_local_frames import elide_nonrecursive_quakec_locals
-from snes_tooling.quake.quake_linked_vector_blocks import prove_vector_blocks, render_vector_blocks
+from snes_tooling.quake.quake_linked_vector_blocks import (
+    prove_vector_block_dead_temps,
+    prove_vector_blocks,
+    render_vector_blocks,
+)
+from snes_tooling.quake.quake_native_panel import PANEL_Y_OFFSET
 from snes_tooling.quake.quake_playable_layout import (
     HALFBANK, STOCK_QUAKEC_PROGRAM, WORLD_LIGHTMAP_SAMPLES,
     LevelLayout, cpu_address, gsu_address, link_address,
 )
 from snes_tooling.quake.quake_playable_maps import MAP_NAMES, native_constants
+from snes_tooling.quake.quake_playable_world_lightmap import compact_stream_directory
 from snes_tooling.quake.quake_playable_sprite_stream import pixel_mapper, stream_files
 from snes_tooling.quake.quake_playable_materials import declare_material_segments, derived_material_files, MATERIAL
 from snes_tooling.quake.quake_playable_alias_budget import compact_empty_alias_files, compact_start_ambient_files
 from snes_tooling.quake.quake_playable_structural_budget import compact_brush_structure_files
 from snes_tooling.quake.quake_playable_relocation import (
-    WORLD_FACE_PLANES_FILE, WORLD_NODES_FILE, WORLD_PLANES_FILE,
-    inline_axial_face_flags, inline_axial_node_planes,
+    AXIAL_BOUND_MAPS, WORLD_FACE_PLANES_FILE, WORLD_NODES_FILE, WORLD_PLANES_FILE,
+    compact_face_planes, inline_axial_face_flags, inline_axial_node_planes,
     integer_definitions, patch_include_values, relocate_data,
 )
 
 CPU_BANK_SEGMENTS = frozenset(('CODE', 'RODATA', 'LIBSFX', 'LIBSFX_PKG',
+    'GSU_ALIAS_MASK_ROM_CODE', 'F3_GSU_ALIAS_MASK_ROM_CODE',
     'HEADER', 'VECTORS', 'NULL'))
 RUN_AREAS = {'BSP_QUAKEC': 'QCCPU', 'BSP_WALK_HULL': 'WALKCPU', 'BSP_SHOT_HULL': 'SHOTCPU'}
 SEGMENT_LINE = re.compile(r'^(?P<indent>[ \t]*)(?P<name>\w+):(?P<attrs>[^;\r\n]+);(?P<tail>[^\r\n]*)$', re.M)
@@ -212,6 +219,31 @@ def cpu_pointer_mapper(layout: LevelLayout, module: int):
     return pointer
 
 
+def pickup_cells(scene, gameplay):
+    """Conservative XY masks for the three static pickup scans in ShellPickups.s."""
+    def cells(prefix, axis):
+        origin = scene[f"BSP_WORLD_ORIGIN_{axis}"] * 16
+        lo = gameplay[f"{prefix}_{axis}_MIN"] - origin
+        hi = gameplay[f"{prefix}_{axis}_MAX"] - origin
+        if not 0 <= hi - lo < 65535:
+            raise ValueError(f"{prefix} has invalid pickup bounds")
+        return [i & 15 for i in range(lo // 4096, hi // 4096 + 1)]
+
+    table = bytearray(257)  # Final byte pads a 16-bit read at index 255.
+    # E1M1 includes the weapon as row zero. E1M2 prefixes a dummy slot in assembly.
+    nails = (range(gameplay["QC_E1M2_NAIL_COUNT"]) if "QC_E1M2_NAIL_COUNT" in gameplay
+             else range(gameplay["QC_NAIL_COUNT"] + 1))
+    groups = (("QC_SHELL", range(gameplay["QC_SHELL_COUNT"])),
+              ("QC_HEALTH", range(gameplay["QC_HEALTH_COUNT"])), ("QC_NAIL_PICKUP", nails))
+    for bit, (kind, indices) in enumerate(groups):
+        for i in indices:
+            prefix = f"{kind}_{i}"
+            for x in cells(prefix, "X"):
+                for y in cells(prefix, "Y"):
+                    table[x * 16 + y] |= 1 << bit
+    return bytes(table)
+
+
 def world_address_bindings(layout: LevelLayout, module: int) -> dict[str, int]:
     values = {'BSP_PROJECTION_RECIPROCAL_ROM_BANK': _gsu(layout, module, 'BSPDATA')[0]}
     for stem, name in (
@@ -220,6 +252,8 @@ def world_address_bindings(layout: LevelLayout, module: int) -> dict[str, int]:
         ('WORLD_PLANES', 'BSP_WORLD_PLANES'), ('WORLD_NODE_PARENTS', 'BSP_WORLD_NODE_PARENTS'),
         ('WORLD_SHADING', 'BSP_WORLD_SHADING'),
     ):
+        if name == 'BSP_WORLD_SHADING' and (module, name) not in layout.placements:
+            continue
         bank, address = _gsu(layout, module, name)
         values[stem+'_ROM_BANK'], values[stem+'_ROM_ADDRESS'] = bank, address
     b0, a0 = _gsu(layout, module, 'BSP_WORLD_INDICES_0')
@@ -411,17 +445,28 @@ def compact_texture_files(example, layout, module, files):
     return changes
 
 
-def playable_brush_override_slot_mask(data: Path, brush: dict[str, int]) -> int | None:
-    """Return exact slot membership when every override fits one word."""
+def playable_brush_override_masks(data: Path, brush: dict[str, int]) -> tuple[int | None, bytes | None]:
+    """Return a 1-word slot mask when all overrides fit <16, else a per-slot face-mask table."""
     banks = ((data/f"QuakeBSPBrushRuntime{index}.bin").read_bytes()
              for index in range(brush["BSP_BRUSH_RUNTIME_BANK_COUNT"]))
     overrides = decode_runtime_sections(banks)["VTEX"]
     if len(overrides) != brush["BSP_BRUSH_VTEX_COUNT"] * VISUAL_TEXTURE_RECORD.size:
         raise ValueError("canonical brush override count disagrees with its include")
-    slots = {slot for slot, _, _ in VISUAL_TEXTURE_RECORD.iter_unpack(overrides)}
-    if any(slot >= 16 for slot in slots):
-        return None
-    return sum(1 << slot for slot in slots)
+    if not overrides:
+        return None, None
+    by_slot: dict[int, int] = {}
+    for slot, local_face, _ in VISUAL_TEXTURE_RECORD.iter_unpack(overrides):
+        prev = by_slot.get(slot, 0)
+        by_slot[slot] = 0xFF if local_face >= 8 else (prev | (1 << local_face))
+    max_slot = max(by_slot)
+    if max_slot < 16:
+        return sum(1 << slot for slot in by_slot), None
+    return None, bytes(by_slot.get(slot, 0) for slot in range(max_slot + 1))
+
+
+def playable_brush_override_slot_mask(data: Path, brush: dict[str, int]) -> int | None:
+    """Return exact slot membership when every override fits one word."""
+    return playable_brush_override_masks(data, brush)[0]
 
 
 def _writable_quakec_globals(records, descriptors, host_globals):
@@ -490,8 +535,8 @@ def linked_builtin_descriptors(indexed: bytes, count: int) -> bytes:
         1: 'ShotgunMakeVectors', 7: 'ShotgunRandom', 9: 'GruntNormalize',
         12: 'QCVectorLengthBuiltin', 13: 'GruntVectorYaw', 16: 'ShotgunTrace',
         17: 'QCCheckClientBuiltin', 32: 'GruntWalkMove', 44: 'ShotgunAim',
-        49: 'GruntChangeYaw', 52: 'ShotgunWriteByte', 56: 'ShotgunWriteCoord',
-        67: 'GruntMoveToGoal',
+        48: 'QCParticleBuiltin', 49: 'GruntChangeYaw', 52: 'ShotgunWriteByte',
+        56: 'ShotgunWriteCoord', 67: 'GruntMoveToGoal',
     }
     word = Struct('<H')
     offsets = {value for value, in word.iter_unpack(indexed[:table_bytes])}
@@ -519,22 +564,35 @@ def _stores_first_return_word(record):
 
 def _find_target_sight_gate(records, entries, fields, globals_size, self_global):
     """Identify the stock sight-sharing test, including its live temporary cells."""
-    if self_global != 0x0038 or globals_size < 0x049C:
+    if self_global is None or self_global % 2 or self_global + 2 > globals_size:
         return None
-    prefix = (
-        (2 * 8, 0x003E, 0x0242, 0x0490),    # time - constant
-        (2 * 21, 0x035C, 0x0490, 0x0492),   # sight_entity_time >= result
-        (2 * 24, 0x0038, 0x00E4, 0x0494),   # self.spawnflags (resolved below)
-        (2 * 64, 0x0494, 0x0110, 0x0496),   # Q6 bitwise AND
-        (2 * 44, 0x0496, 0, 0x0498),
-        (2 * 62, 0x0492, 0x0498, 0x049A),
-    )
-    matches = [
-        i for i in {entry // 8 for entry in entries}
-        if i + 14 < len(records) and records[i:i + 6] == prefix
-        and fields.get(i + 2) == 0x00B2
-        and records[i + 6] == (2 * 50, 0x049A, (i + 14) * 8, 0)
-    ]
+    matches = []
+    for i in sorted({entry // 8 for entry in entries}):
+        if i + 14 >= len(records):
+            continue
+        r0, r1, r2, r3, r4, r5, r6 = records[i : i + 7]
+        if (r0[0] != 2 * 8 or r1[0] != 2 * 21 or r2[0] != 2 * 24 or r3[0] != 2 * 64
+                or r4[0] != 2 * 44 or r5[0] != 2 * 62 or r6[0] != 2 * 50):
+            continue
+        time_g, const_g, t0 = r0[1:]
+        sight_time_g, r1_b, t1 = r1[1:]
+        r2_a, _, t2 = r2[1:]
+        r3_a, mask_g, t3 = r3[1:]
+        r4_a, r4_b, t4 = r4[1:]
+        r5_a, r5_b, t5 = r5[1:]
+        spawnflags = fields.get(i + 2)
+        if (r1_b != t0 or r2_a != self_global or spawnflags is None
+                or r3_a != t2 or r4_a != t3 or r4_b != 0
+                or r5_a != t1 or r5_b != t4 or r6 != (2 * 50, t5, (i + 14) * 8, 0)):
+            continue
+        used = (time_g, const_g, t0, sight_time_g, t1, t2, mask_g, t3, t4, t5)
+        if any(off % 2 or off + 2 > globals_size for off in used):
+            continue
+        matches.append((i, {
+            "time": time_g, "const": const_g, "t0": t0, "sight_time": sight_time_g,
+            "t1": t1, "self": self_global, "spawnflags": spawnflags, "t2": t2,
+            "mask": mask_g, "t3": t3, "t4": t4, "t5": t5,
+        }))
     return matches[0] if len(matches) == 1 else None
 
 
@@ -542,7 +600,7 @@ def linked_quakec_code(code: bytes, functions: bytes, globals_data=b'', host_glo
                        *, self_global=None, compile_vector_blocks=False,
                        indexed_functions=b'', fuse_vector_descriptor_calls=False,
                        compile_find_target_prefix=False, ai_source=None, compile_ai_cfg=False,
-                       patched_functions=b'') -> tuple[bytes, dict]:
+                       patched_functions=b'', castle_source=None, compile_castle_ai=False) -> tuple[bytes, dict]:
     """Verify the immutable packed VM graph and emit relocated near targets."""
     statement = Struct('<4H')
     function = Struct('<HHHBB8B')
@@ -574,20 +632,28 @@ def linked_quakec_code(code: bytes, functions: bytes, globals_data=b'', host_glo
             if token % 2 or not 102 <= token <= 118 or a in writable or a % 2 or a + 2 > len(globals_data):
                 continue
             function_id, = Struct('<H').unpack_from(globals_data, a)
-            if function_id < len(function_offsets):
+            # A sentinel may have a native handler before descriptor lookup.
+            # Keep its function ID so QuakeCInvoke can perform that dispatch.
+            if function_id < len(function_offsets) and descriptors[function_id][0] != 0x8000:
                 literal_calls[index] = function_offsets[function_id]
     vector_calls = {
         index for index in literal_calls
         if fuse_vector_descriptor_calls and index and records[index][0] == 2 * 52
         and records[index - 1][0] == 2 * 32 and records[index - 1][2] == 8
     }
-    vector_blocks = (prove_vector_blocks(records, fields, len(globals_data), self_global)
-                     if compile_vector_blocks else {})
     entries = [row[0] for row in scripts]
     for target in entries:
         require_target(target)
-    sight_gate = (_find_target_sight_gate(records, entries, fields, len(globals_data), self_global)
-                  if compile_find_target_prefix else None)
+    entry_indices = {pc // statement.size for pc in entries}
+    vector_blocks = (prove_vector_blocks(records, fields, len(globals_data), self_global,
+                                         entry_indices)
+                     if compile_vector_blocks else {})
+    vector_block_dead_temps = (prove_vector_block_dead_temps(records, vector_blocks, entry_indices)
+                               if vector_blocks else frozenset())
+    sight_gate_match = (_find_target_sight_gate(records, entries, fields, len(globals_data), self_global)
+                        if compile_find_target_prefix else None)
+    sight_gate = sight_gate_match[0] if sight_gate_match is not None else None
+    sight_gate_params = sight_gate_match[1] if sight_gate_match is not None else None
     reserved = {i for start, block in vector_blocks.items() for i in range(start, start + len(block))}
     reserved.update(i for call in vector_calls for i in (call - 1, call))
     if sight_gate is not None:
@@ -608,11 +674,32 @@ def linked_quakec_code(code: bytes, functions: bytes, globals_data=b'', host_glo
             cfg_regions = prove_regions(records, ai_source, literal_calls, entries)
             cfg_covered = {i for r in cfg_regions.values() for i in range(r.start, r.end)}
             ai_blocks = {start: code for start, code in ai_blocks.items() if start not in cfg_covered}
+    elif castle_source:
+        squared_range = prove_castle_range(records, castle_source, descriptors, globals_data, writable,
+                                           literal_calls, indexed_functions, vector_calls)
+        if compile_castle_ai:
+            ai_blocks = linked_ai_blocks(
+                records, castle_source, fields, len(globals_data), reserved, allow_missing=True
+            )
+            visible_tail = prove_visible_tail(
+                records, castle_source, literal_calls, indexed_functions, allow_relocated=True
+            )
+            if compile_ai_cfg:
+                cfg_regions = prove_regions(
+                    records, castle_source, literal_calls, entries, allow_missing=True
+                )
+                cfg_covered = {i for r in cfg_regions.values() for i in range(r.start, r.end)}
+                ai_blocks = {start: code for start, code in ai_blocks.items() if start not in cfg_covered}
+            if squared_range is not None:
+                special_bodies = castle_range_entry(records, squared_range, len(globals_data))
     direct_builtins: dict[int, str] = {}
     if indexed_functions and function_offsets:
         pure_builtins = {
-            7: 'ShotgunRandom', 13: 'GruntVectorYaw', 17: 'QCCheckClientBuiltin',
-            32: 'GruntWalkMove', 49: 'GruntChangeYaw', 67: 'GruntMoveToGoal',
+            1: 'ShotgunMakeVectors', 7: 'ShotgunRandom', 9: 'GruntNormalize',
+            13: 'GruntVectorYaw', 16: 'ShotgunTrace', 17: 'QCCheckClientBuiltin',
+            32: 'GruntWalkMove', 44: 'ShotgunAim', 48: 'QCParticleBuiltin',
+            49: 'GruntChangeYaw', 52: 'ShotgunWriteByte', 56: 'ShotgunWriteCoord',
+            67: 'GruntMoveToGoal',
         }
         for fid, row in enumerate(descriptors):
             if row[0] > 0x8000:
@@ -621,6 +708,7 @@ def linked_quakec_code(code: bytes, functions: bytes, globals_data=b'', host_glo
                     direct_builtins[function_offsets[fid]] = name
     empty0_scripts: dict[int, int] = {}
     empty1_scripts: dict[int, tuple[int, int]] = {}
+    empty_multi_scripts: dict[int, tuple[int, int, tuple[int, ...]]] = {}
     if fuse_vector_descriptor_calls and bounded_locals and single_scalar and function_offsets:
         live_table = patched_functions or indexed_functions
         local_word = Struct('<H')
@@ -635,11 +723,13 @@ def linked_quakec_code(code: bytes, functions: bytes, globals_data=b'', host_glo
                 empty0_scripts[desc] = row[0]
             elif row[3] == 1 and row[4] == 0 and row[5] == 2:
                 empty1_scripts[desc] = (row[0], row[1])
+            elif row[4] == 0 and 1 <= row[3] <= 4 and all(w in (2, 6) for w in row[5:5 + row[3]]):
+                empty_multi_scripts[desc] = (row[0], row[1], tuple(row[5:5 + row[3]]))
     scalar_storep_tokens = {2 * 37, 2 * 39, 2 * 40, 2 * 41, 2 * 42}
     ai_fallbacks = {}
     cfg_entries = {}
     branches = fallthroughs = placeholders = explicit_traps = 0
-    terminal = {0, 16, 43, 45, 61, 69}
+    terminal = {0, 16, 43, 45, 61, 69, 70, 71}
     lines = []
     for index, (token, a, b, c) in enumerate(records):
         operand_a = f'${a:04X}'
@@ -648,7 +738,7 @@ def linked_quakec_code(code: bytes, functions: bytes, globals_data=b'', host_glo
             placeholders += 1
             handler = 'QCOpUnrecorded'
         else:
-            if token & 1 or token > 2 * 69:
+            if token & 1 or token > 2 * 71:
                 raise ValueError(f'unknown packed QuakeC token {token:#06x}')
             opcode = token // 2
             if opcode in (49, 50, 61):
@@ -746,19 +836,67 @@ def linked_quakec_code(code: bytes, functions: bytes, globals_data=b'', host_glo
             cfg_entries[index] = handler
             handler = f'QCCfgEntry{index}'
         lines.append(f'        .word .loword({handler}), {operand_a}, ${b:04X}, {operand_c}\n')
+    castle_eyes = (vector_blocks.get(363) if castle_source and compile_castle_ai
+                   and self_global == 0x38 and 363 in vector_block_dead_temps
+                   and 371 in special_bodies and squared_range and squared_range[0] == 373 else None)
     cfg = render_regions(cfg_regions, cfg_entries, records, fields, len(globals_data), literal_calls,
-                         ai_statement_code, direct_builtins, empty0_scripts, empty1_scripts)
+                         ai_statement_code, direct_builtins, empty0_scripts, empty1_scripts,
+                         empty_multi_scripts=empty_multi_scripts, globals_data=globals_data, writable=writable,
+                         castle_eyes=castle_eyes)
     return ''.join(lines).encode('ascii'), dict(records=len(lines), nativeEntries=len(entries),
         branches=branches, fallthroughs=fallthroughs, placeholders=placeholders,
         explicitTraps=explicit_traps, literalFields=len(fields), boundedLocals=bounded_locals,
-        singleScalarArgument=single_scalar, vectorBlocks=vector_blocks, sightGate=sight_gate,
+        # A field address may be used for a three-word vector store.
+        fieldEnd=max(fields.values())+6 if fields else None,
+        singleScalarArgument=single_scalar, vectorBlocks=vector_blocks,
+        vectorBlockDeadTemps=sorted(vector_block_dead_temps), sightGate=sight_gate,
+        sightGateParams=sight_gate_params,
         squaredRange=squared_range is not None,
-        aiBlocks=render_ai_blocks(ai_blocks, ai_fallbacks, special_bodies, squared_range, visible_tail, cfg)
-        if ai_fallbacks else None)
+        castleRange=None if (castle_source and compile_castle_ai) else (
+            render_castle_range(squared_range) if castle_source and squared_range else None
+        ),
+        aiBlocks=render_ai_blocks(
+            ai_blocks, ai_fallbacks, special_bodies,
+            squared_range if (not castle_source or compile_castle_ai) else None, visible_tail, cfg
+        )
+        if (ai_fallbacks or cfg_entries) else None)
+
+
+def touch_slabs(boxes, *, fold_x=False) -> bytes:
+    """Conservative XY broad phase over signed Q4 coordinates, including both endpoints."""
+    slabs: list[tuple[int, int] | None] = [None] * 16
+    for x0, x1, y0, y1 in boxes:
+        if not (-32768 <= x0 <= x1 <= 32767 and -32768 <= y0 <= y1 <= 32767):
+            raise ValueError('invalid signed Q4 touch bounds')
+        # START folds X into narrower bins. Union every overlapping interval
+        # so even a wrapped slot only over-admits.
+        first, last, lo, hi = (x0, x1, y0, y1) if fold_x else (y0, y1, x0, x1)
+        shift = 11 if fold_x else 12
+        for slab in range(first >> shift, (last >> shift) + 1):
+            slot = slab & 15
+            previous = slabs[slot]
+            slabs[slot] = (lo, hi) if previous is None else (min(previous[0], lo), max(previous[1], hi))
+    # Empty slabs admit only zero. The inclusive span can cover the entire word.
+    record = Struct('<hH')
+    return b''.join(record.pack(low, high - low) for low, high in (entry or (0, 0) for entry in slabs))
+
+
+def machinery_slabs(machinery) -> bytes | None:
+    """A completed one-shot group never moves again. Reusable groups need the regular tick."""
+    groups = machinery['groups']
+    if any(group['waitQ6'] != -1 for group in groups):
+        return None
+    triggers = [item['trigger'] for item in (*groups, machinery['silverKey'])]
+    if "automaticDoor" in machinery:
+        triggers.extend((machinery["automaticDoor"]["trigger"], machinery["shortcutTouch"]))
+    if "lift" in machinery:
+        triggers.append(machinery["movers"][machinery["lift"]]["centerTouch"])
+    return touch_slabs((t['eyeMinQ4'][0], t['eyeMaxQ4'][0], t['eyeMinQ4'][1], t['eyeMaxQ4'][1])
+                       for t in triggers)
 
 
 def pack_hub_triggers(hub_data: bytes, fields: dict[str, int]) -> tuple[bytes, bytes]:
-    """Pack inclusive comparison spans and a conservative touch index for START or E1M1."""
+    """Pack inclusive comparison spans and a conservative touch index for START or episode maps."""
     if len(hub_data) != fields['QC_HUB_BYTES']:
         raise ValueError('hub payload length differs from its descriptor')
     sections = [
@@ -773,13 +911,13 @@ def pack_hub_triggers(hub_data: bytes, fields: dict[str, int]) -> tuple[bytes, b
         # Dismiss and secret records have six bound words and one metadata word.
         dismiss_count, trailing = divmod(secret - dismiss, 14)
         if dismiss_count < 0 or trailing:
-            raise ValueError('E1M1 dismiss records do not end at the secret table')
+            raise ValueError('episode dismiss records do not end at the secret table')
         sections.extend(((dismiss, dismiss_count, 14), (secret, fields['QC_SECRET_COUNT'], 14)))
 
     packed = bytearray(hub_data)
     endpoints = Struct('<6h')
     word = Struct('<H')
-    slabs: list[tuple[int, int] | None] = [None] * 16
+    boxes = []
     cursor = 0
     limit = fields['QC_HUB_WARNING_OAM_TABLE_OFFSET']
     if not 0 <= limit <= len(hub_data):
@@ -794,26 +932,11 @@ def pack_hub_triggers(hub_data: bytes, fields: dict[str, int]) -> tuple[bytes, b
                 if high < low:
                     raise ValueError('trigger interval has inverted bounds')
                 word.pack_into(packed, record + axis * 4 + 2, high - low)
-            # START folds signed X into 16 narrower bins. Union every
-            # overlapping interval so even a wrapped slot only over-admits.
-            first, last, lo, hi = bounds[:4] if start else (*bounds[2:4], *bounds[:2])
-            shift = 11 if start else 12
-            for slab in range(first >> shift, (last >> shift) + 1):
-                slot = slab & 15
-                previous = slabs[slot]
-                if previous is None:
-                    slabs[slot] = (lo, hi)
-                else:
-                    slabs[slot] = (min(previous[0], lo), max(previous[1], hi))
+            boxes.append(bounds[:4])
         cursor = end
     if cursor != limit:
         raise ValueError('trigger records do not reach the warning table exactly')
-    # Empty slabs admit only the harmless false positive at zero. Storing an
-    # inclusive span also represents the entire signed word without overflow.
-    slab_record = Struct('<hH')
-    broad_phase = b''.join(slab_record.pack(low, high - low)
-                           for low, high in (entry or (0, 0) for entry in slabs))
-    return bytes(packed), broad_phase
+    return bytes(packed), touch_slabs(boxes, fold_x=start)
 
 
 def prepare_module_files(example: Path, layout: LevelLayout, module: int,
@@ -832,7 +955,8 @@ def prepare_module_files(example: Path, layout: LevelLayout, module: int,
     sprite_mapper = pixel_mapper(layout, module)
     visibility_stream = getattr(layout, 'visibility_streams', {}).get(module)
     options = dict(alias_pixel_mapper=sprite_mapper, stream_world_visibility=visibility_stream is not None,
-                   stream_world_coordinates=module in getattr(layout, "world_coordinate_modules", ()))
+                   stream_world_coordinates=module in getattr(layout, "world_coordinate_modules", ()),
+                   omit_world_shading=(module, 'BSP_WORLD_SHADING') not in layout.placements)
     lightmap_plan = getattr(layout, 'world_lightmap_plans', {}).get(module)
     if lightmap_plan is not None:
         unpack_bank = _gsu(layout, module, 'GSU_LIGHTMAP_UNPACK_ROM_CODE')[0]
@@ -854,10 +978,13 @@ def prepare_module_files(example: Path, layout: LevelLayout, module: int,
         directory = 'Data/QuakeBSPWorldLightmapDirectory.bin'
         files[directory] = packed_banks.relocate(
             (example / directory).read_bytes(), tuple(locations))
-    files['Data/' + WORLD_NODES_FILE] = inline_axial_node_planes(
-        (example/'Data'/WORLD_NODES_FILE).read_bytes(),
-        (example/'Data'/WORLD_PLANES_FILE).read_bytes(),
-    )
+    if module in getattr(layout, 'dense_nodes', {}):
+        files['Data/' + WORLD_NODES_FILE], files['Data/' + WORLD_PLANES_FILE] = layout.dense_nodes[module]
+    else:
+        files['Data/' + WORLD_NODES_FILE] = inline_axial_node_planes(
+            (example/'Data'/WORLD_NODES_FILE).read_bytes(),
+            (example/'Data'/WORLD_PLANES_FILE).read_bytes(),
+        )
     files.update(stream_files(layout, module))
     texture_compaction = compact_texture_files(example,layout,module,files)
     structural_compaction = compact_brush_structure_files(example,layout,module,files)
@@ -915,23 +1042,37 @@ def prepare_module_files(example: Path, layout: LevelLayout, module: int,
             text = text.replace(old, old+' .or (__BSP_COMPOSED_DIRECTORY_LOAD__ + __BSP_COMPOSED_DIRECTORY_SIZE__ <= __GSU_SKY_ROM_CODE_LOAD__)')
             files[relative] = text.encode('utf-8')
     values = linker_load_bindings(template, layout, module)
-    if (MAP_NAMES[module] == 'e1m3'
-            and (empty_alias or {}).get('schema') == 'quake-e1m3-ambient-alias-prefix-v1'):
+    if module in getattr(layout, "world_plane_tails", {}) or module in getattr(layout, "dense_nodes", {}):
+        values["PLAYABLE_WORLD_PLANE_BYTES"] = _placement(layout, module, "BSP_WORLD_PLANES").size
+    if (MAP_NAMES[module] == 'e1m3' and (empty_alias or {}).get('viewsValidated') == 8
+            and empty_alias.get('schema') == 'quake-e1m3-ambient-alias-prefix-v1'):
         # Asset compaction has proved an immutable fixed-facing gold key.
         values['PLAYABLE_RESIDENT_FIXED_ALIAS'] = 1
     if module in getattr(layout, 'indexed_quakec', ()):
         values['PLAYABLE_INDEXED_QUAKEC_FUNCTIONS'] = 1
         files['Data/PlayableQuakeCFunctions.bin'] = layout.indexed_quakec[module]
+    if MAP_NAMES[module] == "e1m2" and (module, "BSP_CPU_POINT_WIDE_CACHE") in layout.placements:
+        values["PLAYABLE_E1M1_WIDE_Q3"] = 1
     if (module, STOCK_QUAKEC_PROGRAM) in layout.placements:
         values['PLAYABLE_SHARED_STOCK_QUAKEC'] = 1
     if module in getattr(layout, 'entrance_edicts', {}):
         values['PLAYABLE_PACKED_ENTRANCE_EDICTS'] = 1
         files['Data/PlayableEntranceEdicts.bin'] = layout.entrance_edicts[module]
-    if MAP_NAMES[module] == 'e1m4' and hasattr(layout, 'e1m4_sparse_initial'):
+    sparse_streams = getattr(layout, 'sparse_initial_streams', None)
+    if sparse_streams and module in sparse_streams:
+        offset, payload = sparse_streams[module]
+        values.update(PLAYABLE_PACKED_E1M4_INITIAL=1,
+                      PLAYABLE_E1M4_INITIAL_SEEK=64 + 2 * offset,
+                      PLAYABLE_E1M4_INITIAL_BYTES=len(payload))
+    elif MAP_NAMES[module] == 'e1m4' and hasattr(layout, 'e1m4_sparse_initial'):
         offset, payload = layout.e1m4_initial_stream
         values.update(PLAYABLE_PACKED_E1M4_INITIAL=1,
                       PLAYABLE_E1M4_INITIAL_SEEK=64 + 2 * offset,
                       PLAYABLE_E1M4_INITIAL_BYTES=len(payload))
+    roster_streams = getattr(layout, 'roster_initial_streams', None)
+    if roster_streams and module in roster_streams:
+        offset, _ = roster_streams[module]
+        values['PLAYABLE_ROSTER_INITIAL_SEEK'] = 64 + 2 * offset
     if MAP_NAMES[module] == 'start' and hasattr(layout, 'start_leaf_audio'):
         values['PLAYABLE_START_LEAF_AUDIO_SEEK'] = 64 + 2 * layout.start_leaf_audio[0]
     if module in getattr(layout, 'face_owner_formats', {}):
@@ -948,7 +1089,7 @@ def prepare_module_files(example: Path, layout: LevelLayout, module: int,
         values['PLAYABLE_EMPTY_COMPOSED'] = 1
         if MAP_NAMES[module] in ('start', 'e1m1', 'e1m2', 'e1m3'):
             values['PLAYABLE_SHORT_LIGHTMAP_CARRY'] = 1
-    if MAP_NAMES[module] in ('e1m1', 'start'):
+    if MAP_NAMES[module] in ('e1m1', 'start', 'e1m2'):
         values['PLAYABLE_BRUSH_VERTEX_TWO_PASS_X2'] = 1
         values['PLAYABLE_BRUSH_VERTEX_TWO_PASS_X3'] = 1
     if hasattr(layout, "weapon_obj"):
@@ -963,10 +1104,43 @@ def prepare_module_files(example: Path, layout: LevelLayout, module: int,
         files["Data/PlayableWalkResume.bin"] = walk_resume.payload
         files["Data/PlayableWalkCompiled.i"] = layout.walk_compiled
         values["PLAYABLE_E1M1_WALK_RESUME_BYTES"] = len(walk_resume.payload)
-    if (module, "BSP_CPU_SHOT_COMPILED") in layout.spans:
+    footing = getattr(layout, "e1m2_footing", None)
+    if footing and footing[0] == module and footing[1]:
+        files["Data/PlayableE1M2Footing.bin"] = footing[1]
+        values["PLAYABLE_E1M2_FOOTING_BYTES"] = len(footing[1])
+        if len(footing) >= 3 and footing[2]:
+            finfo = footing[2]
+            values["PLAYABLE_E1M2_FOOTING_Z_MIN"] = finfo["zMin"] & 0xFFFF
+            values["PLAYABLE_E1M2_FOOTING_Z_SPAN"] = finfo["zSpan"]
+            values["PLAYABLE_E1M2_FOOTING_ROWS_OFFSET"] = finfo["rowsOffset"]
+    e1m1_walk_floor = getattr(layout, "e1m1_walk_floor", None)
+    if e1m1_walk_floor and e1m1_walk_floor[0] == module and e1m1_walk_floor[1]:
+        files["Data/PlayableE1M1WalkFloor.bin"] = e1m1_walk_floor[1]
+        values["PLAYABLE_E1M1_WALK_FLOOR_BYTES"] = len(e1m1_walk_floor[1])
+        values["PLAYABLE_E1M1_WALK_FLOOR_Z_BYTES"] = e1m1_walk_floor[2]["zBytes"]
+    walk_floor = getattr(layout, "e1m2_walk_floor", None)
+    if walk_floor and walk_floor[0] == module and walk_floor[1]:
+        files["Data/PlayableE1M2WalkFloor.bin"] = walk_floor[1]
+        values["PLAYABLE_E1M2_WALK_FLOOR_BYTES"] = len(walk_floor[1])
+        values["PLAYABLE_E1M2_WALK_FLOOR_Z_BYTES"] = walk_floor[2]["zBytes"]
+    e1m2_walk = getattr(layout, "e1m2_walk_compiled", None)
+    if e1m2_walk is not None and e1m2_walk[0] == module:
+        files["Data/PlayableWalkCompiled.i"] = e1m2_walk[1]
+        values["PLAYABLE_E1M2_WALK_COMPILED"] = 1
+    e1m2_shot = getattr(layout, "e1m2_shot_compiled", None)
+    if e1m2_shot is not None and e1m2_shot[0] == module:
+        files["Data/PlayableShotCompiled.i"] = e1m2_shot[1]
+        if len(e1m2_shot) >= 3 and e1m2_shot[2] is not None:
+            files["Data/PlayableShotResume.bin"] = e1m2_shot[2]
+            values["PLAYABLE_E1M2_SHOT_RESUME"] = 1
+        values["PLAYABLE_E1M2_SHOT_COMPILED"] = 1
+    elif (module, "BSP_CPU_SHOT_COMPILED") in layout.spans:
         files["Data/PlayableShotResume.bin"] = layout.shot_resume_grid
         files["Data/PlayableShotCompiled.i"] = layout.shot_compiled
         values["PLAYABLE_E1M1_SHOT_COMPILED"] = 1
+    menu_font_chr = getattr(layout, "menu_font_chr", None)
+    if menu_font_chr is not None:
+        values["RUNTIME_MENU_FONT_MSU_SEEK"] = 64 + 2 * menu_font_chr[1]
     from snes_tooling.quake import quake_footing_band as footing_band
 
     band = layout.spans.get((module, footing_band.SEGMENT))
@@ -1008,36 +1182,106 @@ def prepare_module_files(example: Path, layout: LevelLayout, module: int,
         values['BSP_'+stem+'_PHASE_EXPECTED_ROM_BANK'] = phase['BSP_'+stem+'_PHASE_GSU_ROM_BANK']
     source_brush = integer_definitions((example/'Data/QuakeBSPBrushAssets.i').read_text(encoding='utf-8'))
     values.update(brush_stream_bindings(layout, module, source_brush))
-    if override_mask := playable_brush_override_slot_mask(example/"Data", source_brush):
+    override_mask, override_table = playable_brush_override_masks(example/"Data", source_brush)
+    if override_mask:
         values["PLAYABLE_BRUSH_OVERRIDE_SLOT_MASK"] = override_mask
+    elif override_table:
+        values["PLAYABLE_BRUSH_OVERRIDE_MAX_SLOT"] = len(override_table) - 1
+        files["Data/PlayableBrushOverrideMasks.bin"] = override_table
     values['BSP_BRUSH_LINKED_PVS_SOURCE_OFFSET'] = source_brush['BSP_BRUSH_PVS_DIRECTORY_ADDRESS'] - 0x8000
     values['BSP_GSU_ROM2_BANK'] = _gsu(layout, module, 'GSU_SKY_ROM_CODE')[0]
     for image in ('F3_GSU_SKY_ROM_CODE', 'GSU_MATERIAL_SAMPLER_ROM_CODE', 'F3_GSU_MATERIAL_SAMPLER_ROM_CODE'):
         if _gsu(layout, module, image)[0] != values['BSP_GSU_ROM2_BANK']:
             raise ValueError(f'{image} escaped its shared executable GSU ROM bank')
+    if (module, "GSU_BRUSH_MIXED_ROM_CODE") in layout.placements:
+        values["PLAYABLE_BRUSH_MIXED_ROM_BANK"] = _gsu(layout, module, "GSU_BRUSH_MIXED_ROM_CODE")[0]
+    if (module, "GSU_BRUSH_SETUP_ROM_CODE") in layout.placements:
+        values["PLAYABLE_BRUSH_SETUP_ROM_BANK"] = _gsu(layout, module, "GSU_BRUSH_SETUP_ROM_CODE")[0]
+    if (module, "GSU_BRUSH_STAGE_ROM_CODE") in layout.placements:
+        values["PLAYABLE_BRUSH_STAGE_ROM_BANK"] = _gsu(layout, module, "GSU_BRUSH_STAGE_ROM_CODE")[0]
+    if (module, "F3_GSU_BRUSH_STAGE_ROM_CODE") in layout.placements:
+        values["F3_PLAYABLE_BRUSH_STAGE_ROM_BANK"] = _gsu(layout, module, "F3_GSU_BRUSH_STAGE_ROM_CODE")[0]
     values['BSP_GSU_ROM3_BANK'] = _gsu(layout, module, 'GSU_TEXTURE_GENERAL_ROM_CODE')[0]
-    if MAP_NAMES[module] == "start":
+    if MAP_NAMES[module] in ("start", "e1m2"):
         if _gsu(layout, module, 'F3_GSU_TEXTURE_GENERAL_ROM_CODE')[0] != values['BSP_GSU_ROM3_BANK']:
-            raise ValueError("START X3 general raster escaped its shared executable GSU ROM3 bank")
+            raise ValueError(f"{MAP_NAMES[module].upper()} X3 general raster escaped its shared executable GSU ROM3 bank")
     values.update(PLAYABLE_MAP_ID=module, PLAYABLE_AXIAL_NODE_RECORDS=1, PLAYABLE_AUX_FROM_ARCHIVE=1)
+    if module in getattr(layout, 'dense_nodes', {}):
+        values['PLAYABLE_COMPACT_NODES'] = 1
     if MAP_NAMES[module] == 'e1m4':
         # The stock results camera exceeds the basic packet even after the
         # frustum retry. The smaller playable viewport leaves room for both
         # alias masks and their backup in the remaining projection scratch.
         values['PLAYABLE_BASIC_PACKET_VERTICES'] = 780
-    if MAP_NAMES[module] in ('start', 'e1m1'):
+    elif MAP_NAMES[module] == 'e1m2':
+        # Tall views over the water exhaust the basic packet even after the
+        # frustum retry. The retired remap holds 12 bytes per packet vertex
+        # below the persistent brush leaf heads.
+        values['PLAYABLE_BASIC_PACKET_VERTICES'] = 815
+        if "QC_CASTLE_FLAME_BASE" in source_brush:
+            # The compact GSU selector and CastleMaterials use the packed
+            # IDs spanning the world and QBSA banks, not BSP miptex IDs.
+            materials = json.loads((example/"Data/QuakeBSPBrushAssets.json").read_bytes())["textures"]
+            frames = {row["name"]: (row["regularPackedIds"], row["alternatePackedIds"])
+                      for row in materials["animations"] if row["intervalTenths"] == 2}
+            if frames != {"button": ([26, 38, 45, 46], [47]), "floorsw": ([48, 40, 49, 50], [51]),
+                          "shoot": ([44, 52, 53, 54], [55]), "_med25s": ([58, 60], []),
+                          "_med25": ([59, 61, 62, 63], [])}:
+                raise ValueError("E1M2 packed animation families differ from the castle selector")
+            values["PLAYABLE_CASTLE_ANIM"] = 1
+    if MAP_NAMES[module] in ('start', 'e1m1', 'e1m2'):
         hub_source = example / 'Data/QuakeBSPHubGameplay.bin'
         hub_fields = integer_definitions(hub_source.with_suffix('.i').read_text(encoding='utf-8'))
         hub_triggers, hub_slabs = pack_hub_triggers(hub_source.read_bytes(), hub_fields)
         files['Data/PlayableHubGameplay.bin'] = hub_triggers
         files['Data/PlayableHubSlabs.bin'] = hub_slabs
         values['PLAYABLE_HUB_SPANS'] = 1
+    if MAP_NAMES[module] == 'start':
+        from snes_tooling.quake.quake_start_clear_boxes import start_clear_boxes, start_footing
+        footing, constants = start_footing(example / 'Data')
+        files['Data/PlayableStartFooting.bin'] = footing
+        values.update(constants)
+        if clear_boxes := start_clear_boxes(example / 'Data'):
+            files['Data/PlayableStartClear.bin'] = clear_boxes
+            values['PLAYABLE_START_CLEAR_BYTES'] = len(clear_boxes)
+    if MAP_NAMES[module] == 'e1m2':
+        from snes_tooling.quake.quake_castle_clear_boxes import castle_clear_boxes, castle_walk_clear_boxes
+        from snes_tooling.quake.quake_e1m2_machinery import e1m2_machinery_outputs
+        from snes_tooling.quake.quake_playable_liquids import compile_castle_liquids
+        from snes_tooling.quake.quake_playable_walk_hull import e1m2_mover_prefixes
+        data = example / 'Data'
+        if liquids := compile_castle_liquids((data / 'QuakeBSPLiquids.bin').read_bytes()):
+            files['Data/PlayableE1M2Liquids.i'] = liquids
+            values['PLAYABLE_E1M2_LIQUID_BSP'] = 1
+        machinery = json.loads((data / 'QuakeBSPQuakeCGameplay.json').read_bytes())['stockExitMachinery']
+        if boxes := castle_clear_boxes(data, source_brush, machinery['movers']):
+            files['Data/PlayableCastleClear.i'] = boxes
+            values['PLAYABLE_CASTLE_CLEAR_BOXES'] = 1
+            if walk_boxes := castle_walk_clear_boxes(data, source_brush, machinery['movers']):
+                files['Data/PlayableCastleWalkClear.i'] = walk_boxes
+                values['PLAYABLE_CASTLE_WALK_BOXES'] = 1
+            prefixes, group_values = e1m2_mover_prefixes(data, movers=machinery['movers'])
+            files.update(prefixes)
+            values.update(group_values)
+            values['PLAYABLE_E1M2_INDEXED_MOVERS'] = 1
+        for name, payload in e1m2_machinery_outputs(machinery).items():
+            if (data / name).read_bytes() != payload:
+                raise ValueError('E1M2 trigger bounds differ from the native machinery tables')
+        if slabs := machinery_slabs(machinery):
+            files['Data/PlayableMoverSlabs.bin'] = slabs
+            values['PLAYABLE_MOVER_SLABS'] = 1
     if MAP_NAMES[module] == 'e1m1':
         values['PLAYABLE_LARGE_VERTEX_PACKET'] = 1
         values['PLAYABLE_E1M1_MOVING_PLANE_ADD'] = 1
+        values['PLAYABLE_E1M1_FOOTING'] = 1
+        from snes_tooling.quake.quake_e1m1_sight import e1m1_sight
+        values.update(e1m1_sight(example / 'Data'))
+        values['PLAYABLE_E1M1_CORNER_SUPPORT'] = 1
         values['PLAYABLE_E1M1_LAZY_QC_OPERANDS'] = 1
+    if MAP_NAMES[module] in ('e1m1', 'e1m2'):
         values['PLAYABLE_E1M1_LINKED_QC_CODE'] = 1
         indexed_functions = getattr(layout, 'indexed_quakec', {}).get(module, b'')
+        # Native builtins share the interpreter's bank regardless of bytecode placement.
         if indexed_functions:
             values['PLAYABLE_E1M1_LINKED_BUILTINS'] = 1
             files['Data/PlayableQuakeCBuiltins.i'] = linked_builtin_descriptors(
@@ -1048,9 +1292,12 @@ def prepare_module_files(example: Path, layout: LevelLayout, module: int,
         if same_dispatch_bank:
             values['PLAYABLE_E1M1_VM_PBR_DISPATCH'] = 1
         qc_data = example / 'Data'
-        ai_source = None
+        ai_source = castle_source = None
         ai_placement = layout.placements.get((module, AI_BLOCK_SEGMENT))
-        if ai_placement:
+        if MAP_NAMES[module] == 'e1m2' and same_dispatch_bank:
+            gameplay = json.loads((qc_data / 'QuakeBSPQuakeCGameplay.json').read_bytes())
+            castle_source = gameplay['sourceStatementByOffset']
+        elif ai_placement:
             if not same_dispatch_bank:
                 raise ValueError('AI block entries require the linked VM dispatch bank')
             gameplay = json.loads((qc_data / 'QuakeBSPQuakeCGameplay.json').read_bytes())
@@ -1088,27 +1335,41 @@ def prepare_module_files(example: Path, layout: LevelLayout, module: int,
             compile_vector_blocks=same_dispatch_bank,
             indexed_functions=indexed_functions, fuse_vector_descriptor_calls=same_dispatch_bank,
             compile_find_target_prefix=same_dispatch_bank, ai_source=ai_source,
-            compile_ai_cfg=bool(ai_placement and ai_placement.size >= AI_CFG_RESERVATION),
-            patched_functions=patched_functions)
+            compile_ai_cfg=bool(
+                ai_placement and ai_placement.size >= (3800 if castle_source else AI_CFG_RESERVATION)
+            ),
+            patched_functions=patched_functions, castle_source=castle_source,
+            compile_castle_ai=bool(castle_source and ai_placement))
         if vm['sightGate'] is not None:
             values['PLAYABLE_E1M1_LINKED_FIND_TARGET'] = 1
+            for k, v in (vm.get('sightGateParams') or {}).items():
+                values[f'QC_FIND_TARGET_{k.upper()}'] = v
         if vm['vectorBlocks']:
             values['PLAYABLE_E1M1_LINKED_QC_VECTOR_BLOCKS'] = 1
             files['Data/PlayableQuakeCVectorBlocks.i'] = render_vector_blocks(
-                vm['vectorBlocks'], source_brush['QC_GLOBAL_SELF'])
+                vm['vectorBlocks'], source_brush['QC_GLOBAL_SELF'],
+                vm.get('vectorBlockDeadTemps', ()))
         if vm['aiBlocks']:
             values['PLAYABLE_E1M1_LINKED_AI_BLOCKS'] = 1
             files['Data/PlayableQuakeCAINear.i'], files['Data/PlayableQuakeCAIBodies.i'] = vm['aiBlocks']
         if vm['squaredRange']:
             values['PLAYABLE_E1M1_LINKED_RANGE_SQUARED'] = 1
+        if vm['castleRange']:
+            values['PLAYABLE_E1M2_CASTLE_RANGE'] = 1
+            files['Data/PlayableQuakeCCastleRange.i'] = vm['castleRange']
         if vm['literalFields']:
             values['PLAYABLE_E1M1_LINKED_QC_FIELDS'] = 1
+            # The roster uses private words after all native and VM fields.
+            # The packed initializer writes one word per field offset.
+            init = (qc_data / 'QuakeBSPQuakeCGruntFields.bin').read_bytes()
+            offsets = Struct(f"<{source_brush['QC_GRUNT_INIT_WORDS']}H").unpack_from(init)
+            native = [n for key, n in source_brush.items() if key.startswith('QC_FIELD_')]
+            values['PLAYABLE_ACTOR_FIELD_END'] = max(
+                vm['fieldEnd'], max(native)+6, max(offsets)+2, source_brush.get('QC_EDICT_FIELD_BYTES', 0))
         if vm['boundedLocals']:
             values['PLAYABLE_E1M1_BOUNDED_QC_LOCALS'] = 1
         if vm['singleScalarArgument']:
             values['PLAYABLE_E1M1_SINGLE_SCALAR_ARG'] = 1
-        values['PLAYABLE_E1M1_FOOTING'] = 1
-        values['PLAYABLE_E1M1_CORNER_SUPPORT'] = 1
     if MAP_NAMES[module] in ('e1m2', 'e1m3', 'e1m4'):
         values['PLAYABLE_PACKET_VIEW_REUSE'] = 1
     if MAP_NAMES[module] in ('e1m2', 'e1m4'):
@@ -1140,13 +1401,22 @@ def prepare_module_files(example: Path, layout: LevelLayout, module: int,
                               WORLD_RAW_CONTOUR_DIRECTORY_ADDRESS=address,
                               WORLD_RAW_CONTOUR_MARKER=RAW_CONTOUR_MARKER)
             faces = raw_contours.faces if raw_contours is not None else affine.faces
+            planes = (example/'Data'/WORLD_FACE_PLANES_FILE).read_bytes()
             files['Data/' + WORLD_FACES_FILE] = inline_axial_face_flags(
-                faces, (example/'Data'/WORLD_FACE_PLANES_FILE).read_bytes(),
+                faces, planes,
                 mode_mask=affine.mode_mask, count_mask=affine.count_mask)
             values['PLAYABLE_AXIAL_FACE_FLAGS'] = 1
+            if MAP_NAMES[module] in AXIAL_BOUND_MAPS:
+                values['PLAYABLE_AXIAL_FACE_BOUNDS'] = 1
+            if module in getattr(layout, 'compact_face_planes', {}):
+                packed = compact_face_planes(files['Data/' + WORLD_FACES_FILE], planes)
+                if packed != layout.compact_face_planes[module] or MAP_NAMES[module] in AXIAL_BOUND_MAPS:
+                    raise ValueError("linked compact plane format differs from layout")
+                files['Data/PlayableWorldFacePlanes.bin'] = packed
+                values['PLAYABLE_COMPACT_FACE_PLANES'] = len(packed)
         files['Data/QuakeBSPPlayableWorldCoordinates.i'] = coordinates
         include.append('.include "Data/QuakeBSPPlayableWorldCoordinates.i"')
-    if MAP_NAMES[module] in ('start', 'e1m1'):
+    if MAP_NAMES[module] in ('start', 'e1m1', 'e1m2'):
         values['PLAYABLE_RECTANGULAR_POT_SAMPLER'] = 1
         # Resident world and packed brush samples both decode to $C0..$FF.
         values['PLAYABLE_SIGNED_LIGHTMAP_INTERPOLATION'] = 1
@@ -1157,7 +1427,7 @@ def prepare_module_files(example: Path, layout: LevelLayout, module: int,
         if MAP_NAMES[module] == 'e1m2':
             values['PLAYABLE_SAME_T_LIGHTMAP_BLOCK'] = 1
         # Both the streamed world grids and packed brush grids decode to $C0–$FF.
-        if MAP_NAMES[module] in ('e1m3', 'e1m4'):
+        if MAP_NAMES[module] in ('e1m2', 'e1m3', 'e1m4'):
             values['PLAYABLE_SIGNED_LIGHTMAP_INTERPOLATION'] = 1
             values['PLAYABLE_LIGHTMAP_ZERO_T'] = 1
         offsets = []
@@ -1165,26 +1435,62 @@ def prepare_module_files(example: Path, layout: LevelLayout, module: int,
             placement = layout.placements.get((module, name))
             if placement and (placement.storage != 'msu' or layout.spans[module, name].payload != chunk):
                 raise ValueError("world lightmap carrier disagrees with its canonical MSU plan")
-            offsets.append(placement.offset if placement else None)
+            index = len(offsets)
+            offsets.append(layout.expanded_lightmaps[module, index][0] if placement else None)
         files['Data/QuakeBSPPlayableWorldLightmap.i'] = lightmap_plan.include(tuple(offsets))
         include.append('.include "Data/QuakeBSPPlayableWorldLightmap.i"')
         resident = getattr(layout, 'resident_world_lightmaps', {}).get(module)
+        directory = 'Data/QuakeBSPWorldLightmapDirectory.bin'
         if resident is not None:
             plan, offset = resident
-            directory = 'Data/QuakeBSPWorldLightmapDirectory.bin'
             files[directory] = plan.relocate((example / directory).read_bytes(), *gsu_address(offset))
             values['PLAYABLE_RESIDENT_WORLD_LIGHTMAPS'] = 1
+        if lightmap_plan.compact_directory:
+            if resident is not None:
+                values['PLAYABLE_RESIDENT_GRID_BANK'] = gsu_address(offset)[0]
+                files[directory] = compact_stream_directory(files[directory])
+            else:
+                files[directory] = lightmap_plan.compact_directory
+            scene = 'Data/QuakeBSPScene.i'
+            text = _replace_scalar(files[scene].decode('utf-8'), 'BSP_WORLD_LIGHTMAP_DIRECTORY_BYTES',
+                                   len(lightmap_plan.compact_directory))
+            stride = len(lightmap_plan.compact_directory) // lightmap_plan.face_count
+            files[scene] = _replace_scalar(text, 'BSP_WORLD_LIGHTMAP_DIRECTORY_RECORD_BYTES', stride).encode('utf-8')
     if module in getattr(layout, "intermission", {}):
         values["INTERMISSION_SEEK"] = 64 + 2 * layout.intermission[module][1]
+        if hasattr(layout, "panel_chr"):
+            payload, offset = layout.panel_chr
+            values["PANEL_CHR_SEEK"] = 64 + 2 * offset
+            values["PANEL_CHR_BYTES"] = len(payload)
+            values["PANEL_Y_OFFSET"] = PANEL_Y_OFFSET
+            code = _placement(layout, module, "BSP_CPU_PANEL")
+            values["PANEL_CODE_SEEK"] = 64 + 2 * code.offset
+            values["PANEL_CODE_BYTES"] = code.size
+            values["PANEL_META_BYTES"] = len(layout.intermission[module][0])
     if hasattr(layout, "lightmap_colormap_stream"):
         values["PLAYABLE_LIGHTMAP_COLORMAP_SEEK"] = 64 + 2 * layout.lightmap_colormap_stream[1]
     if module in getattr(layout, "map_sound_streams", {}):
         sound_payload, sound_offset = layout.map_sound_streams[module]
         values["PLAYABLE_MAP_SOUND_SEEK"] = 64 + 2 * sound_offset
         values["PLAYABLE_MAP_SOUND_BYTES"] = len(sound_payload)
+    if module in getattr(layout, "weapon_sound_streams", {}):
+        ws_payload, ws_offset = layout.weapon_sound_streams[module]
+        values["PLAYABLE_WEAPON_SOUND_SEEK"] = 64 + 2 * ws_offset
+        values["PLAYABLE_WEAPON_SOUND_BYTES"] = len(ws_payload)
+    smp_placement = layout.placements.get((module, "SMPCODE"))
+    if smp_placement is not None and smp_placement.storage == "msu":
+        values["PLAYABLE_SMPCODE_SEEK"] = 64 + 2 * smp_placement.offset
+        values["PLAYABLE_SMPCODE_BYTES"] = smp_placement.size
     if module in getattr(layout, "fine_support_offsets", {}):
         values["PLAYABLE_FINE_FOOTING_SEEK"] = 64 + 2 * layout.fine_support_offsets[module]
         values["PLAYABLE_FINE_FOOTING_BYTES"] = len(layout.fine_support[0])
+    if module in getattr(layout, "castle_lights", {}):
+        from snes_tooling.quake.quake_castle_lights import CASTLE_COLORS
+        castle, _ = layout.castle_lights[module]
+        values["CASTLE_GRID_BANK"] = gsu_address(castle.rom_offset)[0]
+        values["CASTLE_LIGHT_STRIDE"] = castle.grid_stride
+        values["CASTLE_FLAT_COLORS"] = cpu_address(castle.rom_offset)
+        values["CASTLE_COLOR_BYTES"] = CASTLE_COLORS
     switched = getattr(layout, "switchable_lights", {}).get(module)
     if switched:
         from snes_tooling.quake.quake_switchable_lights import fluorescent_color_patch
@@ -1200,6 +1506,11 @@ def prepare_module_files(example: Path, layout: LevelLayout, module: int,
         values["SWITCHED_GRID_SEEK"] = 64 + 2 * (offset + len(colors))
         values["SWITCHED_GRID_DIRECTORY"] = cpu_address(layout.switched_grid_directory[module])
     scene_values = integer_definitions(files['Data/QuakeBSPScene.i'].decode('utf-8'))
+    if MAP_NAMES[module] in ("e1m1", "e1m2") and (module, "BSP_CPU_PICKUP_PALETTE") in layout.placements:
+        from snes_tooling.quake.alias_package import constants
+        files["Data/PlayablePickupCells.bin"] = pickup_cells(
+            constants(example / "Data/QuakeBSPScene.i"), constants(example / "Data/QuakeBSPBrushAssets.i"))
+        values["PLAYABLE_PICKUP_CELLS"] = 1
     for name, value in sorted(values.items()):
         if name in scene_values:
             if scene_values[name] != value:

@@ -1,0 +1,183 @@
+; Relocated bank-$70 brush-mask helpers occupying dead FlatRasterAndKernels
+; slots freed when AliasMaskDepthSpan inlines BrushMaskDepth and
+; OcclusionMaskPerspectiveFactorQ12 on playable builds. Non-playable builds
+; keep the original cached finish, factor, and unity cold routines.
+
+.if PLAYABLE_ALIAS_MASK_DEPTH_CACHE
+BrushMaskPrepareRaster:
+        sm      (OCCLUSION_MASK_DEPTH_RETURN), R11
+.if (.defined(PLAYABLE_E1M1_CULL_STREAMED_ALIAS) || (.defined(PLAYABLE_START_CULL_STREAMED_ALIAS) && .defined(PLAYABLE_MAP_ID))) && (BSP_RENDER_SCALE = 2)
+        jal     BrushMaskLoadFacing
+.elseif .defined(PLAYABLE_E1M1_X3_WORLD_CLIP) && (BSP_RENDER_SCALE = 3)
+        jal     BrushMaskLoadX3Link
+.else
+        jal     BrushLoadCurrentFragment
+.endif
+        moves   R0, R0
+        beq     BrushMaskPrepareReturn
+        nop
+        ; The mask uses geometry/depth; its S/T fields are deliberately zero.
+        jal     BrushBuildDepthView
+.if ((.defined(PLAYABLE_E1M1_CULL_STREAMED_ALIAS) || .defined(PLAYABLE_START_CULL_STREAMED_ALIAS)) && .defined(PLAYABLE_MAP_ID) && (BSP_RENDER_SCALE = 2)) || (.defined(PLAYABLE_E1M1_X3_WORLD_CLIP) && (BSP_RENDER_SCALE = 3))
+        GSU_ABSOLUTE_GOTO BrushMaskProject
+.else
+        jal     BrushArbiterProjectCurrent
+        nop
+        moves   R0, R0
+        beq     BrushMaskPrepareReturn
+        nop
+.endif
+BrushMaskProjectionAccepted:
+.ifdef PLAYABLE_BRUSH_MASK_POLY_CACHE
+        GSU_ABSOLUTE_GOTO BrushMaskAcceptHookRAM
+.else
+        lm      R11, (OCCLUSION_MASK_DEPTH_RETURN)
+        GSU_ABSOLUTE_GOTO BrushMaskRasterize
+.endif
+BrushMaskPrepareReturn:
+        lm      R11, (OCCLUSION_MASK_DEPTH_RETURN)
+        ret
+        nop
+.else
+; Keep signed mask interpolation in the divider's unused cache space.
+BrushMaskDepthFinishCached:
+        BSP_SIGNED_MUL_SHIFT_TRUNC12 R0, R7, R3
+        with    R5
+        add     R0
+        lm      R11, (OCCLUSION_MASK_DEPTH_RETURN)
+        ret
+        nop
+BrushMaskDepthFinishCachedEnd:
+.assert * - BrushMaskDepthFinishCached = $2D, error, "Cached mask finish changed footprint"
+.endif
+
+  .repeat $73 - (* - TextureCoordinateSetupSlotStart)
+        nop
+  .endrepeat
+; Keep the old lightmap entry, and cache the exact mask perspective factor
+; beside its shared reciprocal lookup/multiply during visibility tests.
+LightmapPrepareCachedContinue:
+        GSU_ABSOLUTE_GOTO LightmapPrepareCachedContinueCold
+.if PLAYABLE_ALIAS_MASK_DEPTH_CACHE
+BrushMaskRasterize:
+        lm      R0, (CONVEX_RASTER_Y)
+        lm      R1, (OCCLUSION_MASK_FIRST_Y)
+        lm      R2, (CONVEX_TOP_PTR)
+        lm      R3, (OCCLUSION_MASK_RECT_LAST_Y)
+        sm      (ALIAS_VIS_RASTER_RETURN), R11
+        cmp     R1
+        bcs     BrushMaskFirstYReady
+        nop
+        move    R0, R1
+BrushMaskFirstYReady:
+        move    R1, R0
+        from    R2
+        cmp     R3
+        bcc     BrushMaskLastYReady
+        nop
+        move    R2, R3
+BrushMaskLastYReady:
+        from    R2
+        sub     R1
+        bmi     BrushMaskNextPolygon
+        nop
+        GSU_ABSOLUTE_GOTO BrushMaskRowsPresent
+BrushMaskNextRow:
+        lm      R0, (OCCLUSION_MASK_Y)
+        lm      R1, (OCCLUSION_MASK_LAST_Y)
+        cmp     R1
+        beq     BrushMaskNextPolygon
+        inc     R0
+        sm      (OCCLUSION_MASK_Y), R0
+        GSU_ABSOLUTE_GOTO .loword(BrushMaskRowR0)
+BrushMaskNextPolygon:
+        sub     R0
+BrushMaskRasterReturn:
+        lm      R11, (ALIAS_VIS_RASTER_RETURN)
+        ret
+        nop
+BrushMaskRasterCovered:
+        move    R0, #1
+        bra     BrushMaskRasterReturn
+        nop
+WorldMaskPrepareRowDepth:
+        GSU_ABSOLUTE_GOTO WorldMaskPrepareRowDepthExt
+.else
+OcclusionMaskPerspectiveFactorQ12:
+        lm      R5, (TEXTURE_BASE_DEPTH)
+; Ordinary spans retain their selected lookup/loaded pair. The edge overlays
+; enter Products with a cache-local lookup in R13; arithmetic preserves R10/R13.
+OcclusionMaskPerspectiveFactorQ12BaseLoaded:
+        lm      R10, (TEXTURE_Q12_LOADED_ROUTINE)
+        lm      R13, (TEXTURE_Q12_LOOKUP_ROUTINE)
+OcclusionMaskPerspectiveFactorQ12Products:
+        ; Three doubles scale Q12 to Q15 without wrapping for factors below
+        ; unity. The only negative result is exactly 4096, handled directly.
+        ; R0 is dead before either multiply/unity continuation. The final
+        ; ADD has the original 4*factor operands, including all16-bit flags.
+        from    R3
+        add     R3
+        add     R0
+        to      R6
+        add     R0
+        bpl     OcclusionMaskPerspectiveFactorScaledProducts
+        nop
+        GSU_ABSOLUTE_GOTO OcclusionMaskPerspectiveFactorUnityProductsCold
+        ; Both paths already exited; retain every following public entry.
+  .repeat 3
+        nop
+  .endrepeat
+OcclusionMaskPerspectiveFactorScaledProducts:
+        ; Base depth is nonnegative; its floor product needs no signed
+        ; truncation correction. Delta depth retains exact toward-zero rules.
+        BSP_SIGNED_MUL_SCALED8_SHIFT12 R5
+        move    R12, R0
+        lm      R7, (TEXTURE_DELTA_DEPTH)
+        BSP_SIGNED_MUL_SCALED8_SHIFT_TRUNC12 R7
+        move    R1, R0
+        bra     OcclusionMaskPerspectiveFactorProductsReady
+        nop
+  .repeat 5
+        nop
+  .endrepeat
+OcclusionMaskPerspectiveFactorProductsReady:
+        to      R2
+        from    R5
+        add     R7
+        with    R2
+        sub     R1
+
+        from    R12
+        cmp     R2
+        bne     OcclusionMaskPerspectiveFactorDivide
+        nop
+        iwt     R3, #4096
+        ret
+        nop
+        nop                             ; Preserve the divide entry address.
+OcclusionMaskPerspectiveFactorDivide:
+        ; Dispatch the exact quotient using the caller's resident cache.
+        move    R8, R12
+        move    R9, R2
+        ; R13 retains the caller-selected lookup; R10 is its loaded continuation.
+        jmp     R13
+        nop
+
+.assert * - OcclusionMaskPerspectiveFactorQ12 = $4F, error, "Mask factor clone footprint changed"
+.endif
+.res $59 - (* - LightmapPrepareCachedContinue), $01
+LightmapPrepareBlockDone:
+        GSU_ABSOLUTE_GOTO TextureLightmapSelectBlockRoutine
+
+.if PLAYABLE_ALIAS_MASK_DEPTH_CACHE
+BrushMaskPrepareRowDepth:
+        GSU_ABSOLUTE_GOTO BrushMaskPrepareRowDepthExt
+.else
+OcclusionMaskPerspectiveFactorUnityProductsCold:
+        move    R12, R5
+        lm      R7, (TEXTURE_DELTA_DEPTH)
+        move    R1, R7
+        GSU_ABSOLUTE_GOTO OcclusionMaskPerspectiveFactorProductsReady
+
+.assert * - OcclusionMaskPerspectiveFactorUnityProductsCold = 11, error, "Mask unity clone changed"
+.endif

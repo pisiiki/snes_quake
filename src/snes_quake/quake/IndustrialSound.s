@@ -7,6 +7,7 @@
 .importzp IndustrialBulkSize
 .import IndustrialCompBrr, IndustrialDroneBrr, IndustrialLightBrr, IndustrialSparkBrr
 .import ShotgunDirectory, ShellPickupBrr, LandBrr, JumpBrr, SecretBrr, LiftButtonBrr
+.import weapon_data
 .import GruntBrr0, GruntBrr1, GruntBrr2, GruntBrr3, GruntBrr4, GruntBrr5
 .import AxeSwingBrr, AxeWallBrr, TalkBrr, Swim1Brr, Swim2Brr, LandHardBrr, LandWaterBrr
 INDUSTRIAL_SLOT_COUNT = 4
@@ -426,7 +427,9 @@ IndustrialDirectoryRange:
         rtl
 .popseg
 
+.ifndef PLAYABLE_SMPCODE_SEEK
 IndustrialColdImage = BSP_CPU_CODE_ADDRESS(__SMPCODE_LOAD__)
+.endif
 IndustrialHeaderFar:
         jsr     IndustrialHeader
         rtl
@@ -479,70 +482,198 @@ IndustrialLoadForeground:
         sta     f:industrial_bytes
         lda     f:IndustrialForeground,x
         tax
+.ifdef PLAYABLE_SMPCODE_SEEK
+        lda     #.loword(PLAYABLE_SMPCODE_SEEK)
+        sta     f:industrial_offset
+        lda     #.hiword(PLAYABLE_SMPCODE_SEEK)
+        sta     f:industrial_offset+2
+.endif
+        RW      a8
+        jsr     IndustrialLoadBulkCommon
+        ply
+        plx
+        rtl
+
+.ifdef PLAYABLE_WEAPON_SOUND_SEEK
+.assert QC_WEAPON_SLOT_BYTES .mod 3 = 0, error, "Weapon slot length must be divisible by 3"
+.pushseg
+.segment "BSP_CPU_WALK_RUN"
+IndustrialLoadWeaponBulk:
+        RW_assume a16i16
+        phx
+        phy
+        pha
+        lda     #weapon_data
+        sta     f:industrial_dest
+        lda     #QC_WEAPON_SLOT_BYTES
+        sta     f:industrial_bytes
+        lda     #.loword(PLAYABLE_WEAPON_SOUND_SEEK)
+        sta     f:industrial_offset
+        lda     #.hiword(PLAYABLE_WEAPON_SOUND_SEEK)
+        sta     f:industrial_offset+2
+        pla
+        beq     @SeekNail
+        ldx     #QC_WEAPON_AUDIO_BYTES
+        bra     @SeekReady
+@SeekNail:
+        ldx     #QC_NAIL_AUDIO_OFFSET_0
+@SeekReady:
+        ldy     #(QC_WEAPON_SLOT_BYTES / 3)
+        RW_push set:a8i16
+        lda     #$01
+        sta     f:industrial_mask
+        jsl     IndustrialLoadBulkCommonFar
+        RW_pull
+        ply
+        plx
+        rtl
+.popseg
+.endif
+
+IndustrialLoadBulkCommonFar:
+        jsr     IndustrialLoadBulkCommon
+        rtl
+
+IndustrialLoadBulkCommon:
+        RW_assume a8i16
+        phb
+        lda     #0
+        pha
+        plb
+        RW      a16
         jsr     IndustrialBulkYield
         RW      a8
-        lda     f:industrial_mask
+        lda     a:industrial_mask
         ora     #GAMEPLAY_TRANSFER_BULK
         jsl     IndustrialHeaderFar
         ; The extra strobe acknowledges the SPC's snapshot of both mailboxes.
         lda     #0
-        sta     f:SMPIO2
+        sta     a:SMPIO2
         PUBLISH_INDUSTRIAL_TOKEN
         RW      a16
-        lda     f:SMPIO0
+        lda     a:SMPIO0
         pha
+.ifdef PLAYABLE_SMPCODE_SEEK
+        jsl     IndustrialSeekOffset
         RW      a8
-@Packet:
-        ; VBlank leaves the audio mailboxes alone. The token publishes all
-        ; three bytes together after the two data stores.
-        RW      a16
-        lda     f:IndustrialColdImage,x
-        sta     f:SMPIO0
+        jsr     IndustrialPrefetch3
+.else
         RW      a8
-        lda     f:IndustrialColdImage+2,x
-        sta     f:SMPIO2
+.endif
         lda     f:shotgun_sound_token
         inc
-        sta     f:shotgun_sound_token
-        sta     f:SMPIO3
-        ; Advance while the SPC consumes the packet. The next port write
-        ; and any renderer refill still wait for the current echo.
+        sta     a:industrial_bytes+1
+@Packet:
+        ; VBlank leaves the audio mailboxes alone. In 16-bit mode,
+        ; sta SMPIO2 writes SMPIO2 (byte 2) before SMPIO3 (token).
+.ifdef PLAYABLE_SMPCODE_SEEK
+        RW      a16
+        lda     a:industrial_dest
+        sta     a:SMPIO0
+        lda     a:industrial_bytes
+        sta     a:SMPIO2
+        RW      a8
+        xba                             ; A = published token.
+.else
+        RW      a16
+        lda     f:IndustrialColdImage,x
+        sta     a:SMPIO0
+        RW      a8
+        lda     f:IndustrialColdImage+2,x
+        sta     a:SMPIO2
+        lda     a:industrial_bytes+1
+        sta     a:SMPIO3
+.endif
+        ; Advance while the SPC consumes the packet. Prefetch the next 3
+        ; MSU-1 bytes and advance next_token during the SPC handshake wait.
         .repeat 3
           inx
         .endrepeat
         dey
         beq     @FinishPacket
-        xba                             ; Keep the token in B while classifying Y.
+        xba                             ; Keep published token in B while classifying Y.
         tya
         and     #$3f                    ; 64 packets still align to 64 bytes.
         beq     @RefillPacket
+        inc     a:industrial_bytes+1
+.ifdef PLAYABLE_SMPCODE_SEEK
+        jsr     IndustrialPrefetch3     ; Preserves token in B.
+.endif
         xba
-:       cmp     f:SMPIO3
+:       cmp     a:SMPIO3
         bne     :-
         bra     @Packet
 @RefillPacket:
+        inc     a:industrial_bytes+1
         xba
-:       cmp     f:SMPIO3
+:       cmp     a:SMPIO3
         bne     :-
+.ifdef PLAYABLE_COORDINATE_COOP
         RW      a16
-        jsr     IndustrialBulkYield
+  .ifdef PLAYABLE_COORDINATE_YIELD_DP
+        lda     z:SpriteStreamCoordinateYield
+  .else
+        lda     f:SpriteStreamCoordinateYield
+  .endif
+        beq     @RefillSkip
+        lda     f:FX3_R15
+        bne     @RefillSkip
         RW      a8
+  .ifdef PLAYABLE_SMPCODE_SEEK
+        lda     #0
+        sta     a:playable_archive_busy
+  .endif
+        RW      a16
+        phb
+        jsl     SpriteStreamYieldCoordinate
+        plb
+  .ifdef PLAYABLE_SMPCODE_SEEK
+        jsl     IndustrialSeekOffset
+  .endif
+@RefillSkip:
+        RW      a8
+.endif
+.ifdef PLAYABLE_SMPCODE_SEEK
+        jsr     IndustrialPrefetch3
+.endif
         bra     @Packet
 @FinishPacket:
-:       cmp     f:SMPIO3
+        sta     f:shotgun_sound_token
+:       cmp     a:SMPIO3
         bne     :-
+.ifdef PLAYABLE_SMPCODE_SEEK
+        lda     #0
+        sta     a:playable_archive_busy
+.endif
         ; Restore CPU-to-SPC values before releasing the transfer transaction.
         RW      a16
         pla
-        sta     f:SMPIO0
+        sta     a:SMPIO0
         RW      a8
         PUBLISH_INDUSTRIAL_TOKEN
-        ply
-        plx
-        rtl
+        plb
+        rts
+.ifdef PLAYABLE_SMPCODE_SEEK
+; Read the next 3 paired MSU-1 bytes into industrial_dest..industrial_bytes.
+; Preserves B (high byte of A), X, Y. Requires DB = $00.
+IndustrialPrefetch3:
+        RW_assume a8i16
+        lda     a:$2001
+        sta     a:industrial_dest
+        lda     a:$2001
+        lda     a:$2001
+        sta     a:industrial_dest+1
+        lda     a:$2001
+        lda     a:$2001
+        sta     a:industrial_bytes
+        lda     a:$2001
+        rts
+.endif
 IndustrialBulkYield:
         RW_assume a16i16
+        phb
         QC_YIELD_COORDINATE_STREAM
+        plb
         rts
 .popseg
 
@@ -607,15 +738,29 @@ IndustrialPrepareAuxCue:
         lda     f:IndustrialAuxCues+4,x
         tax
         QC_YIELD_COORDINATE_STREAM
+.ifdef PLAYABLE_SMPCODE_SEEK
+        jsl     IndustrialSeekSmpcode
+.endif
         RW      a8
         pla
         jsl     IndustrialHeaderFar
 @AuxByte:
+.ifdef PLAYABLE_SMPCODE_SEEK
+        lda     f:$002001
+        xba
+        lda     f:$002001
+        xba
+.else
         lda     f:IndustrialColdImage,x
+.endif
         jsl     IndustrialSendFar
         inx
         dey
         bne     @AuxByte
+.ifdef PLAYABLE_SMPCODE_SEEK
+        lda     #0
+        sta     f:playable_archive_busy
+.endif
         RW      a16
         ply
         plx
@@ -623,6 +768,46 @@ IndustrialPrepareAuxCue:
         plp
         rtl
 .popseg
+.ifdef PLAYABLE_SMPCODE_SEEK
+.pushseg
+.segment "CODE"
+; Input: a16i16, X = byte offset within SMPCODE. Seeks MSU-1 to
+; PLAYABLE_SMPCODE_SEEK + 2 * X, preserving X, Y, and DBR.
+IndustrialSeekSmpcode:
+        RW_assume a16i16
+        pha
+        lda     #.loword(PLAYABLE_SMPCODE_SEEK)
+        sta     f:industrial_offset
+        lda     #.hiword(PLAYABLE_SMPCODE_SEEK)
+        sta     f:industrial_offset+2
+        pla
+; Input: a16i16, X = byte offset within industrial_offset. Seeks MSU-1 to
+; industrial_offset + 2 * X, preserving X, Y, and DBR.
+IndustrialSeekOffset:
+        RW_assume a16i16
+        phb
+        phk
+        plb
+        phx
+        phy
+        lda     industrial_offset+2
+        sta     playable_archive_seek+2
+        txa
+        asl
+        bcc     :+
+        inc     playable_archive_seek+2
+:       clc
+        adc     industrial_offset
+        sta     playable_archive_seek
+        bcc     :+
+        inc     playable_archive_seek+2
+:       jsl     PlayableSeekExclusiveLong
+        ply
+        plx
+        plb
+        rtl
+.popseg
+.endif
 IndustrialAuxCues:
         .word IndustrialGasp1Brr, ShotgunDirectory+19*4, IndustrialGasp1Brr-__SMPCODE_RUN__, INDUSTRIAL_GASP1_BYTES
         .word IndustrialGasp1Brr, ShotgunDirectory+20*4, IndustrialGasp2Brr-__SMPCODE_RUN__, INDUSTRIAL_GASP2_BYTES

@@ -15,7 +15,7 @@
 .endmacro
 
 .macro POINT_FRACTION_LOOKUP miss, denom_in_a
-  .if .defined(PLAYABLE_E1M1_TRACE_LAYOUT) .and .defined(PLAYABLE_MAP_ID)
+  .if (.defined(PLAYABLE_E1M1_TRACE_LAYOUT) .or .defined(QC_E1M2_Q4_BYTES)) .and .defined(PLAYABLE_MAP_ID)
         ; Only the low byte of the folded key reaches the slot mask.
         .assert POINT_FRACTION_CACHE_SLOTS <= 256, error, "Folded fraction key exceeds one byte"
     .if !.blank(denom_in_a)
@@ -76,7 +76,7 @@
 .endmacro
 
 .macro POINT_TRACE_PACKED_BOUNDS near_target, far_target, near_child, far_child
-.if .defined(POINT_SHOT) .and .defined(PLAYABLE_E1M1_TRACE_LAYOUT) .and .defined(PLAYABLE_MAP_ID)
+.if .defined(POINT_SHOT) .and (.defined(PLAYABLE_E1M1_TRACE_LAYOUT) .or .defined(QC_E1M2_Q4_BYTES)) .and .defined(PLAYABLE_MAP_ID)
         .local @Near, @Far, @LowQuarter, @HighHalf, @Divide, @TryNearEighth
         ; n < ceil(d/4) puts the midpoint strictly below one quarter.
         ; Otherwise, any hi below one quarter proves the near child.
@@ -107,7 +107,6 @@
 @LowQuarter:
         lda     z:w_lo
         cmp     #(WALK_T_ONE/4)
-  .if WALK_LATE_PACKED_PLANE
         bcs     @Far
         ; Here 2*n fits a word. Testing it against ceil(d/4) also
         ; compares the split to 1/8, without storing another threshold.
@@ -127,9 +126,6 @@
         cmp     a:w_axial_quarter,y
         bcs     @Near
         bra     @Divide
-  .else
-        bcc     @Divide
-  .endif
 @Far:    ; The midpoint is strictly below lo.
   .if WALK_LATE_PACKED_PLANE
         ldy     z:w_limit
@@ -158,15 +154,6 @@
 .endmacro
 
 .macro POINT_TRACE_PACKED_BOUNDS_DP axis, near_stub, far_stub
-  .if WALK_Z_CUTS .and (axis = 4)
-        ; Keep equality on the exact path for plane and endpoint contacts.
-        cmp     z:w_z_low
-        bcc     far_stub
-        cmp     z:w_z_high
-        beq     :+
-        bcs     near_stub
-:       sta     z:w_numerator
-  .else
         .local @LowQuarter, @HighHalf, @Divide, @TryNearEighth
         sta     z:w_numerator
         cmp     z:w_axial_quarter+axis
@@ -212,7 +199,6 @@
         cmp     z:w_axial_span+axis
         bcc     far_stub
 @Divide:
-  .endif
         lda     z:w_axial_span+axis
         sta     z:w_denominator
 .endmacro
@@ -222,7 +208,17 @@
 label:
         sec
         sbc     z:w_axial_start+axis
-  .if fallthrough
+  .if WALK_Z_CUTS .and (axis = 4)
+        .assert fallthrough, error, "Z interval split must precede the fraction lookup"
+        bcs     :+
+        eor     #$ffff
+        inc
+        inx
+        inx
+:       sta     z:w_numerator
+        lda     z:w_axial_span+axis
+        sta     z:w_denominator
+  .elseif fallthrough
         ; Z splits select back ~80% of the time; keep @NearBack fall-through.
         bcs     @NearFront
         eor     #$ffff
@@ -260,6 +256,12 @@ label:
         cpy     #2
         bcc     @SplitX
         beq     @SplitY
+  .if WALK_Z_CUTS .and .defined(PLAYABLE_POINT_MOVING_RANK)
+        cmp     z:w_z_low
+        bcc     @MovingRankFastBack
+        cmp     z:w_z_high
+        bcs     @MovingRankFastFront
+  .endif
         ldy     z:w_limit
         jmp     @FastSplitZ
 @SplitY:
@@ -274,7 +276,7 @@ label:
 .endmacro
 
 .macro POINT_TRACE_FINISH_PACKED prepared, classify, fallthrough
-.if .defined(POINT_SHOT) .and .defined(PLAYABLE_E1M1_TRACE_LAYOUT)
+.if (.defined(POINT_SHOT) .and .defined(PLAYABLE_E1M1_TRACE_LAYOUT)) .or WALK_DEFER_E1M2
   .if WALK_PACKED_POINT_CACHE .and .defined(PLAYABLE_MAP_ID) .and !.blank(fallthrough) .and .defined(PLAYABLE_COORDINATE_COOP) .and .defined(PLAYABLE_COORDINATE_YIELD_DP)
         ; Test cooperative yield via X (dead before POINT_FRACTION_LOOKUP) so A
         ; retains z:w_denominator across the 99.9%-taken non-yielding path.
@@ -291,7 +293,7 @@ label:
   .endif
 .endif
 .if WALK_PACKED_POINT_CACHE
-  .if .defined(PLAYABLE_E1M1_TRACE_LAYOUT) .and .defined(PLAYABLE_MAP_ID)
+  .if (.defined(PLAYABLE_E1M1_TRACE_LAYOUT) .or .defined(QC_E1M2_Q4_BYTES)) .and .defined(PLAYABLE_MAP_ID)
         ; The lookup clobbers X. The E1M1 packed caller keeps the pending
         ; node in Y through both the hit and the exact miss continuation.
 @PackedPointFractionProbe:

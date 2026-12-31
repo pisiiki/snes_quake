@@ -12,12 +12,12 @@ inline constexpr std::size_t kAliasHeaderBytes = 44;
 inline constexpr std::size_t kAliasRowBytes = 8;
 inline constexpr std::size_t kAliasSpriteBytes = 14;
 inline constexpr std::size_t kAliasStateBytes = 8;
-inline constexpr std::size_t kAliasFlyFacingBytes = 2;
+inline constexpr std::size_t kAliasFacingBytes = 2;
 inline constexpr std::size_t kAliasGroupHeaderBytes = 5;
 inline constexpr std::uint16_t kAliasFace = 0xfffe;
 inline constexpr std::uint16_t kAliasDirectionalTag = 0x8000;
 inline constexpr std::uint16_t kAliasDirectionalMask = 0x7fff;
-inline constexpr std::size_t kAliasFlyRowCount = 8;
+inline constexpr std::size_t kAliasViewCount = 8;
 inline constexpr std::array<std::pair<std::uint8_t, std::uint16_t>, 21> kAliasStorageLocations{{
     {0x6b, 0x8000},
     {0x6c, 0x0000},
@@ -54,6 +54,8 @@ struct AliasSprite
     std::uint8_t model{};
     std::uint8_t frame{};
     std::uint8_t view{};
+    std::size_t pixel_offset{};
+    bool reference_flame{};
 };
 
 struct AliasState
@@ -138,7 +140,7 @@ int alias_world_width(const AliasSprite& sprite);
 
 int alias_world_height(const AliasSprite& sprite);
 
-std::size_t alias_fly_row(const AliasAssets& assets, const Camera& camera);
+std::size_t alias_view_row(const AliasAssets& assets, const Camera& camera);
 
 struct AliasOverwriteRecord
 {
@@ -185,7 +187,6 @@ void for_each_alias_pixel(
     const AliasAssets& assets,
     std::size_t sample_index,
     Consumer&& consume,
-    std::optional<std::uint8_t> fly_rotation = std::nullopt,
     const SourceAliasPlacementAt& source_placement = {}
 )
 {
@@ -210,16 +211,7 @@ void for_each_alias_pixel(
             source_sprite = placement.sprite;
         }
         const auto delta = origin - view.origin;
-        const auto sprite_id =
-            source_sprite ? *source_sprite
-            : fly_rotation
-                ? alias_resolved_sprite_id(
-                      state,
-                      wrap_i16(static_cast<int>(std::lround(delta.x * 4.0 / kWorldScale))),
-                      wrap_i16(static_cast<int>(std::lround(delta.y * 4.0 / kWorldScale))),
-                      *fly_rotation
-                  )
-                : alias_sprite_id(state);
+        const auto sprite_id = source_sprite ? *source_sprite : alias_sprite_id(state);
         const auto& sprite = assets.sprites.at(sprite_id);
         const double depth = dot(delta, view.forward);
         if (depth <= 1e-7)
@@ -274,7 +266,6 @@ void compose_alias_billboards(
     const AliasAssets& assets,
     std::size_t sample_index,
     AliasCoverage* coverage = nullptr,
-    std::optional<std::uint8_t> fly_rotation = std::nullopt,
     const SourceAliasPlacementAt& source_placement = {}
 );
 
@@ -345,7 +336,7 @@ void for_each_packed_alias_pixel(
         const int right_component = wrap_i16(right + (sprite.left + alias_world_width(sprite)) * 4);
         const int top_component = wrap_i16(up + sprite.top * 4);
         const int bottom_component = wrap_i16(up + (sprite.top - alias_world_height(sprite)) * 4);
-        const auto horizontal = project_packed_alias_axis(
+        auto horizontal = project_packed_alias_axis(
             left_component,
             right_component,
             depth,
@@ -361,6 +352,14 @@ void for_each_packed_alias_pixel(
             true,
             render_height()
         );
+        // A thin flame can otherwise sample only transparent border texels.
+        // Keep one center sample at distance, subject to normal depth testing.
+        if (sprite.reference_flame && horizontal.span_q7 > 0 && horizontal.span_q7 < 256)
+        {
+            const int x = (horizontal.first_q7 + horizontal.last_q7) >> 8;
+            if (x >= 0 && x < render_width())
+                horizontal = {x * 128, (x + 1) * 128, 128, x, x, true, false};
+        }
         if (!horizontal.visible || !vertical.visible)
         {
             continue;

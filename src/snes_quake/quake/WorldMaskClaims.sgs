@@ -1,0 +1,80 @@
+; Full and Flat each install this helper at the same overlay offset.
+OCCLUSION_MASK_CLAIM_BYTES_OFFSET = $01A5
+
+; A certified behind-world span writes painter ownership only. R1 is its
+; first bit, R2 its first byte index, and R6 its row-relative mask offset.
+.macro WORLD_MASK_CLAIM_BYTES
+        .local ClipLast, Claim, Count, Advance
+  .ifndef PLAYABLE_EMPTY_COMPOSED
+        lm      R7, (OCCLUSION_MASK_LAST_X)
+  .endif
+        sub     R0
+        sub     R1
+        to      R11
+        lob
+        iwt     R4, #$00FF              ; R4 = $00FF for interior bytes.
+        from    R7
+        and     #7
+        iwt     R10, #GSU_PACKET_BIT_MASK_OFFSET
+        with    R10
+        add     R0
+        moveb   R0, (R10)
+        add     R0
+        to      R12
+        sub     #1
+        iwt     R10, #OCCLUSION_MASK_WORLD_BITS
+        with    R10
+        add     R6
+  .ifdef PLAYABLE_EMPTY_COMPOSED
+        move    R0, #BSP_GSU_ROM2_BANK
+        romb
+        iwt     R8, #.loword(.ident("OcclusionMaskPopcountTable"))
+  .endif
+        from    R7
+  .repeat 3
+        lsr
+  .endrepeat
+        to      R13
+        sub     R2                      ; Z reflects R13==0 across LM and MOVE.
+        lm      R5, (OCCLUSION_MASK_WORLD_REMAINING)
+        move    R2, R11
+ClipLast:
+        bne     Claim
+        nop
+        with    R2
+        and     R12
+Claim:
+        moveb   R0, (R10)
+        move    R3, R0
+        not
+        and     R2
+        beq     Advance
+        nop
+  .ifdef PLAYABLE_EMPTY_COMPOSED
+        to      R14                     ; gsu-lint: allow-r14-rom-buffer
+        add     R8
+        or      R3
+        moveb   (R10), R0
+        getb
+        with    R5
+        sub     R0
+  .else
+        to      R3
+        or      R3
+        moveb   (R10), R3
+Count:
+        to      R3
+        sub     #1
+        and     R3
+        bne     Count
+        dec     R5
+  .endif
+Advance:
+        inc     R10
+        move    R2, R4
+        dec     R13
+        bpl     ClipLast
+        nop
+        sm      (OCCLUSION_MASK_WORLD_REMAINING), R5
+        GSU_ABSOLUTE_GOTO BrushMaskNextRow
+.endmacro

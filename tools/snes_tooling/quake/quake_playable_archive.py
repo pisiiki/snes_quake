@@ -10,10 +10,11 @@ from snes_tooling.quake.quake_playable_layout import (
 )
 from snes_tooling.quake.quake_playable_maps import MAP_NAMES, default_map_for_count, id_for
 from snes_tooling.quake.quake_playable_relocation import (
-    AXIAL_FACE_TAG_MASK, inline_axial_face_flags,
+    COMPACT_FACE_PLANE_FORMAT, DENSE_PLANE_FORMAT, restore_compact_face_planes,
+    AXIAL_BOUND_FORMAT, AXIAL_BOUND_MAPS, AXIAL_FACE_TAG_MASK, axial_face_bounds, inline_axial_face_flags,
 )
 from snes_tooling.quake.quake_playable_raw_contours import RAW_CONTOUR_DIRECTORY, RAW_CONTOUR_MARKER
-from snes_tooling.quake.quake_playable_world_lightmap import RESIDENT_GRIDS, RESIDENT_ORIGINALS
+from snes_tooling.quake.quake_playable_world_lightmap import EXPANDED_PREFIX, RESIDENT_GRIDS, RESIDENT_ORIGINALS
 from snes_tooling.quake.quake_playable_world_coordinates import AFFINE_DESCRIPTOR_SEGMENT
 from snes_tooling.quake.quake_face_colors import (
     BRUSH_COLOR_OFFSET, FACE_MATERIAL_RECORD, WORLD_COLOR_OFFSET, WORLD_RECORD_BYTES, install_colors,
@@ -143,6 +144,14 @@ def compose(layout, module_roms, module_symbols, segment_files, binding: bytes, 
     switched_files = {}
     switched_repairs = {}
     switched_grids = {}
+    for module, (castle, _) in getattr(layout, "castle_lights", {}).items():
+        from snes_tooling.quake.quake_castle_lights import CASTLE_LIGHTS
+        changed, repairs, _, _ = castle.linked_grids(module, segment_files, {}, compact_world=True)
+        switched_files.update(changed)
+        switched_repairs[module] = repairs
+        place(rom, castle.rom_offset, castle.cartridge, (module, CASTLE_LIGHTS))
+        rows.append(dict(module=module, segment=CASTLE_LIGHTS, sha256=sha256(castle.cartridge).hexdigest(),
+                         **Placement(castle.rom_offset, len(castle.cartridge), "gsu").summary()))
     for module, (lights, _, _) in getattr(layout, "switchable_lights", {}).items():
         changed, repairs, grids, local = lights.linked_grids(module, segment_files, layout.switched_grid_records)
         switched_files.update(changed)
@@ -171,6 +180,15 @@ def compose(layout, module_roms, module_symbols, segment_files, binding: bytes, 
             elif name == f"BSP_BRUSH_FRAGMENTS_{location['bankIndex']}":
                 baked = (brush_colors, location['offset'] + BRUSH_COLOR_OFFSET, FACE_MATERIAL_RECORD.size)
         linked_payload = payload
+        bounds = (name == "BSP_WORLD_FACE_PLANES" and module in affine_plans
+                  and MAP_NAMES[module] in AXIAL_BOUND_MAPS)
+        if bounds:
+            def world(part):
+                return Path(segment_files[module, "BSP_WORLD_" + part]).read_bytes()
+
+            payload = axial_face_bounds(world("FACES"), payload, world("VERTICES"),
+                                        world("INDICES_0") + world("INDICES_1"),
+                                        count_mask=affine_plans[module].count_mask)
         if baked is not None:
             colors, offset, stride = baked
             payload = install_colors(payload, colors, offset, stride)
@@ -180,6 +198,19 @@ def compose(layout, module_roms, module_symbols, segment_files, binding: bytes, 
             place(rom, placement.offset, payload, key, shared=True)
         row = dict(module=module, segment=name, path=str(path),
                    sha256=sha256(payload).hexdigest(), **placement.summary())
+        if name in ("BSP_WORLD_NODES", "BSP_WORLD_PLANES") and module in getattr(layout, "dense_nodes", {}):
+            if placement.storage != "gsu" or payload != layout.dense_nodes[module][int(name == "BSP_WORLD_PLANES")]:
+                raise ValueError("dense world plane lookup differs from layout")
+            row["nodePlaneFormat"] = DENSE_PLANE_FORMAT
+        if bounds:
+            row["axialFaceBounds"] = AXIAL_BOUND_FORMAT
+            affine_regions.append(row)
+        if name == "BSP_WORLD_FACE_PLANES" and module in getattr(layout, "compact_face_planes", {}):
+            if (bounds or module not in affine_plans or placement.storage != "gsu"
+                    or payload != layout.compact_face_planes[module]):
+                raise ValueError("compact face planes differ from layout")
+            row["compactFacePlanes"] = COMPACT_FACE_PLANE_FORMAT
+            affine_regions.append(row)
         if baked is not None:
             row['faceColors'] = {'offset': offset, 'stride': stride,
                                  'bytes': len(colors), 'sha256': sha256(colors).hexdigest()}
@@ -188,6 +219,8 @@ def compose(layout, module_roms, module_symbols, segment_files, binding: bytes, 
         if name == "BSP_WORLD_FACES" and module in affine_plans:
             plan = affine_plans[module]
             planes = Path(segment_files[(module, "BSP_WORLD_FACE_PLANES")]).read_bytes()
+            if module in getattr(layout, "compact_face_planes", {}):
+                planes = restore_compact_face_planes(linked_payload, planes)
             raw_contours = getattr(layout, "raw_world_contours", {}).get(module)
             faces = raw_contours.faces if raw_contours is not None else plan.faces
             expected_faces = inline_axial_face_flags(
@@ -228,8 +261,32 @@ def compose(layout, module_roms, module_symbols, segment_files, binding: bytes, 
                             directorySha256=raw_row["sha256"])
             affine_uv.append(report)
         rows.append(row)
+    # The linked chunks already contain the final palette indices.
+    for (module, index, relative), target in sorted(getattr(layout, "sprite_copies", {}).items()):
+        source = layout.placements[module, f"BSP_ALIAS_{index}"]
+        if source.storage != "msu" or relative < 0 or relative + target.size > source.size:
+            raise ValueError("invalid sprite copy source")
+        start = source.offset + relative
+        pixels = bytes(side_image[start:start + target.size])
+        name = f"BSP_SPRITE_COPY_{index}_{relative}"
+        place(rom, target.offset, pixels, (module, name))
+        rows.append(dict(module=module, segment=name, sourceChunk=index, sourceOffset=relative,
+                         sha256=sha256(pixels).hexdigest(), **target.summary()))
     if len(spc) != count or any(row != spc[0] for row in spc):
         raise ValueError("all playable modules must share exactly the same SPC driver and samples")
+    castle_poses = []
+    for module, (poses, offset) in getattr(layout, "castle_poses", {}).items():
+        address = layout.castle_pose_address
+        place(rom, address, poses.directory, (module, "castle pose directory"))
+        place(side_image, offset, poses.pixels, (module, "castle pose rasters"))
+        castle_poses.append(dict(
+            module=module, firstBank=poses.first_bank, actors=poses.actors,
+            frameMapSha256=sha256(poses.frames).hexdigest(),
+            directory=dict(segment="castle pose directory", storage="gsu", offset=address,
+                           bytes=len(poses.directory), sha256=sha256(poses.directory).hexdigest()),
+            pixels=dict(segment="castle pose rasters", storage="msu", offset=offset,
+                        bytes=len(poses.pixels), sha256=sha256(poses.pixels).hexdigest()),
+        ))
     sprite_tails = []
     for module, (offset, payload) in sorted(getattr(layout, "sprite_tails", {}).items()):
         if hasattr(layout, "weapon_obj"):
@@ -252,6 +309,26 @@ def compose(layout, module_roms, module_symbols, segment_files, binding: bytes, 
         place(side_image, offset, payload, (module, "intermission"), shared=True)
         rows.append(dict(module=module, segment="intermission", sha256=sha256(payload).hexdigest(),
                          **Placement(offset, len(payload), "msu").summary()))
+    panel_chr = None
+    if hasattr(layout, "panel_chr"):
+        payload, offset = layout.panel_chr
+        place(side_image, offset, bytes(len(payload)//2), "unpaired panel CHR")
+        panel_chr = dict(offset=HEADER_BYTES+2*offset, bytes=len(payload), sha256=sha256(payload).hexdigest())
+    hud_chr = None
+    if hasattr(layout, "status_hud_chr"):
+        payload, offset = layout.status_hud_chr
+        place(side_image, offset, bytes(len(payload) // 2), "unpaired status HUD atlas CHR")
+        hud_chr = dict(offset=HEADER_BYTES + 2 * offset, bytes=len(payload), sha256=sha256(payload).hexdigest())
+    pickup_font_chr = None
+    if hasattr(layout, "pickup_font_chr"):
+        payload, offset = layout.pickup_font_chr
+        place(side_image, offset, bytes(len(payload) // 2), "unpaired pickup font CHR")
+        pickup_font_chr = dict(offset=HEADER_BYTES + 2 * offset, bytes=len(payload), sha256=sha256(payload).hexdigest())
+    menu_font_chr = None
+    if hasattr(layout, "menu_font_chr"):
+        payload, offset = layout.menu_font_chr
+        place(side_image, offset, bytes(len(payload) // 2), "unpaired runtime menu font CHR")
+        menu_font_chr = dict(offset=HEADER_BYTES + 2 * offset, bytes=len(payload), sha256=sha256(payload).hexdigest())
     weapon_chr = None
     if hasattr(layout, "weapon_obj_chr"):
         payload, offset = layout.weapon_obj_chr
@@ -266,6 +343,10 @@ def compose(layout, module_roms, module_symbols, segment_files, binding: bytes, 
         place(side_image, offset, payload, (module, "BSP_CPU_MAP_SOUND"), shared=True)
         rows.append(dict(module=module, segment="BSP_CPU_MAP_SOUND", sha256=sha256(payload).hexdigest(),
                          **Placement(offset, len(payload), "msu").summary()))
+    for module, (payload, offset) in sorted(getattr(layout, "weapon_sound_streams", {}).items()):
+        place(side_image, offset, payload, (module, "BSP_CPU_WEAPON_SOUND"), shared=True)
+        rows.append(dict(module=module, segment="BSP_CPU_WEAPON_SOUND", sha256=sha256(payload).hexdigest(),
+                         **Placement(offset, len(payload), "msu").summary()))
     for module, offset in getattr(layout, "fine_support_offsets", {}).items():
         payload, _ = layout.fine_support
         place(side_image, offset, payload, (module, "Flat footing table"))
@@ -278,19 +359,44 @@ def compose(layout, module_roms, module_symbols, segment_files, binding: bytes, 
             place(side_image, position, blob, (module, name))
             rows.append(dict(module=module, segment=name, sha256=sha256(blob).hexdigest(),
                              **Placement(position, len(blob), "msu").summary()))
-    if hasattr(layout, "e1m4_initial_stream"):
-        offset, payload = layout.e1m4_initial_stream
-        if len(side_image) != offset:
-            raise ValueError("E1M4 initializer stream does not follow the linked switched lights")
-        key = id_for("e1m4"), "BSP_E1M4_SPARSE_INITIAL"
-        place(side_image, offset, payload, key)
-        rows.append(dict(module=key[0], segment=key[1], sha256=sha256(payload).hexdigest(),
-                         **Placement(offset, len(payload), "msu").summary()))
+    for module, (_, offset) in getattr(layout, "castle_lights", {}).items():
+        blob = switched_repairs[module]
+        place(side_image, offset, blob, (module, REPAIR_SEGMENT))
+        rows.append(dict(module=module, segment=REPAIR_SEGMENT, sha256=sha256(blob).hexdigest(),
+                         **Placement(offset, len(blob), "msu").summary()))
+    sparse_streams = getattr(layout, "sparse_initial_streams", None)
+    if sparse_streams is None and hasattr(layout, "e1m4_initial_stream"):
+        sparse_streams = {id_for("e1m4"): layout.e1m4_initial_stream}
+    if sparse_streams:
+        for mod, (offset, payload) in sorted(sparse_streams.items()):
+            if len(side_image) != offset:
+                raise ValueError(f"module {mod} sparse initializer stream offset mismatch")
+            seg_name = "BSP_E1M4_SPARSE_INITIAL" if mod == id_for("e1m4") else f"BSP_M{mod}_SPARSE_INITIAL"
+            key = mod, seg_name
+            place(side_image, offset, payload, key)
+            rows.append(dict(module=key[0], segment=key[1], sha256=sha256(payload).hexdigest(),
+                             **Placement(offset, len(payload), "msu").summary()))
+    roster_streams = getattr(layout, "roster_initial_streams", None)
+    if roster_streams:
+        for mod, (offset, payload) in sorted(roster_streams.items()):
+            if len(side_image) != offset:
+                raise ValueError(f"module {mod} roster initializer stream offset mismatch")
+            key = mod, f"BSP_M{mod}_ROSTER_INITIAL"
+            place(side_image, offset, payload, key)
+            rows.append(dict(module=key[0], segment=key[1], sha256=sha256(payload).hexdigest(),
+                             **Placement(offset, len(payload), "msu").summary()))
     if hasattr(layout, "start_leaf_audio"):
         offset, payload = layout.start_leaf_audio
         key = id_for("start"), "BSP_START_LEAF_AUDIO"
         place(side_image, offset, payload, key)
         rows.append(dict(module=key[0], segment=key[1], sha256=sha256(payload).hexdigest(),
+                         **Placement(offset, len(payload), "msu").summary()))
+    for (module, index), (offset, payload) in getattr(layout, "expanded_lightmaps", {}).items():
+        name = EXPANDED_PREFIX + str(index)
+        if offset != len(side_image):
+            raise ValueError("expanded lightmap seek differs from archive position")
+        place(side_image, offset, payload, (module, name))
+        rows.append(dict(module=module, segment=name, sha256=sha256(payload).hexdigest(),
                          **Placement(offset, len(payload), "msu").summary()))
     # Keep exact source recovery possible through the sidecar. The renderer
     # only needs the in-record palette byte and never reads these old values.
@@ -299,6 +405,13 @@ def compose(layout, module_roms, module_symbols, segment_files, binding: bytes, 
         place(side_image, offset, legacy, (row['module'], row['segment'], 'legacy face bytes'))
         row['faceColors']['original'] = dict(segment='legacy face bytes', storage='msu', offset=offset,
             bytes=len(legacy), sha256=sha256(legacy).hexdigest())
+    # Preserve the original table for lossless reference recovery, outside GSU ROM.
+    for module, tail in getattr(layout, "world_plane_tails", {}).items():
+        name = "BSP_WORLD_PLANES_TAIL"
+        offset = len(side_image)
+        place(side_image, offset, tail, (module, name))
+        rows.append(dict(module=module, segment=name, sha256=sha256(tail).hexdigest(),
+                         **Placement(offset, len(tail), "msu").summary()))
     for module, (plan, offset) in getattr(layout, 'resident_world_lightmaps', {}).items():
         originals = plan.originals
         for name, storage, buffer, address, payload in (
@@ -317,11 +430,16 @@ def compose(layout, module_roms, module_symbols, segment_files, binding: bytes, 
     status_hud = None
     if hasattr(layout, "status_hud"):
         hud, graphics, maps, glyphs = layout.status_hud
-        place(rom, graphics, hud.graphics, "shared status HUD graphics")
+        if graphics is not None:
+            place(rom, graphics, hud.graphics, "shared status HUD graphics")
         place(rom, maps, hud.maps, "shared status HUD maps")
         place(rom, glyphs, hud.glyphs, "shared status HUD glyphs")
-        status_hud = dict(offset=graphics, mapsOffset=maps, glyphsOffset=glyphs,
-                          bytes=len(hud.payload), tiles=hud.tile_count, sha256=sha256(hud.payload).hexdigest())
+        status_hud = dict(
+            offset=hud_chr["offset"] if hud_chr is not None else graphics,
+            graphicsStorage="msu" if hud_chr is not None else "cpu",
+            mapsOffset=maps, glyphsOffset=glyphs,
+            bytes=len(hud.payload), tiles=hud.tile_count, sha256=sha256(hud.payload).hexdigest(),
+        )
         if hud.obj_graphics:
             status_hud.update(backgroundVramBytes=len(hud.graphics), spriteVramBytes=len(hud.obj_graphics),
                               gameplayVramSaved=64 * hud.obj_replaced_tiles - len(hud.obj_graphics),
@@ -344,6 +462,21 @@ def compose(layout, module_roms, module_symbols, segment_files, binding: bytes, 
         ambient_offset = len(side_image)
         side_image.extend(industrial_audio.payload)
     archive = archive_bytes(bytes(side_image), binding, map_count=count)
+    if panel_chr is not None:
+        start = panel_chr["offset"]
+        archive = archive[:start] + layout.panel_chr[0] + archive[start + panel_chr["bytes"]:]
+    if hud_chr is not None:
+        start = hud_chr["offset"]
+        end = start + hud_chr["bytes"]
+        archive = archive[:start] + layout.status_hud_chr[0] + archive[end:]
+    if pickup_font_chr is not None:
+        start = pickup_font_chr["offset"]
+        end = start + pickup_font_chr["bytes"]
+        archive = archive[:start] + layout.pickup_font_chr[0] + archive[end:]
+    if menu_font_chr is not None:
+        start = menu_font_chr["offset"]
+        end = start + menu_font_chr["bytes"]
+        archive = archive[:start] + layout.menu_font_chr[0] + archive[end:]
     if weapon_chr is not None:
         start = weapon_chr["offset"]
         end = start + weapon_chr["bytes"]
@@ -359,7 +492,8 @@ def compose(layout, module_roms, module_symbols, segment_files, binding: bytes, 
         archiveSha256=sha256(archive).hexdigest(), binding=binding.hex(),
         **({"industrialAudio": industrial_audio.report} if industrial_audio is not None else {}),
         spc=dict(run=spc[0][0], bytes=spc[0][1], sha256=spc[0][2]), segments=rows,
-        visibilityStreams=visibility, spriteTails=sprite_tails,
+        visibilityStreams=visibility, spriteTails=sprite_tails, castlePoses=castle_poses,
         **({"affineWorldCoordinates": affine_uv} if affine_uv else {}),
+        **({"panelChr": panel_chr} if panel_chr else {}),
         **({"statusHud": status_hud} if status_hud else {}),
         **({"weaponObj": weapon_obj, "weaponObjChr": weapon_chr} if weapon_obj else {}))

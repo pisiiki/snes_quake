@@ -9,10 +9,13 @@ AliasBuildVisibilityRow:
         nop
 
 .segment "GSU_SKY_ROM_CODE"
+.ifdef BSP_START_FIREBALL_SPRITE
+        .include "quake/StartFireballRender.sgs"
+.endif
+.if BSP_RENDER_SCALE = 2
 AliasBuildVisibilityRowROM:
 .ifdef BSP_START_FIREBALL_SPRITE
         .include "quake/StartFireballTokens.i"
-        .include "quake/StartFireballRender.sgs"
 .endif
         lm      R4, (GSU_ALIAS_ARCHIVE_ADDRESS_OFFSET)
         iwt     R0, #$FFFF
@@ -20,7 +23,7 @@ AliasBuildVisibilityRowROM:
         cmp     R0
         bne     AliasVisibilityArchivePresent
         nop
-        GSU_ABSOLUTE_GOTO .loword(AliasVisibilityMarkFlyPointers)
+        GSU_ABSOLUTE_GOTO .loword(AliasVisibilityMarkViewPointers)
 AliasVisibilityArchivePresent:
         lm      R12, (ALIAS_TOKEN_COUNT)
         moves   R12, R12
@@ -105,7 +108,7 @@ AliasVisibilityDecode:
         cmp     R0
         bcc     AliasVisibilityDecodeLengthReady
         nop
-        GSU_ABSOLUTE_GOTO .loword(AliasVisibilityMarkFlyPointers)
+        GSU_ABSOLUTE_GOTO .loword(AliasVisibilityMarkViewPointers)
 AliasVisibilityDecodeLengthReady:
         iwt     R10, #GSU_ALIAS_VISIBILITY_MASKS_OFFSET
 AliasVisibilityDecodePacket:
@@ -124,7 +127,7 @@ AliasVisibilityDecodeControl:
         sub     R0
         bcs     AliasVisibilityDecodeRunReady
         nop
-        GSU_ABSOLUTE_GOTO .loword(AliasVisibilityMarkFlyPointers)
+        GSU_ABSOLUTE_GOTO .loword(AliasVisibilityMarkViewPointers)
 AliasVisibilityDecodeRunReady:
         with    R6
         sex
@@ -197,18 +200,11 @@ AliasBuildVisibilityDone:
         ljmp    R9
         nop
 
-AliasVisibilityMarkFlyPointers:
+AliasVisibilityMarkViewPointers:
         lm      R12, (ALIAS_TOKEN_COUNT)
         moves   R12, R12
         beq     AliasBuildVisibilityDone
         nop
-        iwt     R10, #GSU_ALIAS_VISIBILITY_POINTERS_OFFSET
-        iwt     R0, #$8000
-        iwt     R13, #AliasVisibilityMarkFlyPointerLoop
-AliasVisibilityMarkFlyPointerLoop:
-        movew   (R10), R0
-        inc     R10
-        inc     R10
-        loop
-        nop
-        GSU_ABSOLUTE_GOTO .loword(FlyBrushResetMaskROM)
+        ; AliasPrepareVisibility selects live masks directly from the command.
+        GSU_ABSOLUTE_GOTO .loword(BrushResetMaskROM)
+.endif

@@ -45,6 +45,33 @@ UploadFrameChunk:
 @CachedChunk:
         RW_forced a16i16
 @MsuAvailable:
+.ifdef PLAYABLE_MAP_ID
+        ; A new pose also streams up to 1024 bytes of OBJ tiles after
+        ; the world transfer. Retry a late NMI before changing either cursor.
+        lda     weapon_obj_short_upload
+        bne     @WorldOnly
+        RW      a8
+        lda     STAT78
+        lda     SLHV
+        lda     OPVCT
+        xba
+        lda     OPVCT
+        lsr
+        xba
+        bcs     @LatePose
+.ifdef QC_E1M2_DEFER_UPLOAD
+        ; The input deferral checks and pickup HUD need another line
+        ; when both a full world chunk and a cold pose use this VBlank.
+        cmp     #230
+.else
+        cmp     #231
+.endif
+        bcc     :+
+@LatePose:
+        rts
+:       RW      a16
+@WorldOnly:
+.endif
         lda     upload_offset
 .endif
         lsr
@@ -77,6 +104,26 @@ UploadFrameChunk:
         clc
         adc     #VRAM_TEXTURE_TILES_A >> 1
         tay
+        ; Reserve time for pickup text HDMA, plus the active-step and
+        ; input-latch checks on E1M2. A late then early burst can still
+        ; finish in three VBlanks. Guard the longer E1M2 tail one line
+        ; earlier to cover the extra 64 bytes.
+.ifdef QC_E1M2_DEFER_UPLOAD
+X2_LATE_BYTES = 4608
+X2_EARLY_BYTES = 4800
+X2_TAIL_BYTES = 3904
+X2_TAIL_LIMIT = 231
+.else
+  .ifdef QC_PICKUP_NOTICES
+X2_LATE_BYTES = 4608
+X2_EARLY_BYTES = 4896
+  .else
+X2_LATE_BYTES = 4736
+X2_EARLY_BYTES = 5024
+  .endif
+X2_TAIL_BYTES = 3840
+X2_TAIL_LIMIT = 232
+.endif
 UploadChunkDestinationReady:
         lda     upload_offset
         ldx     upload_slot
@@ -107,46 +154,49 @@ UploadChunkDestinationReady:
         lda     #BSP_PLAYABLE_X2_STAGE_BYTES
         sec
         sbc     upload_offset
-        cmp     #(BSP_PLAYABLE_X2_STAGE_BYTES / BSP_TEXTURE_UPLOAD_CHUNKS)+1
-        bcc     @LastObjChunk
-        cmp     #3841
-        bcc     @GuardLastObjChunk
-        cmp     #4737
-        bcc     @SmallObjChunk
-        ldx     #4736
-        lda     #231                    ; No palette or OAM on an intermediate chunk.
-        bra     @GuardObjChunk
-@GuardLastObjChunk:
         tax
-        lda     #232                    ; Reserve the additional final-VBlank work.
+        cmp     #(BSP_PLAYABLE_X2_STAGE_BYTES / BSP_TEXTURE_UPLOAD_CHUNKS)+1
+        bcc     @ChunkBytesReady
+        cmp     #X2_TAIL_BYTES+1
+        bcc     @GuardObjChunk
+        cmp     #X2_EARLY_BYTES+1       ; Largest intermediate chunk must leave a tail.
+        bcc     @RegularChunk
+        ldx     #X2_LATE_BYTES
 @GuardObjChunk:
         RW      a8
-        pha
         lda     STAT78
         lda     SLHV
         lda     OPVCT
-        pha
+        xba
         lda     OPVCT
-        and     #1
-        bne     @ObjChunkHighLine
-        pla
-        cmp     1,s
+        lsr
+        xba                             ; Carry is line bit 8, A is the low byte.
+        bcs     @RetryChunk
+        cmp     #237                    ; A regular 3328-byte transfer still needs 20 lines.
+        bcc     :+
+@RetryChunk:
+        rts                             ; No cursor or VRAM changes yet.
+:
+        cpx     #X2_LATE_BYTES
+        beq     @Intermediate
+        cmp     #X2_TAIL_LIMIT          ; Reserve time for final page publication.
         bcc     @ObjChunkInTime
-        bra     @SlowObjChunk
-@ObjChunkHighLine:
-        pla
 @SlowObjChunk:
-        pla
         RW      a16
-@SmallObjChunk:
-        ldx     #BSP_PLAYABLE_X2_STAGE_BYTES / BSP_TEXTURE_UPLOAD_CHUNKS
-        bra     @ChunkBytesReady
+        bra     @RegularChunk
+@Intermediate:
+        RW_assume a8i16
+        cmp     #231
+        bcs     @SlowObjChunk
+        ; Earlier starts allow a longer intermediate burst.
+        cmp     #230
+        bcs     @ObjChunkInTime
+        ldx     #4736                   ; Leave room for the HUD even late on line 229.
+        cmp     #229
+        bcs     @ObjChunkInTime
+        ldx     #X2_EARLY_BYTES
 @ObjChunkInTime:
-        pla
         RW_forced a16i16
-        bra     @ChunkBytesReady
-@LastObjChunk:
-        tax
         bra     @ChunkBytesReady
 @RegularChunk:
 .endif
@@ -188,6 +238,10 @@ UploadChunkDestinationReady:
         lda     upload_defer_budget
         bit     #E1M2_DEFER_ACTIVE
         beq     @CheckLatch
+        ; With another page already staged, keep draining this upload.
+        ; A due input latch still takes priority over an intermediate chunk.
+        lda     frame_ready
+        bne     @CheckLatch
         lda     f:QCE1M2SimulationActive
         bne     @DeferActive
 @CheckLatch:
@@ -220,18 +274,15 @@ UploadChunkDestinationReady:
         jmp     UploadFrameReturn
 @Transfer:
 .endif
+        lda     #$1801                  ; Alternate $2118/$2119 for tile bytes.
+        sta     DMAP7
         RW      a8
-        stz     MDMAEN
         sty     VMADDL
         lda     #$80                    ; Word writes; advance after $2119.
         sta     VMAINC
         lda     #^StagedFrame0
         sta     A1B7
         stx     DAS7L
-        lda     #$01                    ; Alternate $2118/$2119 for tile bytes.
-        sta     DMAP7
-        lda     #$18
-        sta     BBAD7
         lda     #%10000000
         sta     MDMAEN
         RW      a16
@@ -243,37 +294,41 @@ UploadFrameChunkTransferred:
         clc
         adc     upload_offset
         sta     upload_offset
-.ifdef PLAYABLE_WEAPON_OBJ
+.if .defined(PLAYABLE_MAP_ID) && .defined(PLAYABLE_WEAPON_OBJ)
+        ; A streaming pose needs the old descriptor index. Both paths
+        ; finish by byte count so an empty last descriptor costs no VBlank.
+        ldx     weapon_obj_short_upload
+        bne     @Advance
+        RW      a8
+        jsr     WeaponObjUploadChunk
+        RW      a16
+        lda     upload_offset
+@Advance:
+        inc     upload_chunk
+  .ifdef BSP_X3_SPARSE_ROW_BYTES
+        ldx     upload_format
+        cpx     #BSP_UPLOAD_FORMAT_TEXTURE_X3
+        bne     @CheckX2ShortDone
+        cmp     #BSP_PLAYABLE_X3_STAGE_BYTES
+        beq     UploadFrameComplete
+        jmp     UploadFrameReturn
+@CheckX2ShortDone:
+  .endif
+        cmp     #BSP_PLAYABLE_X2_STAGE_BYTES
+        beq     UploadFrameComplete
+        jmp     UploadFrameReturn
+.else
+  .ifdef PLAYABLE_WEAPON_OBJ
         lda     weapon_obj_short_upload
         bne     :+
         RW      a8
         jsr     WeaponObjUploadChunk
         RW      a16
 :
-        RW_forced a16i16
-.endif
+  .endif
         inc     upload_chunk
 .ifdef PLAYABLE_MAP_ID
         lda     #BSP_TEXTURE_UPLOAD_CHUNKS
-.ifdef PLAYABLE_WEAPON_OBJ
-        ldx     weapon_obj_short_upload
-        beq     :+
-  .ifdef BSP_X3_SPARSE_ROW_BYTES
-        lda     upload_format
-        cmp     #BSP_UPLOAD_FORMAT_TEXTURE_X3
-        bne     @CheckX2ShortDone
-        lda     upload_offset
-        cmp     #BSP_PLAYABLE_X3_STAGE_BYTES
-        beq     UploadFrameComplete
-        jmp     UploadFrameReturn
-@CheckX2ShortDone:
-  .endif
-        lda     upload_offset
-        cmp     #BSP_PLAYABLE_X2_STAGE_BYTES
-        beq     UploadFrameComplete
-        jmp     UploadFrameReturn
-:
-.endif
 .else
         lda     upload_format
         beq     @FlatUploadChunks
@@ -286,6 +341,7 @@ UploadFrameChunkTransferred:
         cmp     upload_chunk
         beq     UploadFrameComplete
         jmp     UploadFrameReturn
+.endif
 UploadFrameComplete:
         RW      a8
 .ifdef PLAYABLE_WEAPON_OBJ
@@ -308,6 +364,7 @@ UploadFrameComplete:
 @PresentFlat:
         jmp     UploadPresentFlat
 UploadPresentTexture:
+.ifndef PLAYABLE_WEAPON_OBJ
         lda     presented_format
         cmp     upload_format
         bne     UploadLoadTexturePalette
@@ -317,10 +374,9 @@ UploadPresentTexture:
         jmp     UploadTexturePaletteReady
 :
 UploadLoadTexturePalette:
- .ifndef PLAYABLE_WEAPON_OBJ
         jsr     ApplyUploadTexturePalette
- .endif
 UploadTexturePaletteReady:
+.endif
 .if BSP_QUAKEC_GAMEPLAY
         ; The mirrored mosaic reads the odd source pixel of each pair.
         lda     #1
@@ -424,63 +480,121 @@ UploadFrameReturn:
 .export BSP_X3_SPARSE_ROW_BYTES
 .assert 9 * BSP_X3_DMA_ROW_STRIDE = BSP_PLAYABLE_X3_STAGE_BYTES, error, "X3 upload must cover nine tile rows"
 .assert BSP_X3_DMA_ROW_STRIDE = $0400, error, "X3 row stride shift assumes $0400"
-.assert BSP_TEXTURE_UPLOAD_CHUNKS = 4, error, "X3 upload must keep four VBlanks"
+.assert BSP_TEXTURE_UPLOAD_CHUNKS = 4, error, "X3 must allow four weapon descriptors"
 .assert 3 * BSP_X3_SPARSE_ROW_BYTES <= BSP_PLAYABLE_X3_STAGE_BYTES / BSP_TEXTURE_UPLOAD_CHUNKS, error, "X3 sparse chunk exceeds its DMA budget"
 .ifdef PLAYABLE_MAP_ID
 .pushseg
 .segment "BSP_CPU_WALK_RUN"
 .endif
 
-; Upload 6+3 tile rows in two VBlanks when weapon OBJ CHR is resident
-; (4224B + 2112B, well inside X2's proven 4736B/3840B VBlank budgets).
-; Fall back to 3+3+3 on late/centerprint VBlanks, or 2+2+2+3 when streaming OBJ CHR.
+; Upload 6+3 tile rows (4224B + 2112B) when weapon CHR is resident.
+; Include the setup time of each sparse DMA in the scanline guard.
+; A later first transfer can fit 5+4 before falling back to 3+3+3.
+; Streaming poses complete on their third or fourth descriptor.
 UploadX3VisibleRows:
         RW_assume a16i16
 .ifdef PLAYABLE_WEAPON_OBJ
         lda     weapon_obj_short_upload
         beq     @RegularX3Rows
         lda     upload_offset
-        bne     @ShortX3ThreeRows
+        beq     @FirstX3Rows
+        cmp     #5*BSP_X3_DMA_ROW_STRIDE
+        bne     @GuardShortX3ThreeRows
         RW      a8
         lda     STAT78
         lda     SLHV
         lda     OPVCT
-        pha
+        xba
         lda     OPVCT
-        and     #1
-        bne     @ShortX3Late
-        pla
-        cmp     #233
-        bcs     @ShortX3LatePopped
+        lsr
+        xba
+        bcs     @RetryShortX3Rows
+        cmp     #239
+        bcs     @RetryShortX3Rows
+        RW      a16
+        lda     #4
+        bra     @RowsChosen
+@GuardShortX3ThreeRows:
+        RW_forced a8i16
+        lda     STAT78
+        lda     SLHV
+        lda     OPVCT
+        xba
+        lda     OPVCT
+        lsr
+        xba
+        bcs     @RetryShortX3Rows
+        cmp     #243
+        bcc     @ShortX3Late
+@RetryShortX3Rows:
+        RW_forced a8i16
+.ifdef PLAYABLE_MAP_ID
+        jml     UploadFrameReturn
+.else
+        jmp     UploadFrameReturn
+.endif
+@FirstX3Rows:
+        RW_forced a8i16
+        lda     STAT78
+        lda     SLHV
+        lda     OPVCT
+        xba
+        lda     OPVCT
+        lsr
+        xba
+        bcs     @RetryShortX3Rows
+        cmp     #243
+        bcs     @RetryShortX3Rows
+        cmp     #235
+        bcs     @ShortX3Late
+.ifdef QC_PICKUP_NOTICES
+        cmp     #231                    ; Leave time for pickup layers after row six.
+.else
+        cmp     #232
+.endif
         RW      a16
         lda     #6
+        bcc     @RowsChosen
+        dec                             ; Line 231/232 or later fits five.
         bra     @RowsChosen
 @ShortX3Late:
-        pla
-@ShortX3LatePopped:
         RW_forced a16i16
 @ShortX3ThreeRows:
         lda     #3
         bra     @RowsChosen
 @RegularX3Rows:
 .endif
+.if .defined(PLAYABLE_MAP_ID) && .defined(PLAYABLE_WEAPON_OBJ)
+        ; The first burst selects the inactive CHR page. Leave one world
+        ; row for each remaining descriptor after the second burst.
+        ; The 231 cutoff above bounds 4*704 world bytes plus 1024 OBJ bytes.
+        lda     upload_chunk
+        beq     @FourRows
+        dec
+        bne     @OneRow
+        lda     weapon_obj_fourth_bytes
+        bne     @ShortX3ThreeRows       ; 4+3+1+1
+@FourRows:
+        lda     #4                      ; 4+4+1
+        bra     @RowsChosen
+@OneRow:
+        lda     #1
+.else
         lda     upload_chunk
         cmp     #BSP_TEXTURE_UPLOAD_CHUNKS - 1
         lda     #2
         adc     #0
+.endif
 @RowsChosen:
         pha                             ; Keep row count for offset advance.
         pha                             ; Loop counter on top of stack.
+        lda     #$1801
+        sta     DMAP7
         RW      a8
-        stz     MDMAEN
         lda     #$80
         sta     VMAINC
         lda     #^StagedFrame0
         sta     A1B7
-        lda     #$01
-        sta     DMAP7
-        lda     #$18
-        sta     BBAD7
         RW      a16
 @Row:
         stx     A1T7L
@@ -574,8 +688,10 @@ PublishUploadSlotState:
 .endif
 
 @PresentedCoverageReady:
+.if RENDERER_TELEMETRY
         lda     slot_coverage_mode,x
         sta     presented_coverage_mode
+.endif
 
 .ifdef PLAYABLE_WEAPON_OBJ
         lda     weapon_obj_slot_mask,x
@@ -583,25 +699,6 @@ PublishUploadSlotState:
 .endif
         lda     slot_weapon_frame,x
         sta     presented_weapon_frame
-        lda     slot_demo_pose,x
-        sta     presented_demo_pose
-        cmp     #$FFFF
-        beq     @WeaponIdleReady
-        lda     presented_render_scale
-        cmp     #2
-        bne     @WeaponIdleReady
-        lda     slot_weapon_frame,x
-        and     #$00FF
-        beq     @WeaponIdleReady
-        phx
-        tax
-        lda     f:QuakeBSPWeaponIdleFrames,x
-        and     #$00FF
-        sta     weapon_idle_frame
-        plx
-@WeaponIdleReady:
-        lda     slot_demo_due_tick,x
-        sta     presented_demo_due_tick
         lda     slot_demo_epoch,x
         sta     presented_demo_epoch
         jsr     PresentSkyStateFromSlot       ; X: word offset -> Q16 offset.

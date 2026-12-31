@@ -107,10 +107,13 @@ ShotgunDirectory:
         industrial_regs = $0a         ; voice, source, pitch lo/hi, left/right
         weapon_ptr = $02
         weapon_data = ShotgunBrr+QC_NAIL_AUDIO_OFFSET_0
+        .export weapon_data
 ShotgunDspRegisters:
         .byte FLG,KON,KOF,DIR,NON,EON,PMON,MVOLL,MVOLR
 ShotgunDspValues:
-        .byte $20,0,$ff,>ShotgunDirectory,0,0,0,$7f,$7f
+        ; Reserve space for simultaneous MSU-1 effects after resampling.
+        ; Match the PCM gain in quakec_powerups.write_artifact_tracks.
+        .byte $20,0,$ff,>ShotgunDirectory,0,0,0,$30,$30
 ShotgunVoiceDefaults:
         .byte 0,0,0,4,0,$50,$50       ; Reverse index 6..1: L/R, pitch, SRCN and ADSR1.
 ShotgunSoundDriver:

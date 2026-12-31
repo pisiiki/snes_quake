@@ -1,3 +1,11 @@
+.if .defined(GR_NEXT) .and .defined(QC_OGRE_FIRST) .and .defined(PLAYABLE_GRUNT_DP)
+GR_CASTLE_ROSTER = 1
+.endif
+.ifdef QC_FIEND_FIRST
+GR_LEAPER_FIRST = QC_FIEND_FIRST
+.elseif .defined(QC_DOG_FIRST)
+GR_LEAPER_FIRST = QC_DOG_FIRST
+.endif
 ; The existing avatar controller owns movement. Give QuakeC the real body
 ; pose in the same Q3 space that the point hull and hitscan use. Its
 ; Z origin already incorporates the 22-unit eye-to-body offset.
@@ -64,6 +72,44 @@ GruntSyncPlayer:
 
 .pushseg
 .segment "BSP_CPU_QUAKEC_BOOT"
+.ifdef GR_NEXT
+; Append the current slot to the previous included actor. Keep slot zero
+; as the normal entry even when excluded. It then has no callbacks or model.
+; Link once from spawn flags so death, gibs and packs never change the order.
+GruntLinkActor:
+        ldy     a:gr_render_offset
+        lda     a:gr_tick_actor
+        sta     a:qce+GR_NEXT,y
+        sta     a:gr_render_offset
+        xba                             ; edict offset / 256
+        sec
+        sbc     #(QC_GRUNT / $100)
+        asl
+        asl
+        sta     a:qce+GR_NEXT_POSE,y
+        rtl
+
+; Only the first pose upload after a level load or restart has to hide
+; unused records. Wait for the usual CPU-owned staging window to do this.
+GruntHideRoster:
+        ldx     #((QC_GRUNT_COUNT-1)*GSU_GRUNT_POSE_BYTES)
+@Hide:
+        lda     #GSU_HIDDEN_ACTOR_POSE
+        sta     f:GSU_LIVE_POSE_ADDRESS,x
+        txa
+        sec
+        sbc     #GSU_GRUNT_POSE_BYTES
+        tax
+        bpl     @Hide
+        inc     a:gr_render_offset
+.if .defined(PLAYABLE_MAP_ID) && (QC_GRUNT_COUNT > 0)
+  .if (.defined(PLAYABLE_E1M1_WALK_RESUME_BYTES) .and .defined(PLAYABLE_E1M1_TRACE_LAYOUT)) .or (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID)
+        stz     a:gr_pose_staged_valid
+  .endif
+.endif
+        rtl
+.segment "BSP_QUAKEC_BYTECODE"
+.endif
 GruntInitRoster:
 .if QC_GRUNT_COUNT = 0
         rtl
@@ -71,6 +117,45 @@ GruntInitRoster:
 .else
         lda     #QC_GRUNT
         sta     a:gr_tick_actor
+.ifdef GR_NEXT
+        sta     a:gr_render_offset
+.endif
+.if .defined(PLAYABLE_MAP_ID) && (QC_GRUNT_COUNT > 0)
+  .if (.defined(PLAYABLE_E1M1_WALK_RESUME_BYTES) .and .defined(PLAYABLE_E1M1_TRACE_LAYOUT)) .or (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID)
+        stz     a:gr_pose_staged_valid
+  .endif
+.endif
+.ifdef PLAYABLE_ROSTER_INITIAL_SEEK
+@Actor:
+        jsl     QuakeCRosterReadWord
+        bit     a:gr_skill_mask
+        beq     @Include
+        ldy     #QC_GRUNT_INIT_WORDS
+@Skip:
+        jsl     QuakeCRosterReadWord
+        dey
+        bne     @Skip
+        bra     @Next
+@Include:
+.ifdef GR_NEXT
+        jsl     GruntLinkActor
+.endif
+        ldy     #0
+@Field:
+        jsl     QuakeCRosterReadWord
+        pha
+        tyx
+        lda     f:QuakeCInitGruntFields,x
+        clc
+        adc     a:gr_tick_actor
+        tax
+        pla
+        sta     a:qce,x
+        iny
+        iny
+        cpy     #QC_GRUNT_INIT_WORDS*2
+        bcc     @Field
+.else
         ldx     #QC_GRUNT
 @Actor:
         lda     f:QuakeCInitEdicts,x
@@ -84,6 +169,9 @@ GruntInitRoster:
         tax
         bra     @Next
 @Include:
+.ifdef GR_NEXT
+        jsl     GruntLinkActor
+.endif
         ldy     #0
 @Field:
         lda     f:QuakeCInitEdicts,x
@@ -103,6 +191,7 @@ GruntInitRoster:
         iny
         cpy     #QC_GRUNT_INIT_WORDS*2
         bcc     @Field
+.endif
 @Next:
         lda     a:gr_tick_actor
         clc
@@ -110,6 +199,14 @@ GruntInitRoster:
         sta     a:gr_tick_actor
         cmp     #QC_GRUNT_DROP
         bcc     @Actor
+.ifdef GR_NEXT
+        jsl     GruntLinkActor          ; terminate at the original DROP sentinel
+.ifdef GR_BIN_MASK
+        lda     #1                      ; Rebuild lazily after spawn or restart.
+        sta     f:GrBinDirty
+.endif
+        stz     a:gr_render_offset
+.endif
         rtl
 
 .endif
@@ -117,6 +214,9 @@ GruntInitRoster:
 ; Separate the combat clock from the local time used by the pushers. Rebase
 ; active deadlines together before signed Q6 time can overflow.
 GruntTick:
+.ifdef QC_OGRE_SPRAY
+        jsr     OgreEffectsTick
+.endif
 .ifdef QC_IMPACT_ROW
         jsl     CombatImpactTick
 .endif
@@ -168,6 +268,12 @@ GruntTick:
         GruntRebaseField QC_FIELD_ATTACK_FINISHED
         GruntRebaseField QC_FIELD_SHOW_HOSTILE
         GruntRebaseField QC_FIELD_PAIN_FINISHED
+.ifdef QC_SCRAG_FIRST
+        cpx     #QC_SCRAG_FIRST
+        bcc     :+
+        GruntRebaseField QC_FIELD_WAITMIN
+:
+.endif
         txa
         clc
         adc     #QC_ENTITY_STRIDE
@@ -179,6 +285,9 @@ GruntTick:
         GruntRebaseField QC_FIELD_NEXTTHINK
 .endif
         ldx     #QC_ENTITY_STRIDE
+.ifdef QC_CASTLE_EMITTERS
+        GruntRebaseField QC_FIELD_PAIN_FINISHED
+.endif
         GruntRebaseField QC_FIELD_ATTACK_FINISHED
         GruntRebaseField QC_FIELD_SHOW_HOSTILE
         GruntRebaseField QC_FIELD_NEXTTHINK
@@ -202,7 +311,7 @@ GruntTick:
         lda     a:grunt_clock
 @Time:
         sta     a:qcg+QC_GLOBAL_TIME
-.ifdef PLAYABLE_E1M1_TRACE_LAYOUT
+.ifdef PLAYABLE_GRUNT_DP
         sta     z:gr_dp_clock
 .endif
 .ifdef QC_POWERUP_COUNT
@@ -214,9 +323,21 @@ GruntTick:
         jsl     PowerupTick
 @SkipPowerup:
 .endif
+.ifndef QC_CASTLE_EMITTERS
         lda     a:shot_player+QC_FIELD_HEALTH
         sta     a:gr_old_health
-.ifdef PLAYABLE_E1M1_TRACE_LAYOUT
+.endif
+.ifdef QC_CASTLE_AMBUSH
+        jsl     CastleAmbushTick
+.endif
+.ifdef QC_ALERT_THINK
+        lda     a:qc_alert_uses
+        ora     a:qc_alert_waiting
+        beq     :+
+        jsr     QCE1M2DispatchAlerts
+:
+.endif
+.ifdef PLAYABLE_GRUNT_DP
         lda     a:shot_player+QC_FIELD_ORIGIN
         clc
         adc     #1024*8
@@ -225,6 +346,9 @@ GruntTick:
         clc
         adc     #1024*8
         sta     z:gr_dp_sight_y
+.endif
+.ifdef PLAYABLE_E1M2_MOVER_GROUPS
+        QC_YIELD_COORDINATE_STREAM
 .endif
         ldx     #QC_GRUNT
 @Thinker:
@@ -251,7 +375,7 @@ GruntTick:
         bra     @Next
 :
 .endif
-.ifdef QC_BACKPACK_COUNT
+.if .defined(QC_BACKPACK_COUNT) || .defined(QC_CASTLE_PACK_COUNT)
         lda     a:qce+PACK_LIFE,x
         beq     :+
         stx     a:gr_tick_actor
@@ -261,7 +385,37 @@ GruntTick:
 .endif
 .endif
 @CheckThink:
-.ifdef PLAYABLE_E1M1_TRACE_LAYOUT
+.ifdef GR_CASTLE_ROSTER
+        ; Near actors always need the deadline check. For distant actors
+        ; first exclude idle, living monsters without touching the timer.
+        lda     z:gr_dp_sight_y
+        sec
+        sbc     a:qce+QC_FIELD_ORIGIN+2,x
+        cmp     #2048*8
+        bcs     @Outside
+        lda     z:gr_dp_sight_x
+        sec
+        sbc     a:qce+QC_FIELD_ORIGIN,x
+        cmp     #2048*8
+        bcc     @Due
+@Outside:
+.ifdef QC_PATROL_TOKEN
+        ldy     a:qce+QC_FIELD_MOVETARGET,x
+        bmi     @Due
+.endif
+        ldy     a:qce+QC_FIELD_ENEMY,x
+        bne     @Due
+        ldy     a:qce+QC_FIELD_HEALTH,x
+        bmi     @Due
+        bne     @Next
+@Due:
+        lda     z:gr_dp_clock
+        cmp     a:qce+QC_FIELD_NEXTTHINK,x
+        bcc     @Next
+        lda     a:qce+QC_FIELD_THINK,x
+        beq     @Next
+.else
+.ifdef PLAYABLE_GRUNT_DP
         lda     z:gr_dp_clock
 .else
         lda     a:grunt_clock
@@ -281,7 +435,7 @@ GruntTick:
 .endif
         ; Idle actors outside stock sight range can defer their callbacks.
         ; Carry is already set from the NEXTTHINK compare above.
-.ifdef PLAYABLE_E1M1_TRACE_LAYOUT
+.ifdef PLAYABLE_GRUNT_DP
         lda     z:gr_dp_sight_x
         sbc     a:qce+QC_FIELD_ORIGIN,x
         cmp     #2048*8
@@ -303,6 +457,7 @@ GruntTick:
         .endrepeat
 .endif
         lda     a:qce+QC_FIELD_THINK,x
+.endif
 @Invoke:
         stx     a:gr_tick_actor
         stx     a:qcg+QC_GLOBAL_SELF
@@ -312,30 +467,51 @@ GruntTick:
         jsr     QuakeCInvokeOuter
         ldx     a:gr_tick_actor
 @Next:
+.ifdef GR_NEXT
+@NextC0:
+        lda     a:qce+GR_NEXT,x
+.else
         clc
 @NextC0:
         txa
         adc     #QC_ENTITY_STRIDE
+.endif
         tax
-.ifdef QC_DOG_FIRST
-        cmp     #QC_DOG_FIRST
+.ifdef GR_LEAPER_FIRST
+        cmp     #GR_LEAPER_FIRST
         bcc     @Thinker
         cmp     #QC_GRUNT_DROP
         bcs     @ThinkDone
 @DogThinker:
   .ifdef QC_GIB_FIRST_ROW
         lda     a:qce+GIB_RECORDS+GIB_ROW,x
-        bmi     @DoGib
+        bpl     :+
+        jmp     @DoGib
+:
   .endif
-  .if .defined(PLAYABLE_E1M1_TRACE_LAYOUT) .and .defined(PLAYABLE_MAP_ID)
+  .ifdef QC_SCRAG_FIRST
+        cpx     #QC_SCRAG_FIRST
+        bcc     @Fall
+        lda     a:qce+QC_FIELD_HEALTH,x
+        beq     @Cancel
+        bmi     @Cancel
+        jsr     ScragTick
+        jmp     @CheckThink
+@Cancel:
+        stz     a:qce+SCRAG_TICKS,x
+@Fall:
+  .endif
+  .if .defined(PLAYABLE_GRUNT_DP) .and .defined(PLAYABLE_MAP_ID)
         lda     a:qce+QC_FIELD_FLAGS,x
         bit     #512
-        bne     @CheckThink
+        beq     :+
+        jmp     @CheckThink
+:
   .endif
         stx     a:gr_tick_actor
         jsr     DogAdvance
         ldx     a:gr_tick_actor
-        bra     @CheckThink
+        jmp     @CheckThink
 @ThinkDone:
 .else
         cmp     #QC_GRUNT_DROP
@@ -354,7 +530,13 @@ GruntTick:
         beq     :+
         lda     #4
         sta     a:grunt_damage_flash
+.ifdef QC_CASTLE_EMITTERS
+        jsl     CastlePlayerHit
+.endif
 :
+.ifdef QC_CASTLE_EMITTERS
+        jsr     CastleAmbientTick
+.endif
 .endif
 GruntPublishPose:
 .if QC_GRUNT_COUNT = 0
@@ -388,11 +570,14 @@ GruntCounterIndex:
         rts
 
 GruntBuiltin:
-.ifdef QC_EXPLOBOX
+.ifdef QC_RADIUS_COUNT
         cmp     #.loword(-22)
         bne     :+
-        jmp     ExploboxFindRadius
-:       cmp     #.loword(-15)
+        jmp     QCFindRadius
+:
+.endif
+.ifdef QC_EXPLOBOX
+        cmp     #.loword(-15)
         bne     :+
         jmp     ExploboxRemove
 :
@@ -404,7 +589,7 @@ GruntBuiltin:
         beq     @CheckClient
         cmp     #.loword(-38)           ; ceil
         beq     @Ceil
-.ifdef QC_DOG_FIRST
+.ifdef GR_LEAPER_FIRST
         cmp     #.loword(-40)           ; checkbottom(entity)
         bne     :+
         jmp     DogCheckBottom
@@ -421,19 +606,15 @@ GruntBuiltin:
         jmp     GruntMoveToGoal
 :
         cmp     #.loword(-48)           ; particle effect message
-.ifdef QC_EXPLOBOX
         bne     :+
-        jmp     ExploboxParticles
+        jmp     QCParticleBuiltin
 :
-.else
-        beq     @NoOutput
-.endif
         cmp     #.loword(-14)           ; spawn: bounded, unpresented death drop
         beq     @Spawn
         cmp     #.loword(-3)            ; setmodel (death drop)
         beq     @SetModel
         cmp     #.loword(-4)            ; setsize (death drop)
-.ifdef QC_BACKPACK_COUNT
+.if .defined(QC_BACKPACK_COUNT) || .defined(QC_CASTLE_PACK_COUNT)
         bne     @OtherBuiltin
 .ifdef QC_GIB_FIRST_ROW
         ldx     a:qcg+8
@@ -482,6 +663,12 @@ GruntBuiltin:
         cmp     #QC_GIB_MODEL_0
         beq     :+
         cmp     #QC_GIB_MODEL_1
+.ifdef QC_GIB_HEADS
+        .repeat QC_GIB_HEADS-2, I
+        beq     :+
+        cmp     #.ident(.sprintf("QC_GIB_MODEL_%d", I+2))
+        .endrepeat
+.endif
         bne     @BadEdict
 :
 .else
@@ -502,7 +689,125 @@ GruntBuiltin:
 .ifdef PLAYABLE_E1M1_LINKED_BUILTINS
 QCCheckClientBuiltin = @CheckClient
 .endif
+
+QCParticleBuiltin:
+.ifdef QC_EXPLOBOX
+        jmp     ExploboxParticles
+.elseif .defined(QC_IMPACT_ROW)
+        lda     a:qcg+20
+        cmp     #73*64
+        bne     :+
+        jsl     CombatImpactBlood
+:       rts
+.else
+        rts
+.endif
+.ifdef QC_FIEND_FIRST
+GruntCastleSounds:
+        .repeat 6, I
+        .word .ident(.sprintf("QC_FIEND_SOUND_%d", I))
+        .endrepeat
+.ifdef QC_SCRAG_FIRST
+        .assert QC_SCRAG_TRACK_FIRST = QC_FIEND_TRACK_FIRST + 6, error, "Castle cue order"
+        .repeat 7, I
+        .word .ident(.sprintf("QC_SCRAG_SOUND_%d", I))
+        .endrepeat
+.endif
+GruntCastleSoundsEnd:
+.endif
 GruntSound:
+.ifdef QC_CASTLE_EMITTERS
+        ; Shot counters describe gameplay even outside the audible radius.
+        cmp     #QC_GRUNT_SOUND_1
+        bne     :+
+        inc     a:grunt_shots
+        lda     a:qcg+8
+        jsr     GruntCounterIndex
+        inc     a:gr_actor_shots,x
+:       ldx     a:qcg+8
+        ldy     #1000*8
+        lda     a:qcg+32
+        cmp     #2*64
+        bne     :+
+        ldy     #500*8
+:       jsr     CastleActorGain
+        bcc     :+
+        rts
+:       lda     a:qcg+20
+.endif
+.ifdef QC_FIEND_FIRST
+        ldx     #0
+@Castle:
+        cmp     f:GruntCastleSounds,x
+        beq     @CastleCue
+        inx
+        inx
+        cpx     #GruntCastleSoundsEnd-GruntCastleSounds
+        bcc     @Castle
+        bra     @Other
+@CastleCue:
+        txa
+        lsr
+        adc     #QC_FIEND_TRACK_FIRST   ; Even table offset leaves carry clear.
+@Track:
+.ifdef QC_CASTLE_EMITTERS
+        ldx     a:qcg+32
+        cpx     #2*64
+        bne     :+
+        jmp     CastlePatrolTrack
+:       jmp     CastleActorTrack
+.else
+        dec     a:.loword(quakec_sounds)
+        jsl     GameplayPlayTrackLong
+        rts
+.endif
+@Other:
+.ifdef QC_KNIGHT_IDLE_TRACK
+        cmp     #QC_KNIGHT_SOUND_5
+        bne     :+
+        lda     #QC_KNIGHT_IDLE_TRACK
+        bra     @Track
+:
+.endif
+.ifdef QC_OGRE_PATROL_39
+        cmp     #QC_OGRE_PATROL_39
+        bne     :+
+        lda     #39
+        bra     @Track
+:       cmp     #QC_OGRE_PATROL_45
+        bne     :+
+        lda     #45
+        bra     @Track
+:
+.ifdef QC_OGRE_PATROL_71
+        cmp     #QC_OGRE_PATROL_71
+        bne     :+
+        lda     #71
+        bra     @Track
+:       cmp     #QC_OGRE_PATROL_72
+        bne     :+
+        lda     #72
+        bra     @Track
+:
+.endif
+.endif
+.endif
+.ifdef QC_OGRE_FIRE
+        ; Castle audio overlays unused platform, door and gib samples.
+        cmp     #QC_OGRE_SOUND_0
+        bne     :+
+        lda     #GAMEPLAY_PLAT_MOVE
+        jmp     CastleSpatialSample
+:       cmp     #QC_OGRE_SOUND_1
+        bne     :+
+        lda     #GAMEPLAY_KNIGHT_SAMPLE_FIRST+5
+        jmp     CastleSpatialSample
+:       cmp     #QC_OGRE_SOUND_2
+        bne     :+
+        lda     #GAMEPLAY_GIB_SAMPLE
+        jmp     CastleSpatialSample
+:
+.endif
         ldx     #0
 @Sample:
         cmp     f:GruntSoundIds,x
@@ -513,6 +818,7 @@ GruntSound:
         bcc     @Sample
         rts
 @Play:
+.ifndef QC_CASTLE_EMITTERS
         cpx     #2                      ; Stock attack sample on grunt shot.
         bne     :+
         inc     a:grunt_shots
@@ -521,7 +827,9 @@ GruntSound:
         jsr     GruntCounterIndex
         inc     a:gr_actor_shots,x
         plx
-:       txa
+:
+.endif
+        txa
         lsr
 .ifdef QC_DOG_FIRST
         cmp     #6
@@ -535,16 +843,38 @@ GruntSound:
         bcc     :+
         clc
         adc     #GAMEPLAY_KNIGHT_SAMPLE_FIRST-6
+.ifdef QC_CASTLE_EMITTERS
+        jmp     CastleSpatialSample
+.else
         jmp     GameplayPlaySound
+.endif
 :
 .endif
         inc
         inc
-.if .defined(PLAYABLE_MAP_ID) && .defined(QC_E1M1_TELEPORT)
+.ifdef QC_CASTLE_EMITTERS
+        jmp     CastleSpatialSample
+.elseif .defined(PLAYABLE_MAP_ID) && .defined(QC_E1M1_TELEPORT)
         jsl     E1M1PlayGruntSound
         rts
 
 E1M1PlayGruntSound:
+.ifdef QC_OGRE_FIRE
+        ; Castle audio overlays unused platform, door and gib samples.
+        cmp     #QC_OGRE_SOUND_0
+        bne     :+
+        lda     #GAMEPLAY_PLAT_MOVE
+        jmp     GameplayPlaySound
+:       cmp     #QC_OGRE_SOUND_1
+        bne     :+
+        lda     #GAMEPLAY_KNIGHT_SAMPLE_FIRST+5
+        jmp     GameplayPlaySound
+:       cmp     #QC_OGRE_SOUND_2
+        bne     :+
+        lda     #GAMEPLAY_GIB_SAMPLE
+        jmp     GameplayPlaySound
+:
+.endif
         RW_assume a16i16
         pha                             ; SPC sample selector.
         ldy     #1000*8                  ; Quake's normal attenuation, in Q3.
@@ -594,6 +924,11 @@ E1M1GruntSoundAudible:
         jmp     GameplayPlaySound
 .endif
 
+        .pushseg
+.ifdef QC_E1M2_MOTION
+        ; Long reads leave the castle VM bank free for dispatch and bytecode.
+        .segment "BSP_QUAKEC_MOVER_PATHS"
+.endif
 GruntSoundIds:
         .repeat 6, I
         .word .ident(.sprintf("QC_GRUNT_SOUND_%d", I))
@@ -609,12 +944,19 @@ GruntSoundIds:
 .endif
 GruntSoundIdsEnd:
 GruntFrameRows:
+.if QC_GRUNT_COUNT = 0 && .defined(QC_CAMPAIGN_ITEMS)
+        .word 0                         ; The key and live nails share row zero.
+.elseif .defined(CASTLE_POSE_DIRECTORY_BANK)
+        .incbin "Data/PlayableCastlePoseRows.bin"
+.else
         .incbin "Data/QuakeBSPGruntFrames.bin"
+.endif
+        .popseg
 
 ; Freeze every live edict before issuing the FX3 job. The simulation can
 ; continue updating WRAM while the renderer reads this cartridge RAM copy.
 GruntStageRoster:
-.if QC_GRUNT_COUNT = 0
+.if !BSP_ALIAS_LIVE_POSES
         rtl
 
 .else
@@ -622,16 +964,37 @@ GruntStageRoster:
         pea     $7f7f
         plb
         plb
+.if QC_GRUNT_COUNT > 0
+.ifdef GR_NEXT
+        lda     a:gr_render_offset
+        bne     :+
+        jsl     GruntHideRoster
+:
+.endif
 .if .defined(PLAYABLE_E1M1_WALK_RESUME_BYTES) .and .defined(PLAYABLE_E1M1_TRACE_LAYOUT) .and .defined(PLAYABLE_MAP_ID)
+        lda     a:gr_pose_staged_valid
+        beq     :+
+        plb
+        rtl
+:       inc
+        sta     a:gr_pose_staged_valid
         jsl     GruntStageRosterE1M1
 .else
+  .if .defined(GR_CASTLE_ROSTER) .and .defined(PLAYABLE_MAP_ID)
+    .if PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID
+GR_STAGE_E1M2 = 1
+    .endif
+  .endif
+  .ifdef GR_STAGE_E1M2
+        jsl     GruntStageRosterE1M2
+  .else
         stz     a:gr_render_offset
         ldy     #QC_GRUNT
 @Actor:
         lda     a:qce+QC_FIELD_MODEL,y
         bne     @Visible
         lda     #GSU_HIDDEN_ACTOR_POSE                  ; No model in this immutable pose.
-.ifdef PLAYABLE_E1M1_TRACE_LAYOUT
+.ifdef PLAYABLE_GRUNT_DP
         ldx     a:gr_render_offset
         sta     f:GSU_LIVE_POSE_ADDRESS,x
         jmp     @NextActor
@@ -646,6 +1009,7 @@ GruntStageRoster:
         bra     @Angle
 :
 .endif
+.ifndef GR_CASTLE_ROSTER
         cpy     #QC_GRUNT
         bne     @Live
         lda     a:grunt_frame
@@ -655,6 +1019,7 @@ GruntStageRoster:
         xba
         ora     a:grunt_yaw
         bra     @Store
+.endif
 @Live:
         lda     a:qce+QC_FIELD_FRAME,y
         asl
@@ -667,11 +1032,52 @@ GruntStageRoster:
         clc
         adc     #QC_DOG_FRAME_MAP_OFFSET
 :
+.elseif .defined(QC_OGRE_FIRST)
+.ifdef QC_SCRAG_FIRST
+        cpy     #QC_SCRAG_FIRST
+        bcc     :+
+        clc
+        adc     #QC_SCRAG_FRAME_OFFSET
+        bra     @FrameRow
+:
+.endif
+.ifdef QC_FIEND_FIRST
+        cpy     #QC_FIEND_FIRST
+        bcc     :+
+        clc
+        adc     #QC_FIEND_FRAME_OFFSET
+        bra     @FrameRow
+:
+.endif
+        cpy     #QC_OGRE_FIRST
+        bcc     :+
+        clc
+        adc     #QC_OGRE_FRAME_OFFSET
+        bra     :++
+:       cpy     #QC_SOLDIER_FIRST
+        bcc     :+
+        clc
+        adc     #QC_SOLDIER_FRAME_OFFSET
+:
+@FrameRow:
 .endif
         tax
         lda     f:GruntFrameRows,x
         and     #$ff
 @Angle: xba
+.ifdef GR_CASTLE_ROSTER
+        ; Convert all three coordinates during the foreground divider's
+        ; 16-cycle latency. Attack callbacks can turn past 360 degrees.
+        ; For presentation the quotient wraps once per full turn.
+        sta     z:gr_dp_box_y
+        lda     a:qce+QC_FIELD_ANGLES+2,y
+        sta     f:WRDIVL
+        RW      a8
+        lda     #90
+        sta     f:WRDIVB
+        RW      a16
+        ldx     a:gr_render_offset
+.else
         pha
         lda     a:qce+QC_FIELD_ANGLES+2,y
         jsr     GruntAngleIndex
@@ -680,6 +1086,7 @@ GruntStageRoster:
 @Store:
         ldx     a:gr_render_offset
         sta     f:GSU_LIVE_POSE_ADDRESS,x
+.endif
         .repeat 3, I
         lda     a:qce+QC_FIELD_ORIGIN+2*I,y
         clc
@@ -697,7 +1104,18 @@ GruntStageRoster:
         sbc     #$0400
         sta     f:GSU_LIVE_POSE_ADDRESS+2+2*I,x
         .endrepeat
+.ifdef GR_CASTLE_ROSTER
+        lda     f:RDDIVL
+        and     #$00ff
+        ora     z:gr_dp_box_y
+        sta     f:GSU_LIVE_POSE_ADDRESS,x
+.endif
 @NextActor:
+.ifdef GR_NEXT
+        lda     a:qce+GR_NEXT_POSE,y
+        sta     a:gr_render_offset
+        lda     a:qce+GR_NEXT,y
+.else
         txa
         clc
         adc     #GSU_GRUNT_POSE_BYTES
@@ -705,11 +1123,14 @@ GruntStageRoster:
         tya
         clc
         adc     #QC_ENTITY_STRIDE
+.endif
         tay
         cmp     #QC_GRUNT_DROP
         bcs     :+
         jmp     @Actor
 :
+  .endif
+.endif
 .endif
 .ifdef QC_ARMOR_COUNT
         .repeat QC_ARMOR_COUNT, I
@@ -749,10 +1170,10 @@ store:  sta     f:GSU_LIVE_POSE_ADDRESS+base
 .ifdef QC_SSG_ROW
         jsl     SuperShotgunStage
 .endif
-.ifdef QC_BACKPACK_COUNT
 .ifdef QC_POWERUP_COUNT
         jsl     PowerupStage
 .endif
+.ifdef QC_BACKPACK_COUNT
         jsr     BackpackStage
 .endif
 .ifdef QC_KNIGHT_KEY_ROW
@@ -762,16 +1183,32 @@ store:  sta     f:GSU_LIVE_POSE_ADDRESS+base
         lda     #GSU_HIDDEN_ACTOR_POSE
         bra     :++
 :       lda     #(QC_KNIGHT_KEY_ROW << 8) | QC_KNIGHT_KEY_YAW
-:       sta     f:GSU_LIVE_POSE_ADDRESS+QC_GRUNT_COUNT*GSU_GRUNT_POSE_BYTES
+:       sta     f:GSU_LIVE_POSE_ADDRESS+GSU_KNIGHT_KEY_SLOT*GSU_GRUNT_POSE_BYTES
         lda     #.loword(QC_KNIGHT_KEY_X)
-        sta     f:GSU_LIVE_POSE_ADDRESS+2+QC_GRUNT_COUNT*GSU_GRUNT_POSE_BYTES
+        sta     f:GSU_LIVE_POSE_ADDRESS+2+GSU_KNIGHT_KEY_SLOT*GSU_GRUNT_POSE_BYTES
         lda     #.loword(QC_KNIGHT_KEY_Y)
-        sta     f:GSU_LIVE_POSE_ADDRESS+2+QC_GRUNT_COUNT*GSU_GRUNT_POSE_BYTES+2
+        sta     f:GSU_LIVE_POSE_ADDRESS+2+GSU_KNIGHT_KEY_SLOT*GSU_GRUNT_POSE_BYTES+2
         lda     #.loword(QC_KNIGHT_KEY_Z)
-        sta     f:GSU_LIVE_POSE_ADDRESS+2+QC_GRUNT_COUNT*GSU_GRUNT_POSE_BYTES+4
+        sta     f:GSU_LIVE_POSE_ADDRESS+2+GSU_KNIGHT_KEY_SLOT*GSU_GRUNT_POSE_BYTES+4
 .ifdef QC_CAMPAIGN_ITEMS
-        ldx     #((QC_GRUNT_COUNT+1)*GSU_GRUNT_POSE_BYTES)
+        ldx     #((GSU_KNIGHT_KEY_SLOT+1)*GSU_GRUNT_POSE_BYTES)
         jsl     NailStage
+.ifdef QC_CASTLE_PACK_COUNT
+        jsr     BackpackStage
+.endif
+.ifdef QC_CASTLE_AMBUSH
+        jsl     CastleAmbushStage
+.endif
+.ifdef QC_OGRE_SPRAY
+        jsr     GibStage
+        jsr     OgreEffectsStage
+.endif
+.ifdef QC_IMPACT_ROW
+        jsl     CombatImpactStage
+.endif
+.ifdef QC_CASTLE_FLAME_BASE
+        jsl     CastleStageScenery
+.endif
         txa
         lsr
         lsr
@@ -885,6 +1322,11 @@ GruntStageRosterE1M1:
         ora     z:gr_dp_box_y
         sta     f:GSU_LIVE_POSE_ADDRESS,x
 @NextActor:
+.ifdef GR_NEXT
+        lda     a:qce+GR_NEXT_POSE,y
+        sta     z:gr_dp_box_x
+        lda     a:qce+GR_NEXT,y
+.else
         txa
         clc
         adc     #GSU_GRUNT_POSE_BYTES
@@ -892,6 +1334,7 @@ GruntStageRosterE1M1:
         tya
         clc
         adc     #QC_ENTITY_STRIDE
+.endif
         tay
 .ifdef QC_DOG_FIRST
         cmp     #QC_DOG_FIRST
@@ -961,11 +1404,201 @@ GruntStageRosterE1M1:
 .popseg
 .endif
 
+.ifdef GR_STAGE_E1M2
+.pushseg
+.segment "PLAYABLE_STREAM_CACHE"
+GrPoseShadow: .res QC_GRUNT_COUNT * GSU_GRUNT_POSE_BYTES
+.segment "BSP_CPU_WALK_RUN"
+; E1M2 delta-staged actor pose uploader. Splits species loops to skip per-actor
+; range checks, caches raw Q3 origin + Q6 yaw in GrPoseShadow (indexed by pose
+; offset X), and skips WRDIVL/90 and Q3->Q2 shifts for unchanged monsters.
+; GruntHideRoster fills GSU_LIVE_POSE_ADDRESS with GSU_HIDDEN_ACTOR_POSE on
+; every load/restart, which forces @FullStage on first visible upload.
+.assert QC_GRUNT < QC_SOLDIER_FIRST && QC_SOLDIER_FIRST < QC_OGRE_FIRST && QC_OGRE_FIRST < QC_FIEND_FIRST && QC_FIEND_FIRST < QC_SCRAG_FIRST && QC_SCRAG_FIRST < QC_GRUNT_DROP, error, "E1M2 roster species order changed"
+.macro GRUNT_E1M2_SPECIES_LOOP label, frame_offset
+label:
+        lda     a:qce+QC_FIELD_MODEL,y
+        bne     :+
+        jmp     @Hidden
+:
+  .ifdef QC_GIB_FIRST_ROW
+        lda     a:qce+GIB_RECORDS+GIB_ROW,y
+        bpl     :+
+        jmp     @GibRow
+:
+  .endif
+        lda     a:qce+QC_FIELD_FRAME,y
+        asl
+        asl
+        xba
+        and     #$03ff
+        tax
+        lda     f:GruntFrameRows+frame_offset,x
+        and     #$00ff
+        xba
+        jmp     @StageRow
+.endmacro
+GruntStageRosterE1M2:
+        RW_assume a16i16
+        lda     a:gr_pose_staged_valid
+        beq     :+
+        rtl
+:       inc
+        sta     a:gr_pose_staged_valid
+        stz     z:gr_dp_box_x
+        ldy     #QC_GRUNT
+        GRUNT_E1M2_SPECIES_LOOP @KnightLoop, 0
+        GRUNT_E1M2_SPECIES_LOOP @SoldierLoop, QC_SOLDIER_FRAME_OFFSET
+        GRUNT_E1M2_SPECIES_LOOP @OgreLoop, QC_OGRE_FRAME_OFFSET
+        GRUNT_E1M2_SPECIES_LOOP @FiendLoop, QC_FIEND_FRAME_OFFSET
+        GRUNT_E1M2_SPECIES_LOOP @ScragLoop, QC_SCRAG_FRAME_OFFSET
+.ifdef QC_GIB_FIRST_ROW
+@GibRow:
+        and     #$00ff
+        xba
+.endif
+@StageRow:
+        sta     z:gr_dp_box_y
+        ldx     z:gr_dp_box_x
+        lda     f:GSU_LIVE_POSE_ADDRESS,x
+        cmp     #GSU_HIDDEN_ACTOR_POSE
+        bne     :+
+        jmp     @FullStage
+:       sta     z:gr_dp_box_z
+        lda     a:qce+QC_FIELD_ANGLES+2,y
+        cmp     f:GrPoseShadow+6,x
+        beq     :+
+        jmp     @AngleChanged
+:       lda     z:gr_dp_box_z
+        and     #$ff00
+        cmp     z:gr_dp_box_y
+        beq     @CheckOrigin
+        lda     z:gr_dp_box_z
+        and     #$00ff
+        ora     z:gr_dp_box_y
+        sta     f:GSU_LIVE_POSE_ADDRESS,x
+@CheckOrigin:
+        .repeat 3, I
+        lda     a:qce+QC_FIELD_ORIGIN+2*I,y
+        cmp     f:GrPoseShadow+2*I,x
+        beq     :+
+        sta     f:GrPoseShadow+2*I,x
+        clc
+        .if I = 2
+        adc     #$7f60
+        .else
+        adc     #$8010
+        .endif
+        lsr
+        lsr
+        lsr
+        lsr
+        lsr
+        sec
+        sbc     #$0400
+        sta     f:GSU_LIVE_POSE_ADDRESS+2+2*I,x
+:
+        .endrepeat
+@NextActor:
+        lda     a:qce+GR_NEXT_POSE,y
+        sta     z:gr_dp_box_x
+        lda     a:qce+GR_NEXT,y
+        tay
+        cmp     #QC_OGRE_FIRST
+        bcs     @UpperSpecies
+        cmp     #QC_SOLDIER_FIRST
+        bcs     :+
+        jmp     @KnightLoop
+:       jmp     @SoldierLoop
+@UpperSpecies:
+        cmp     #QC_FIEND_FIRST
+        bcs     :+
+        jmp     @OgreLoop
+:       cmp     #QC_SCRAG_FIRST
+        bcs     :+
+        jmp     @FiendLoop
+:       cmp     #QC_GRUNT_DROP
+        bcs     :+
+        jmp     @ScragLoop
+:       rtl
+@Hidden:
+        ldx     z:gr_dp_box_x
+        lda     #GSU_HIDDEN_ACTOR_POSE
+        sta     f:GSU_LIVE_POSE_ADDRESS,x
+        bra     @NextActor
+@AngleChanged:
+        sta     f:GrPoseShadow+6,x
+        sta     f:WRDIVL
+        RW      a8
+        lda     #90
+        sta     f:WRDIVB
+        RW      a16
+        ; Overlap 16-cycle WRDIVL latency with delta origin checks (>= 39 cycles).
+        .repeat 3, I
+        lda     a:qce+QC_FIELD_ORIGIN+2*I,y
+        cmp     f:GrPoseShadow+2*I,x
+        beq     :+
+        sta     f:GrPoseShadow+2*I,x
+        clc
+        .if I = 2
+        adc     #$7f60
+        .else
+        adc     #$8010
+        .endif
+        lsr
+        lsr
+        lsr
+        lsr
+        lsr
+        sec
+        sbc     #$0400
+        sta     f:GSU_LIVE_POSE_ADDRESS+2+2*I,x
+:
+        .endrepeat
+        lda     f:RDDIVL
+        and     #$00ff
+        ora     z:gr_dp_box_y
+        sta     f:GSU_LIVE_POSE_ADDRESS,x
+        brl     @NextActor
+@FullStage:
+        lda     a:qce+QC_FIELD_ANGLES+2,y
+        sta     f:GrPoseShadow+6,x
+        sta     f:WRDIVL
+        RW      a8
+        lda     #90
+        sta     f:WRDIVB
+        RW      a16
+        .repeat 3, I
+        lda     a:qce+QC_FIELD_ORIGIN+2*I,y
+        sta     f:GrPoseShadow+2*I,x
+        clc
+        .if I = 2
+        adc     #$7f60
+        .else
+        adc     #$8010
+        .endif
+        lsr
+        lsr
+        lsr
+        lsr
+        lsr
+        sec
+        sbc     #$0400
+        sta     f:GSU_LIVE_POSE_ADDRESS+2+2*I,x
+        .endrepeat
+        lda     f:RDDIVL
+        and     #$00ff
+        ora     z:gr_dp_box_y
+        sta     f:GSU_LIVE_POSE_ADDRESS,x
+        brl     @NextActor
+.popseg
+.endif
+
 .endif
 ; Entity angles remain Q6 degrees in the VM, while presentation and sine
 ; tables use a byte per turn. One byte-angle step is exactly 90 Q6 units.
 GruntAngleIndex:
-.if .defined(PLAYABLE_E1M1_TRACE_LAYOUT) .and .defined(PLAYABLE_MAP_ID)
+.if .defined(PLAYABLE_GRUNT_DP) .and .defined(PLAYABLE_MAP_ID)
 .assert .defined(QC_QUEUED_INPUT), error, "Angle divide requires foreground gameplay"
         cmp     #90*256
         bcs     @Saturated
@@ -1011,4 +1644,8 @@ GruntAngleIndex:
 :       .endrepeat
         txa
         rts
+.endif
+
+.ifdef QC_CASTLE_EMITTERS
+.include "quake/CastleSound.s"
 .endif

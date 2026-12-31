@@ -32,11 +32,11 @@ FlatEdgeDivideQ12MissCacheCold:
     .if .defined(PLAYABLE_FLAT_COMPONENT_PROJECTOR) && !.defined(PLAYABLE_E1M1_SHADED_PROJECTOR)
         .include "FlatProjectionEdgeCode.sgs"
     .endif
-    .ifdef PLAYABLE_E1M1_CULL_STREAMED_ALIAS
-        .include "quake/FlyBrushMaskProject.sgs"
+    .if .defined(PLAYABLE_E1M1_CULL_STREAMED_ALIAS) || (.defined(PLAYABLE_START_CULL_STREAMED_ALIAS) && .defined(PLAYABLE_MAP_ID))
+        .include "quake/BrushMaskProject.sgs"
     .endif
     .if .defined(PLAYABLE_FLAT_MONOTONE_RASTER) && .defined(PLAYABLE_MAP_ID)
-      .if (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID)
+      .if (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID)
 FlatEdgeDivideQ12MissFill:
         iwt     R4, #GSU_TEXTURE_EDGE_DIVIDE_CACHE_OFFSET
         iwt     R6, #GSU_TEXTURE_EDGE_DIVIDE_CACHE_OFFSET+6
@@ -72,6 +72,77 @@ FlatEdgeDivideQ12MissFill:
     .endif
   .endif
   .if .defined(PLAYABLE_MAP_ID) && BSP_QUAKEC_GAMEPLAY
+.if BSP_ALIAS_LIVE_POSES
+; Keep the live collector and its only callee under one cache base.
+; R8 is the source ordinal, R9 the compact output, R13 the roster limit.
+AliasCollectLiveDepths:
+        cache
+AliasRenderDepthCollectLoop:
+        from    R8
+        cmp     R13
+        beq     AliasRenderDepthCollected
+        nop
+        from    R8
+        umult   #GSU_GRUNT_POSE_BYTES
+.ifdef QC_NAIL_COUNT
+        iwt     R10, #GSU_LIVE_POSE_OFFSET
+        with    R10
+        add     R0
+        sub     R0
+        ramb
+.else
+        iwt     R10, #GSU_GRUNT_POSES_OFFSET
+        with    R10
+        add     R0
+.endif
+        movew   R4, (R10)
+        inc     R10
+        inc     R10
+        movew   R1, (R10)
+        inc     R10
+        inc     R10
+        movew   R2, (R10)
+        inc     R10
+        inc     R10
+        movew   R3, (R10)
+.ifdef QC_NAIL_COUNT
+        ibt     R0, #1
+        ramb
+.endif
+.if GSU_HIDDEN_ACTOR_POSE = $FFFF
+        inc     R4
+        beq     AliasRenderDepthSkip
+        nop
+.else
+        moves   R4, R4
+        bmi     AliasRenderDepthSkip
+        nop
+.endif
+        jal     ClipTransformQ2DepthCoordinates
+        ; Test the raw 16-bit subtraction before clamping the sort key.
+        ibt     R1, #(BSP_NEAR_DEPTH << BSP_VIEW_FRACTION_BITS)
+        from    R12
+        sub     R1
+        bmi     AliasRenderDepthSkip
+        nop
+        moves   R4, R12
+        bpl     :+
+        nop
+        ibt     R4, #0
+:
+        movew   (R9), R4
+        inc     R9
+        inc     R9
+        movew   (R9), R8
+        inc     R9
+        inc     R9
+AliasRenderDepthSkip:
+        bra     AliasRenderDepthCollectLoop
+        inc     R8
+AliasRenderDepthCollected:
+        GSU_ABSOLUTE_GOTO AliasRenderDepthTrim
+        .res $50 - (* - AliasCollectLiveDepths), $01
+.endif
 ; Depth-only origin transform for AliasDepthProjectOrigin: skips unused
 ; CLIP_RIGHT/CLIP_UP dot products while preserving caller CBR.
 ClipTransformQ2DepthCoordinates:
@@ -90,28 +161,48 @@ ClipTransformQ2DepthOnly:
         jmp     R11
         nop
   .endif
-  .if .defined(PLAYABLE_FLAT_BRUSH_MATERIAL) && .defined(PLAYABLE_MAP_ID) && ((PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID))
-        .export FlatBrushDisjointRowLoop
-; Draw an entire proven-disjoint Flat brush row in one 512-byte cache window:
-; reads only meta_ptr + packed_x per candidate, resolves baked/switched color
-; inline, and plots 8-pixel aligned tile blocks directly to TEXTURE_PLOT_Y.
+  .if .defined(PLAYABLE_FLAT_BRUSH_MATERIAL) && .defined(PLAYABLE_MAP_ID) && ((PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID))
+        .export FlatBrushDisjointRowLoop, FlatBrushDisjointSingleSpan
+; Draw an entire proven-disjoint Flat brush row without evicting
+; FlatBrushStageRowRAM's 512B cache window ($70:DB40..$70:DD3F): plot loops
+; call cached leaf helpers in that window and keep R7 as the candidate count.
+.ifndef PLAYABLE_FLAT_BRUSH_PROJECTIVE_EDGE
         .align  GSU_CACHE_LINE_BYTES, $01
+.endif
 FlatBrushDisjointRowLoop:
+.ifndef PLAYABLE_FLAT_BRUSH_PROJECTIVE_EDGE
         cache
         lm      R11, (BRUSH_ARB_STAGE_COUNT)
-        moves   R11, R11
-        beq     @RowDone
-        nop
+.else
+        lm      R7, (BRUSH_ARB_STAGE_COUNT)
+.endif
         iwt     R9, #GSU_BRUSH_ROW_STAGE_OFFSET
+        bra     FlatBrushDisjointMultiInit
+        nop
+; Direct single-candidate entry from BrushArbiterStageSingleCandidate (R1=SPAN_X, R3=SPAN_END_X).
+FlatBrushDisjointSingleSpan:
+.ifndef PLAYABLE_FLAT_BRUSH_PROJECTIVE_EDGE
+        .assert (.loword(FlatBrushDisjointSingleSpan) & $FFF0) = (.loword(FlatBrushDisjointRowLoop) & $FFF0), lderror, "FlatBrushDisjointSingleSpan left line 0"
+        cache
+        ibt     R11, #1
+.else
+        ibt     R7, #1
+.endif
+        lm      R10, (BRUSH_ARB_CANDIDATE_CURSOR)
         iwt     R8, #GSU_TEXTURE_COORD_MAP_OFFSET
         lm      R2, (TEXTURE_PLOT_Y)
-@Candidate:
+        bra     FlatBrushDisjointSpanReady
+        nop
+FlatBrushDisjointMultiInit:
+        iwt     R8, #GSU_TEXTURE_COORD_MAP_OFFSET
+        lm      R2, (TEXTURE_PLOT_Y)
+FlatBrushDisjointCandidate:
         movew   R10, (R9)
         inc     R9
         inc     R9
         movew   R0, (R9)
         moves   R0, R0
-        bpl     @NextCandidate
+        bpl     FlatBrushDisjointNextCandidate
         nop
         to      R1
         lob
@@ -119,9 +210,19 @@ FlatBrushDisjointRowLoop:
         ibt     R3, #$7F
         to      R3
         and     R3
+FlatBrushDisjointSpanReady:
+        ; Sorting is finished. Keep the resolved byte in +14 for later
+        ; disjoint rows. Contested rows still need the packed face at +12.
+        .assert BSP_BRUSH_ENTITY_ID_MAX < $8000, error, "Entity key overlaps cached Flat color"
         with    R10
-        add     #BRUSH_ARB_META_ENTITY_MODEL
-        movew   R0, (R10)
+        add     #BRUSH_ARB_META_SOURCE_FACE
+        ldw     (R10)
+        moves   R0, R0
+        bmi     @ColorReady
+        nop
+        from    R10
+        sub     #2
+        ldw     (R0)
         iwt     R4, #$03FF
         and     R4
         add     R0
@@ -135,12 +236,22 @@ FlatBrushDisjointRowLoop:
         romb
         GSU_SET_ROM_BUFFER_ADDRESS R4
         getb
-    .ifdef PLAYABLE_SWITCHED_LIGHTS
+    .if .defined(PLAYABLE_SWITCHED_LIGHTS) || .defined(CASTLE_LIGHT_STRIDE)
+      .ifdef PLAYABLE_SWITCHED_LIGHTS
         iwt     R4, #GSU_LIGHTMAP_CACHE_OFFSET+256
+      .else
+        iwt     R4, #GSU_LIGHTMAP_CACHE_OFFSET
+      .endif
         with    R4
         add     R0
         moveb   R0, (R4)
     .endif
+        iwt     R4, #$8000
+        or      R4
+        stw     (R10)
+@ColorReady:
+        lob
+FlatBrushDisjointPlotColor:
         color
     .ifdef BAKED_TILE_SPANS
         inc     R3
@@ -149,10 +260,8 @@ FlatBrushDisjointRowLoop:
         add     #7
         to      R6
         and     R4
-        to      R7
         from    R3
         and     R4
-        from    R7
         sub     R6
         dec     R0
         bmi     @OnlyPartial
@@ -166,18 +275,26 @@ FlatBrushDisjointRowLoop:
         sub     R1
         beq     @FullBlocks
         nop
-        to      R10
         from    R8
         add     R1
+      .ifdef PLAYABLE_FLAT_BRUSH_PROJECTIVE_EDGE
+        jal     FlatBrushPlotPartialRAM
+        nop
+      .else
         iwt     R13, #@PlotLeading
 @PlotLeading:
-        moveb   R1, (R10)
+        moveb   R1, (R0)
         plot
         loop
-        inc     R10
+        inc     R0
+      .endif
 @FullBlocks:
         move    R1, R6
         move    R12, R5
+      .ifdef PLAYABLE_FLAT_BRUSH_PROJECTIVE_EDGE
+        jal     FlatBrushPlotBlockRAM
+        nop
+      .else
         iwt     R13, #@PlotBlock
 @PlotBlock:
       .repeat 7
@@ -185,28 +302,38 @@ FlatBrushDisjointRowLoop:
       .endrepeat
         loop
         plot
+      .endif
 @OnlyPartial:
-        move    R7, R1
 @PlotTrailing:
         to      R12
         from    R3
-        sub     R7
-        beq     @NextCandidate
+        sub     R1
+        beq     FlatBrushDisjointNextCandidate
         nop
-        to      R10
         from    R8
-        add     R7
+        add     R1
+      .ifdef PLAYABLE_FLAT_BRUSH_PROJECTIVE_EDGE
+        jal     FlatBrushPlotPartialRAM
+        nop
+      .else
         iwt     R13, #@PlotPartial
 @PlotPartial:
-        moveb   R1, (R10)
+        moveb   R1, (R0)
         plot
         loop
-        inc     R10
+        inc     R0
+      .endif
     .else
         to      R12
         from    R3
         sub     R1
         inc     R12
+      .ifdef PLAYABLE_FLAT_BRUSH_PROJECTIVE_EDGE
+        from    R8
+        add     R1
+        jal     FlatBrushPlotPartialRAM
+        nop
+      .else
         to      R10
         from    R8
         add     R1
@@ -216,18 +343,69 @@ FlatBrushDisjointRowLoop:
         plot
         loop
         inc     R10
+      .endif
     .endif
-@NextCandidate:
+FlatBrushDisjointNextCandidate:
         ibt     R4, #18
         with    R9
         add     R4
+.ifndef PLAYABLE_FLAT_BRUSH_PROJECTIVE_EDGE
         dec     R11
-        bne     @Candidate
+.else
+        dec     R7
+.endif
+        bne     FlatBrushDisjointCandidate
         nop
 @RowDone:
         GSU_ABSOLUTE_GOTO BrushArbiterRowDone
+.ifndef PLAYABLE_FLAT_BRUSH_PROJECTIVE_EDGE
         .assert * - FlatBrushDisjointRowLoop <= GSU_CACHE_BYTES, error, "FlatBrushDisjointRowLoop exceeds one GSU cache window"
+.endif
   .endif
+  .ifdef PLAYABLE_MAP_ID
+    .if (BSP_RENDER_SCALE = 3) && (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) && .defined(PLAYABLE_EMPTY_COMPOSED) && .defined(PLAYABLE_PAIRED_WORLD_CODE) && .defined(PLAYABLE_E1M1_SHADED_PROJECTOR) && .defined(PLAYABLE_PAIRED_CACHED_SHORT_SPANS) && .defined(PLAYABLE_PAIRED_TEXEL_REUSE) && (BSP_COMPOSED_CACHE_SELECTED_FACE_COUNT = 0) && .defined(PLAYABLE_SHORT_LIGHTMAP_CARRY) && .defined(PLAYABLE_PAIRED_FAST_INTERPOLATION) && .defined(BSP_WORLD_LIGHTMAP_CLOSED_GRID_PROVEN) && (BSP_WORLD_LIGHTMAP_CLOSED_GRID_PROVEN <> 0)
+; First non-empty row launcher for chunk 2+ of an already-paired START X3 T4 world face
+; (placed in overlay-free GSUCODE padding before $0920).
+T4ReplayPairedFirstRow:
+        movew   R1, (R10)
+        inc     R10
+        inc     R10
+        movew   R3, (R10)
+        inc     R10
+        from    R3
+        sub     R1
+        bmi     @PairedEmpty
+        inc     R10
+        iwt     R5, #GSU_TEXTURE_COORD_MAP_OFFSET
+        with    R5
+        add     R2
+        moveb   R0, (R5)
+        sm      (CONVEX_FORWARD_PTR), R10
+        sm      (CONVEX_RASTER_Y), R2
+        sm      (TEXTURE_LIGHTMAP_FAST_ROUTINE), R4
+        sm      (TEXTURE_SPAN_X), R1
+        sm      (TEXTURE_SPAN_END_X), R3
+        sm      (TEXTURE_PLOT_Y), R0
+        GSU_ABSOLUTE_GOTO WorldPairedCache
+@PairedEmpty:
+        dec     R4
+        bne     T4ReplayPairedFirstRow
+        inc     R2
+        GSU_ABSOLUTE_GOTO T4ReplayBufferedExit
+    .endif
+  .endif
+.if .defined(VISIBILITY_STREAM_REMAP) && PACKET_BATCH_SELECTOR
+; Keep the tail outside the render overlays in the selector's idle bytes.
+ViewMatrixWriteOperands:
+        sm (.loword(ClipBasisSY + 1)), R2
+        sm (.loword(PacketBasisCY + 1)), R1
+        sm (.loword(PacketBasisUX + 1)), R7
+        sm (.loword(PacketBasisDX + 1)), R12
+        sm (.loword(PacketBasisDZ + 1)), R4
+        ibt R0, #1
+        ramb
+        GSU_ABSOLUTE_GOTO ViewMatrixRestore
+.endif
         .res $0920 - (* - GSU_SelectVisibility), $01
         .include "quake/PacketWorldIndexLoader.sgs"
 .else
@@ -479,11 +657,11 @@ PacketFanAdvanceThreeValid:
         ; Use the former fan update tail for the Flat edge code and patches.
         .include "FlatProjectionEdgeCode.sgs"
   .endif
-  .ifdef PLAYABLE_E1M1_CULL_STREAMED_ALIAS
-        .include "quake/FlyBrushMaskProject.sgs"
+  .if .defined(PLAYABLE_E1M1_CULL_STREAMED_ALIAS) || (.defined(PLAYABLE_START_CULL_STREAMED_ALIAS) && .defined(PLAYABLE_MAP_ID))
+        .include "quake/BrushMaskProject.sgs"
   .endif
   .if .defined(PLAYABLE_FLAT_MONOTONE_RASTER) && .defined(PLAYABLE_MAP_ID)
-    .if (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID)
+    .if (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID)
 FlatEdgeDivideQ12MissFill:
         iwt     R4, #GSU_TEXTURE_EDGE_DIVIDE_CACHE_OFFSET
         iwt     R6, #GSU_TEXTURE_EDGE_DIVIDE_CACHE_OFFSET+6

@@ -1,5 +1,5 @@
   .if .defined(PLAYABLE_MAP_ID) && (BSP_RENDER_SCALE = 2)
-    .if PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID
+    .if (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID) && (!.defined(BAKED_X_ONLY_ROWS))
 ; Keep the baked tile span and main raster at their established addresses.
 .macro BakedRasterEdge entry, baked_return
 entry:

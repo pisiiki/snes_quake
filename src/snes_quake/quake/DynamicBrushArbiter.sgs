@@ -60,6 +60,10 @@ PLAYABLE_BRUSH_PROJECTED_X_BOUNDS = 1
   .endif
 .endif
 
+.if .defined(PLAYABLE_MAP_ID) && .defined(PLAYABLE_E1M1_SHADED_PROJECTOR) && !.defined(PLAYABLE_BRUSH_PROJECTED_X_BOUNDS)
+BRUSH_ARB_ROW_BOUNDS = 1
+.endif
+
 BRUSH_ARB_META_SCREEN_START    = 0
 BRUSH_ARB_META_SCREEN_END      = 2
 BRUSH_ARB_META_FORWARD         = 4
@@ -69,6 +73,57 @@ BRUSH_ARB_META_LINK_COUNT      = 10
 BRUSH_ARB_META_ENTITY_MODEL    = 12
 BRUSH_ARB_META_SOURCE_FACE     = 14
 BRUSH_ARB_META_BYTES           = GSU_BRUSH_ARBITER_METADATA_RECORD_BYTES
+
+.if .defined(PLAYABLE_MAP_ID) && .defined(PLAYABLE_E1M2_MAP_ID)
+  .if PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID
+BRUSH_ARB_MERGE_ENTITY_ORDER   = 1
+  .endif
+.endif
+
+.macro BRUSH_ARB_LOAD_SORT_ENTITY
+        lm      R7, (BRUSH_CURRENT_ENTITY)
+  .if .defined(QC_E1M2_MOTION) && .defined(BRUSH_SINGLE_BANK_STREAMS)
+        with    R7                      ; Strip the mover bit before sorting.
+        add     R7
+        with    R7
+        lsr
+  .endif
+.endmacro
+
+; Flat skips the Full prepass. Until the first disjoint span uses +14,
+; keep it nonnegative. E1M2 already stores the unflagged entity sort key.
+.if .defined(PLAYABLE_FLAT_BRUSH_MATERIAL) && .defined(PLAYABLE_MAP_ID)
+  .if (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID)
+BRUSH_ARB_FLAT_COLOR_KEY = 1
+  .endif
+.endif
+
+.macro BRUSH_ARB_INIT_SOURCE
+  .ifdef BRUSH_ARB_FLAT_COLOR_KEY
+        iwt     R0, #0
+  .else
+        lm      R0, (BRUSH_CURRENT_SOURCE_FACE)
+  .endif
+.endmacro
+
+.if .defined(PLAYABLE_MAP_ID) && .defined(PLAYABLE_E1M1_SHADED_PROJECTOR)
+  .if ((PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) && (BSP_BRUSH_VTEX_COUNT = 0)) || ((PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID) && .defined(PLAYABLE_CASTLE_ANIM))
+BRUSH_ARB_KEEP_FACE = 1
+  .endif
+.endif
+
+.macro BRUSH_ARB_LOAD_FACE_KEY
+  .ifdef BRUSH_ARB_KEEP_FACE
+        ; The insertion sort uses +14. Preserve the face at +12 in both modes.
+        lm      R0, (BRUSH_CURRENT_PACKED_FACE)
+  .elseif .defined(QC_E1M2_MOTION) && .defined(BRUSH_SINGLE_BANK_STREAMS)
+        .assert .defined(BRUSH_ARB_MERGE_ENTITY_ORDER), error, "Mover sort key missing"
+        move    R0, R7                  ; Already unflagged by the sort.
+        nop                             ; Match the Flat packed-face patch.
+  .else
+        lm      R0, (BRUSH_CURRENT_ENTITY)
+  .endif
+.endmacro
 
 .assert BRUSH_ARB_ACTIVE_LIGHTMAP + 2 <= BRUSH_STATE + $D0, error, "Brush arbiter driver state overlaps span state"
 .assert BSP_WORLD_TEXTURE_COUNT + BSP_BRUSH_TEXTURE_COUNT < 256, error, "Brush material texture no longer fits one byte"
@@ -116,10 +171,12 @@ BrushArbiterCollectBegin:
         sm      (BRUSH_ARB_GROUP_MIN_Y), R0
         move    R0, #0
         sm      (BRUSH_ARB_GROUP_MAX_Y), R0
+.ifndef BRUSH_ARB_ROW_BOUNDS
         iwt     R0, #24576
         sm      (BRUSH_ARB_GROUP_MIN_X), R0
         iwt     R0, #-8192
         sm      (BRUSH_ARB_GROUP_MAX_X), R0
+.endif
         lm      R0, (BRUSH_TOKEN_CURSOR)
         lm      R1, (BRUSH_TOKEN_COUNT)
         inc     R0
@@ -141,8 +198,7 @@ BrushArbiterCollectFragmentPresent:
         iwt     R1, #$03FF
         and     R1
         sm      (BRUSH_CURRENT_LINK), R0
-        jal     BrushLoadCurrentFragment
-        jal     BrushFaceLazyFacing
+        jal     BrushLoadCurrentFragmentR0
         moves   R0, R0
         beq     BrushArbiterCollectAdvance
         nop
@@ -156,11 +212,25 @@ FlatBrushCollectMaterialTarget = *+2
 FlatBrushCollectViewTarget = *+2
 .endif
         jal     BrushBuildFragmentView
+.if .defined(PLAYABLE_MAP_ID) && .defined(PLAYABLE_E1M1_SHADED_PROJECTOR)
+        jal     BrushArbiterProjectDirect
+.else
         jal     BrushArbiterProjectCurrent
+.endif
         moves   R0, R0
+.ifdef PLAYABLE_MAP_ID
+        beq     @Culled
+        nop
+        jal     BrushArbiterStoreCurrent
+        bra     BrushArbiterCollectAdvance
+        nop
+@Culled:
+        jal     BrushMarkCurrentLinkCulled
+.else
         beq     BrushArbiterCollectAdvance
         nop
         jal     BrushArbiterStoreCurrent
+.endif
 BrushArbiterCollectAdvance:
         lm      R0, (BRUSH_TOKEN_CURSOR)
         lm      R1, (BRUSH_TOKEN_COUNT)
@@ -194,13 +264,11 @@ BrushArbiterRenderSingleReturn:
 
 BrushArbiterMultiple:
         jal     BrushTryDirectSafeGroup
-        nop
 .if .defined(PLAYABLE_FLAT_BRUSH_MATERIAL) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_E1M1_X3_WORLD_CLIP))
         .export FlatBrushPrepareMaterialsTarget
 FlatBrushPrepareMaterialsTarget = *+2
 .endif
         jal     BrushArbiterPrepareMaterials
-        nop
         lm      R11, (BRUSH_ARB_RETURN)
         GSU_ABSOLUTE_GOTO BrushArbiterRenderRows
 BrushArbiterDone:
@@ -226,6 +294,221 @@ BrushArbiterProjectDone:
         ret
         nop
 
+.if .defined(PLAYABLE_MAP_ID) && .defined(PLAYABLE_E1M1_SHADED_PROJECTOR)
+.ifdef PLAYABLE_FLAT_BRUSH_PROJECTIVE_EDGE
+        .export FlatBrushLeftSByte
+FlatBrushLeftSByte = <(TEXTURE_LEFT_S >> 1)
+.endif
+; Zero-copy cached metadata + X/depth scan over directly projected screen records.
+        .align  GSU_CACHE_LINE_BYTES, $01
+BrushArbiterStoreCurrent:
+        nop                             ; Net-negative refill cost; avoid evicting TextureShadeProjectLoopCache.
+.ifdef PLAYABLE_BRUSH_PROJECTED_X_BOUNDS
+        sm      (BRUSH_ARB_STORE_RETURN), R11
+        lm      R0, (BRUSH_ARB_METADATA_COUNT)
+  .repeat 4
+        add     R0
+  .endrepeat
+.else
+        lm      R3, (BRUSH_ARB_METADATA_COUNT)
+        from    R3
+        add     R3
+  .repeat 3
+        add     R0
+  .endrepeat
+.endif
+        iwt     R10, #GSU_BRUSH_ARBITER_METADATA_OFFSET
+        with    R10
+        add     R0
+.ifdef BRUSH_ARB_MERGE_ENTITY_ORDER
+        BRUSH_ARB_LOAD_SORT_ENTITY
+        moves   R0, R0
+        beq     @Place
+        nop
+        iwt     R2, #GSU_BRUSH_ARBITER_METADATA_OFFSET
+@Insert:
+        move    R9, R10
+        dec     R9
+        dec     R9
+        movew   R0, (R9)
+        from    R7
+        cmp     R0
+        bcs     @Place
+        nop
+        from    R10
+        to      R8
+        add     #14
+        move    R12, #8
+        iwt     R13, #@Shift
+@Shift:
+        movew   R0, (R9)
+        dec     R9
+        dec     R9
+        movew   (R8), R0
+        dec     R8
+        loop
+        dec     R8
+        inc     R9
+        inc     R9
+        move    R10, R9
+        from    R10
+        cmp     R2
+        bne     @Insert
+        nop
+@Place:
+.endif
+.ifdef PLAYABLE_BRUSH_PROJECTED_X_BOUNDS
+        sm      (BRUSH_ARB_METADATA_PTR), R10
+.endif
+        lm      R9, (BRUSH_ARB_SCREEN_CURSOR)
+        lm      R6, (CONVEX_SCREEN_END_PTR)
+        lm      R12, (CONVEX_SCREEN_COUNT)
+        lm      R8, (CONVEX_FORWARD_PTR)
+        lm      R5, (CONVEX_TOP_PTR)
+        lm      R4, (CONVEX_RASTER_Y)
+        lm      R1, (BRUSH_CURRENT_LINK)
+
+        sm      (BRUSH_ARB_SCREEN_CURSOR), R6
+        movew   (R10), R9
+        inc     R10
+        inc     R10
+        movew   (R10), R6
+        inc     R10
+        inc     R10
+        movew   (R10), R8
+        inc     R10
+        inc     R10
+        movew   (R10), R8
+        from    R5
+        swap
+        or      R4
+        inc     R10
+        inc     R10
+        movew   (R10), R0
+        from    R12
+        swap
+  .repeat 2
+        add     R0
+  .endrepeat
+        or      R1
+        inc     R10
+        inc     R10
+        movew   (R10), R0
+.if .defined(PLAYABLE_FLAT_BRUSH_MATERIAL) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_E1M1_X3_WORLD_CLIP))
+        .export FlatBrushStoreFaceSite
+FlatBrushStoreFaceSite = *
+.endif
+        BRUSH_ARB_LOAD_FACE_KEY
+.ifdef FlatBrushStoreFaceSite
+.assert (* - FlatBrushStoreFaceSite) = (FlatBrushCandidateMaterialPatch - FlatBrushStoreFacePatch), error, "Flat brush patch must replace exactly one face load"
+.endif
+        inc     R10
+        inc     R10
+        movew   (R10), R0
+.ifdef BRUSH_ARB_MERGE_ENTITY_ORDER
+        inc     R10
+        inc     R10
+        movew   (R10), R7
+.else
+        BRUSH_ARB_INIT_SOURCE
+        inc     R10
+        inc     R10
+        movew   (R10), R0
+.endif
+.ifdef BRUSH_LINK_MIN_DEPTH
+        .assert !.defined(PLAYABLE_BRUSH_PROJECTED_X_BOUNDS), error, "Depth hint needs leaf scan registers"
+        move    R8, R1
+.endif
+.ifdef PLAYABLE_BRUSH_PROJECTED_X_BOUNDS
+        movew   R6, (R9)
+        move    R7, R6
+        with    R9
+        add     #10
+        dec     R12
+        iwt     R13, #BrushArbiterScanScreenLoop
+BrushArbiterScanScreenLoop:
+        movew   R0, (R9)
+        cmp     R6
+        bpl     BrushArbiterScanMinXReady
+        nop
+        move    R6, R0
+BrushArbiterScanMinXReady:
+        from    R7
+        cmp     R0
+        bpl     BrushArbiterScanMaxXReady
+        inc     R9
+        move    R7, R0
+BrushArbiterScanMaxXReady:
+        with    R9
+        add     #8
+        loop
+        inc     R9
+        jal     BrushPublishProjectedXBounds
+        nop
+        lm      R0, (CONVEX_RASTER_Y)
+        lm      R1, (BRUSH_ARB_GROUP_MIN_Y)
+        cmp     R1
+        bcs     BrushArbiterMinReady
+        nop
+        sm      (BRUSH_ARB_GROUP_MIN_Y), R0
+BrushArbiterMinReady:
+        lm      R0, (CONVEX_TOP_PTR)
+        lm      R1, (BRUSH_ARB_GROUP_MAX_Y)
+        with    R1
+        cmp     R0
+        bcs     BrushArbiterMaxReady
+        nop
+        sm      (BRUSH_ARB_GROUP_MAX_Y), R0
+BrushArbiterMaxReady:
+        lm      R0, (BRUSH_ARB_METADATA_COUNT)
+        inc     R0
+        sm      (BRUSH_ARB_METADATA_COUNT), R0
+        lm      R11, (BRUSH_ARB_STORE_RETURN)
+        ret
+        nop
+.else
+        lm      R1, (BRUSH_ARB_GROUP_MIN_Y)
+        from    R4
+        cmp     R1
+        bcs     BrushArbiterMinReady
+        nop
+        sm      (BRUSH_ARB_GROUP_MIN_Y), R4
+BrushArbiterMinReady:
+        lm      R1, (BRUSH_ARB_GROUP_MAX_Y)
+        with    R1
+        cmp     R5
+        bcs     BrushArbiterMaxReady
+        nop
+        sm      (BRUSH_ARB_GROUP_MAX_Y), R5
+BrushArbiterMaxReady:
+        inc     R3
+        sm      (BRUSH_ARB_METADATA_COUNT), R3
+  .ifdef BRUSH_LINK_MIN_DEPTH
+        ibt     R1, #8
+        iwt     R2, #$7FFF
+        iwt     R13, #BrushArbiterScanDepth
+BrushArbiterScanDepth:
+        ; Depth remains a signed minimum at +8 of every ten-byte vertex.
+        ; Keep uncached so TextureShadeProjectLoopCache stays resident in Flat.
+        with    R9
+        add     R1
+        ldw     (R9)
+        sub     R2
+        _op_branch $06, BrushArbiterScanKeepDepth
+        inc     R9
+        with    R2
+        add     R0
+BrushArbiterScanKeepDepth:
+        loop
+        inc     R9
+        GSU_ABSOLUTE_GOTO BrushSaveMinimumDepth
+  .else
+        ret
+        nop
+  .endif
+.endif
+.assert (* - BrushArbiterStoreCurrent) <= GSU_CACHE_BYTES, error, "Cached BrushArbiterStoreCurrent exceeds one GSU cache window"
+.else
 ; Copy one projected polygon out of the fixed scratch before the next
 ; candidate reuses it, then append its exact authority identity.
 BrushArbiterStoreCurrent:
@@ -248,6 +531,47 @@ BrushArbiterStoreCurrent:
         iwt     R10, #GSU_BRUSH_ARBITER_METADATA_OFFSET
         with    R10
         add     R0
+.ifdef BRUSH_ARB_MERGE_ENTITY_ORDER
+        ; Inline and external brushes prepend separate link runs. Insert in
+        ; entity order so the lower metadata pointer wins equal Q6 depths.
+        ; A stable insert preserves the linked source-face order per entity.
+        BRUSH_ARB_LOAD_SORT_ENTITY
+        moves   R0, R0
+        beq     @Place
+        nop
+        iwt     R2, #GSU_BRUSH_ARBITER_METADATA_OFFSET
+@Insert:
+        move    R9, R10
+        dec     R9
+        dec     R9
+        movew   R0, (R9)                ; Previous metadata's final word.
+        from    R7
+        cmp     R0
+        bcs     @Place
+        nop
+        from    R10
+        to      R8
+        add     #14
+        move    R12, #8
+        iwt     R13, #@Shift
+        cache
+@Shift:
+        movew   R0, (R9)
+        dec     R9
+        dec     R9
+        movew   (R8), R0
+        dec     R8
+        loop
+        dec     R8
+        inc     R9
+        inc     R9
+        move    R10, R9
+        from    R10
+        cmp     R2
+        bne     @Insert
+        nop
+@Place:
+.endif
 .ifdef PLAYABLE_BRUSH_PROJECTED_X_BOUNDS
         sm      (BRUSH_ARB_METADATA_PTR), R10
 .endif
@@ -300,27 +624,40 @@ BrushArbiterStoreCurrent:
         inc     R10
         inc     R10
         movew   (R10), R0
-        ; Token/link construction already preserves the authority order. Keep
-        ; the full raw uint16 entity ID here until material preparation reuses
-        ; this word. Flat stores the packed face directly and skips that pass.
+        ; Flat stores the packed face directly and skips material preparation.
 .if .defined(PLAYABLE_FLAT_BRUSH_MATERIAL) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_E1M1_X3_WORLD_CLIP))
         .export FlatBrushStoreFaceSite
 FlatBrushStoreFaceSite = *
 .endif
-        lm      R0, (BRUSH_CURRENT_ENTITY)
+        BRUSH_ARB_LOAD_FACE_KEY
 .ifdef FlatBrushStoreFaceSite
 .assert (* - FlatBrushStoreFaceSite) = (FlatBrushCandidateMaterialPatch - FlatBrushStoreFacePatch), error, "Flat brush patch must replace exactly one face load"
 .endif
         inc     R10
         inc     R10
         movew   (R10), R0
-        lm      R0, (BRUSH_CURRENT_SOURCE_FACE)
+.ifdef BRUSH_ARB_MERGE_ENTITY_ORDER
+        ; Keep the raw uint16 key separate from Flat's packed face above.
+        inc     R10
+        inc     R10
+        movew   (R10), R7
+.else
+        BRUSH_ARB_INIT_SOURCE
         inc     R10
         inc     R10
         movew   (R10), R0
+.endif
 
         ; Copy the 10-byte projected records. R9 already holds #TEXTURE_SCREEN.
+        ; Load R13 and R10 between the final metadata store and the screen/extrema
+        ; RAM read to hide write-buffer latency.
+        iwt     R13, #BrushArbiterCopyScreenLoop
         move    R10, R2
+.ifdef BRUSH_LINK_MIN_DEPTH
+        .assert !.defined(PLAYABLE_BRUSH_PROJECTED_X_BOUNDS), error, "Depth hint needs leaf copy registers"
+        move    R8, R1
+        iwt     R2, #$7FFF
+.endif
 .ifdef PLAYABLE_BRUSH_PROJECTED_X_BOUNDS
         movew   R6, (R9)                ; Per-polygon projected X extrema.
         move    R7, R6
@@ -329,7 +666,6 @@ FlatBrushStoreFaceSite = *
         lm      R6, (BRUSH_ARB_GROUP_MIN_X)
         lm      R7, (BRUSH_ARB_GROUP_MAX_X)
 .endif
-        iwt     R13, #BrushArbiterCopyScreenLoop
         cache
 BrushArbiterCopyScreenLoop:
         movew   R0, (R9)
@@ -376,7 +712,17 @@ FlatBrushCopySkipSTSite:
 .assert @FlatCopyDepth - FlatBrushCopySkipSTSite = 16, error, "Flat brush copy S/T skip stride changed"
 .endif
         movew   R0, (R9)
+.ifdef BRUSH_LINK_MIN_DEPTH
+        ; The projected record preserves the exact clipped Q6 depth.
+        ; Signed BGE keeps a negative vertex as a veto on the shortcut.
+        cmp     R2
+        _op_branch $06, @KeepDepth
+        stw     (R10)
+        move    R2, R0
+@KeepDepth:
+.else
         movew   (R10), R0
+.endif
         inc     R9
         inc     R9
         inc     R10
@@ -426,9 +772,14 @@ BrushArbiterMinReady:
 BrushArbiterMaxReady:
         inc     R3
         sm      (BRUSH_ARB_METADATA_COUNT), R3
+  .ifdef BRUSH_LINK_MIN_DEPTH
+        GSU_ABSOLUTE_GOTO BrushSaveMinimumDepth
+  .else
         ret
         nop
+  .endif
 .endif
+.endif ; !(PLAYABLE_MAP_ID && PLAYABLE_E1M1_SHADED_PROJECTOR)
 
 .if .defined(PAIR_CACHED_T4_LOOP) && .defined(PLAYABLE_EMPTY_COMPOSED)
 InitShortCarryPairsBank1:
@@ -438,7 +789,11 @@ InitShortCarryPairsBank1:
         sm      (TEXTURE_Q12_LOADED_ROUTINE), R2
         sm      (TEXTURE_Q12_PREPARED_ROUTINE), R3
         lm      R0, (GSU_SHORT_CARRY_PAIRS_OFFSET)
+.ifdef PAIR_CARRY_BITS
+        iwt     R1, #$5555
+.else
         iwt     R1, #$2AAB
+.endif
         cmp     R1
         beq     @Ready
         nop
@@ -462,9 +817,15 @@ InitShortCarryPairsBank1:
         ret
         nop
 .endif
-        ; Preserve the following fixed-address preparation overlay.
+        ; The mixed-run insert uses slack up to the pinned preparation loop.
+.if !(.defined(BRUSH_ARB_MERGE_ENTITY_ORDER) || (.defined(PLAYABLE_MAP_ID) && .defined(PLAYABLE_E1M1_SHADED_PROJECTOR)))
         .res $10C - (* - BrushArbiterStoreCurrent), $01
+.endif
 
+.if .defined(BRUSH_ARB_ROW_BOUNDS) && !.defined(BRUSH_LINK_MIN_DEPTH)
+        ; Removing the E1M1 X2 scan leaves a gap before the short prepass branch.
+        .res $9E3E - GSU_BRUSH_CODE_OFFSET - (* - DynamicBrushOverlayStart), $01
+.endif
 ; Resolve each admitted polygon's immutable material once after sorting.
 ; Technique 4 also packs the mapped light grid into a compact per-group pool.
 .if .defined(PLAYABLE_FLAT_BRUSH_MATERIAL) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_E1M1_X3_WORLD_CLIP))
@@ -484,9 +845,93 @@ BrushArbiterPrepareMaterialLoop:
         bne     BrushArbiterPrepareMaterialPresent
         nop
         GSU_ABSOLUTE_GOTO BrushArbiterPrepareMaterialsDone
+.if PACKET_BATCH_SELECTOR && .defined(PLAYABLE_MAP_ID) && .defined(BRUSH_SINGLE_BANK_STREAMS)
+  .if BSP_BRUSH_VSTATIC_COUNT > 0
+BrushStaticBatchLoop:
+        iwt     R13, #@ReadWord
+        cache
+@StaticBrush:
+        from    R3
+        romb
+        GSU_SET_ROM_BUFFER_ADDRESS R6
+        BSP_ROM_LOAD_WORD_R0 R9
+        getb
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        getbh
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        with    R6
+        add     #4
+        add     R0
+        move    R2, R0
+        add     R0
+        add     R2
+        add     R0
+        add     R0
+        to      R5
+        add     R1
+        from    R4
+        romb
+        from    R5
+        to      R14                     ; gsu-lint: allow-r14-rom-buffer
+        add     #12
+        move    R12, #6
+@ReadWord:
+        getb
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        getbh
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        stw     (R10)
+        inc     R10
+        loop
+        inc     R10
+        movew   (R10), R5
+        inc     R10
+        inc     R10
+        movew   (R10), R7
+        inc     R10
+        inc     R10
+        movew   (R10), R9
+        inc     R10
+        inc     R10
+        dec     R8
+        bne     @StaticBrush
+        inc     R7
+        ret
+  .endif
+.endif
         .res $9EB6 - GSU_BRUSH_CODE_OFFSET - (* - DynamicBrushOverlayStart), $01 ; Unreachable; preserve GSU_T4_BRUSH_PREP_OFFSET.
 BrushArbiterPrepareMaterialPresent:
         lm      R10, (BRUSH_ARB_PREPASS_CURSOR)
+.ifdef BRUSH_ARB_KEEP_FACE
+        ; The projected polygon already has its texture axes and offsets.
+        ; Only the texture byte and packed lightmap key survive this pass.
+        with    R10
+        add     #BRUSH_ARB_META_ENTITY_MODEL
+        move    R0, #BSP_BRUSH_FRAGMENT_FACES_BANK
+        romb
+        movew   R0, (R10)
+        sm      (BRUSH_CURRENT_PACKED_FACE), R0
+  .repeat 4
+        add     R0
+  .endrepeat
+        iwt     R4, #BSP_BRUSH_FRAGMENT_FACES_ADDRESS+6
+        to      R14                     ; gsu-lint: allow-r14-rom-buffer
+        add     R4
+        inc     R10
+        inc     R10
+        getb
+        sm      (TEXTURE_ID), R0
+  .ifdef PLAYABLE_CASTLE_ANIM
+        jal     BrushResolveTextureOverride
+        nop
+        lm      R0, (TEXTURE_ID)
+  .endif
+        movew   (R10), R0
+        bra     BrushArbiterPrepareReference
+        nop
+        .res GSU_T4_BRUSH_PREP_OFFSET - 6 - GSU_BRUSH_CODE_OFFSET - (* - DynamicBrushOverlayStart), $01
+BrushArbiterPrepareReference:
+.else
         move    R9, R10
         with    R9
         add     #BRUSH_ARB_META_LINK_COUNT
@@ -494,7 +939,7 @@ BrushArbiterPrepareMaterialPresent:
         iwt     R1, #$03FF
         and     R1
         sm      (BRUSH_CURRENT_LINK), R0
-        jal     BrushLoadCurrentFragment
+        jal     BrushLoadCurrentFragmentR0
         nop
         jal     BrushLoadFaceMaterial
         nop
@@ -512,6 +957,7 @@ BrushArbiterPrepareMaterialPresent:
         inc     R10
         lm      R0, (TEXTURE_ID)
         movew   (R10), R0
+.endif
 
         iwt     R0, #BRUSH_ARB_LIGHTMAP_FALLBACK
         sm      (BRUSH_ARB_LIGHTMAP_REF), R0
@@ -523,7 +969,6 @@ BrushArbiterPrepareMaterialPresent:
 
 BrushArbiterPrepareLightmap:
         jal     BrushLoadFaceLightmapToPool
-        nop
         lm      R0, (LIGHTMAP_ROM_BANK)
         moves   R0, R0
         bpl     BrushArbiterPrepareLitLightmap
@@ -603,6 +1048,34 @@ BrushArbiterPrepareMaterialsDone:
         lm      R11, (BRUSH_ARB_PREPASS_RETURN)
         ret
         nop
+.ifdef PLAYABLE_MAP_ID
+        ; Relocate the 20B WorldBoundsVertex loop here (2 cache lines, $9F90..$9FA8)
+        ; so its 72B epilogue and BrushMaskRasterize ($AE60..$B060) fall outside CBR
+        ; and stop filling 9-18 single-use cache lines per world-bounds mask call.
+        .align  GSU_CACHE_LINE_BYTES, $01
+WorldBoundsVertexLoopCached:
+        .assert (.loword(WorldBoundsVertexLoopCached) & $0F) = 0, lderror, "WorldBoundsVertexLoopCached drifted off 16-byte cache line"
+        cache
+WorldBoundsVertex:
+        movew   R0, (R9)
+        cmp     R3
+        .byte   $06, <(@MinReady - (* + 1))
+        .assert @MinReady - (* + 0) >= -128 && @MinReady - (* + 0) <= 127, error, "WorldBoundsVertex min branch out of range"
+        nop
+        move    R3, R0
+@MinReady:
+        cmp     R4
+        .byte   $07, <(@MaxReady - (* + 1))
+        .assert @MaxReady - (* + 0) >= -128 && @MaxReady - (* + 0) <= 127, error, "WorldBoundsVertex max branch out of range"
+        nop
+        move    R4, R0
+@MaxReady:
+        with    R9
+        add     #TEXTURE_SHADE_SCREEN_RECORD_BYTES
+        loop
+        nop
+        GSU_ABSOLUTE_GOTO WorldBoundsLoopDone
+.endif
         .res $9FAB - GSU_BRUSH_CODE_OFFSET - (* - DynamicBrushOverlayStart), $01 ; Unreachable; preserve GSU_T4_BRUSH_ROW_OFFSET.
 
 BrushArbiterRenderRows:
@@ -618,6 +1091,63 @@ BrushArbiterRenderRows:
         sm      (LIGHTMAP_BLOCK_FAST), R0
         sm      (GSU_TEXTURE_ENDPOINT_READ_PTR_OFFSET), R0
         sm      (GSU_TEXTURE_ENDPOINT_WORLD_PROOF_OFFSET), R0
+.ifdef BRUSH_ARB_ROW_BOUNDS
+        GSU_ABSOLUTE_GOTO BrushArbiterStartRows
+BrushArbiterFindRowBounds:
+        ; Disjoint rows bypass this entry. On a contested row use the
+        ; actual packed intervals, including spans added after first overlap.
+        lm      R0, (BRUSH_ARB_ROW_STAGE_MODE)
+        moves   R0, R0
+        beq     @WholeRow
+        nop
+        lm      R12, (BRUSH_ARB_STAGE_REMAINING)
+        lm      R10, (BRUSH_ARB_STAGE_CURSOR)
+        inc     R10
+        inc     R10
+        ibt     R1, #127
+        ibt     R3, #0
+        ibt     R6, #127
+        ibt     R7, #GSU_BRUSH_ROW_STAGE_RECORD_BYTES
+        iwt     R13, #@Span
+@Span:
+        movew   R5, (R10)
+        from    R5
+        lob
+        cmp     R1
+        bcs     @First
+        nop
+        move    R1, R0
+@First:
+        from    R5
+        hib
+        and     R6
+        cmp     R3
+        bcc     @Last
+        nop
+        move    R3, R0
+@Last:
+        with    R10
+        add     R7
+        loop
+        nop
+        from    R3
+        to      R12
+        sub     R1
+        inc     R12
+        from    R1
+        add     R1
+        iwt     R10, #GSU_BRUSH_ARBITER_DEPTH_ROW_OFFSET
+        with    R10
+        add     R0
+        GSU_ABSOLUTE_GOTO BrushArbiterClearWidth
+@WholeRow:
+        ; Unstaged fallback has no complete interval list.
+        iwt     R10, #GSU_BRUSH_ARBITER_DEPTH_ROW_OFFSET
+        iwt     R12, #BSP_VIEW_WIDTH
+        GSU_ABSOLUTE_GOTO BrushArbiterClearWidth
+        .res $A031 - GSU_BRUSH_CODE_OFFSET - (* - DynamicBrushOverlayStart), $01
+BrushArbiterStartRows:
+.else
         ; Every edge intersection lies between the projected vertex extrema.
         ; Convert that conservative group bound once and clear only depth
         ; cells that a candidate span can touch.
@@ -670,12 +1200,14 @@ BrushArbiterClearCountStore:
         add     R1
         sm      (BRUSH_ARB_CLEAR_PTR), R10
 
+.endif
         lm      R0, (BRUSH_ARB_GROUP_MIN_Y)
         sm      (BRUSH_ARB_ROW), R0
 BrushArbiterRowLoop:
         ; The row is outermost, so prepare its projection and doubled
         ; presentation coordinates once rather than once per candidate.
         lm      R0, (BRUSH_ARB_ROW)
+BrushArbiterRowLoopR0:
         sm      (CONVEX_RASTER_Y), R0
         iwt     R10, #GSU_TEXTURE_COORD_MAP_OFFSET
         with    R10
@@ -694,14 +1226,20 @@ BrushArbiterRowLoop:
         lm      R0, (TEXTURE_RENDER_MODE)
         dec     R0
 .ifdef PLAYABLE_MAP_ID
-  .if .defined(PLAYABLE_FLAT_BRUSH_MATERIAL) && ((PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID))
+  .if .defined(PLAYABLE_FLAT_BRUSH_MATERIAL) && ((PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID))
         .export FlatBrushRowStageBranchSite, FlatBrushRowStageOrigDisp, FlatBrushRowStageOrigWord
         .export FlatBrushDisjointRowTarget, BrushArbiterLoadStagedCandidate
+        .export FlatBrushStageRowCallTarget, BrushArbiterStageCurrentRow
 FlatBrushRowStageBranchSite:
   .endif
 .endif
         bne     BrushArbiterRowStageFallback
         nop
+.ifdef PLAYABLE_MAP_ID
+  .if .defined(PLAYABLE_FLAT_BRUSH_MATERIAL) && ((PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID))
+FlatBrushStageRowCallTarget = * + 2
+  .endif
+.endif
         jal     BrushArbiterStageCurrentRow
         nop
         sm      (BRUSH_ARB_ROW_STAGE_MODE), R0
@@ -711,7 +1249,7 @@ FlatBrushRowStageBranchSite:
         iwt     R0, #BrushArbiterDrawDisjointSpan
         sm      (BRUSH_ARBITER_DRAW_ROUTINE), R0
 .ifdef PLAYABLE_MAP_ID
-  .if .defined(PLAYABLE_FLAT_BRUSH_MATERIAL) && ((PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID))
+  .if .defined(PLAYABLE_FLAT_BRUSH_MATERIAL) && ((PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID))
 FlatBrushDisjointRowTarget = * + 1
   .endif
 .endif
@@ -719,7 +1257,7 @@ FlatBrushDisjointRowTarget = * + 1
         .res 6, $01 ; Unreachable; preserve BrushArbiterRowStageFallback and T4 row patch extent.
 BrushArbiterRowStageFallback:
 .ifdef PLAYABLE_MAP_ID
-  .if .defined(PLAYABLE_FLAT_BRUSH_MATERIAL) && ((PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID))
+  .if .defined(PLAYABLE_FLAT_BRUSH_MATERIAL) && ((PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID))
 FlatBrushRowStageOrigDisp = BrushArbiterRowStageFallback - (FlatBrushRowStageBranchSite + 2)
 FlatBrushRowStageOrigWord = $0008 | (FlatBrushRowStageOrigDisp << 8)
   .endif
@@ -733,9 +1271,16 @@ BrushArbiterSelectGeneralRow:
         ; Clipped camera-forward Q6 depth is positive. $FFFF is farther than
         ; every valid candidate and therefore seeds the strict nearest test.
 BrushArbiterClearCurrentDepthRow:
+.ifdef BRUSH_ARB_ROW_BOUNDS
+        GSU_ABSOLUTE_GOTO BrushArbiterFindRowBounds
+        .res 4, $01
+BrushArbiterClearWidth:
+        iwt     R0, #$FFFF
+.else
         lm      R10, (BRUSH_ARB_CLEAR_PTR)
         iwt     R0, #$FFFF
         lm      R12, (BRUSH_ARB_CLEAR_COUNT)
+.endif
         move    R1, R12
         with    R1
         and     #1
@@ -769,6 +1314,11 @@ BrushArbiterClearDepthQuads:
         beq     BrushArbiterClearDepthDone
         nop
         iwt     R13, #BrushArbiterClearDepthLoop
+.if .defined(PLAYABLE_MAP_ID) && .defined(BRUSH_SINGLE_BANK_STREAMS) && (BSP_RENDER_SCALE = 2)
+  .if PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID
+        nop                             ; RAM-write-bound quad clear; cache refill is net-negative (-0.35%).
+  .endif
+.endif
 BrushArbiterClearDepthLoop:
         movew   (R10), R0
         inc     R10
@@ -829,6 +1379,28 @@ BrushArbiterCandidateAtOrBeforeLastY:
         bne     BrushArbiterCandidateSpanPresent
         nop
         GSU_ABSOLUTE_GOTO BrushArbiterCandidateAdvanceUnstaged
+.if .defined(PLAYABLE_MAP_ID) && .defined(BRUSH_SINGLE_BANK_STREAMS) && (BSP_RENDER_SCALE = 2)
+  .if (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID)
+T4DepthEmitAnchorStore:
+        from    R1
+        lsr
+        lsr
+        iwt     R10, #(GSU_BRUSH_SPAN_ANCHORS_OFFSET - 4 - ((GSU_BRUSH_ROW_SCRATCH_OFFSET + 1) >> 2))
+        with    R10
+        add     R0
+        movew   (R10), R8
+        inc     R10
+        inc     R10
+        movew   (R10), R13
+        inc     R12
+        beq     @GoPub
+        dec     R12
+        iwt     R11, #T4TextureEndpointDepthProduct
+        GSU_ABSOLUTE_GOTO T4TextureEndpointDepthNext
+@GoPub:
+        GSU_ABSOLUTE_GOTO T4DepthJumpPublishROM
+  .endif
+.endif
         .res $A12C - GSU_BRUSH_CODE_OFFSET - (* - DynamicBrushOverlayStart), $01 ; Unreachable; preserve GSU_T4_BRUSH_MATERIAL_OFFSET.
 BrushArbiterCandidateSpanPresent:
         lm      R10, (BRUSH_ARB_CANDIDATE_CURSOR)
@@ -883,31 +1455,35 @@ BrushArbiterMaterialLightmapChanged:
         sm      (BRUSH_ARB_ACTIVE_LIGHTMAP), R0
         iwt     R1, #BRUSH_ARB_LIGHTMAP_MISSING_BASE
         cmp     R1
-        bcc     BrushArbiterMaterialPooledLightmap
+        bcs     BrushArbiterMaterialMissingLightmap
         nop
-        GSU_ABSOLUTE_GOTO BrushArbiterMaterialMissingLightmap
 BrushArbiterMaterialPooledLightmap:
-
+        .assert (BRUSH_ARB_POOL_BASE & 1) = 0, error, "Brush lightmap pool base must be word aligned"
         add     R0
         iwt     R10, #BRUSH_ARB_POOL_BASE
         with    R10
         add     R0
-        moveb   R0, (R10)
-        move    R6, R0
-        sm      (LIGHTMAP_WIDTH), R0
+        ; Read [width, height] and [min_s, min_t] as two aligned words before
+        ; any RAM stores to eliminate 3 sm->moveb stalls and 2 RAM reads.
+        movew   R0, (R10)
         inc     R10
-        moveb   R0, (R10)
+        inc     R10
+        movew   R2, (R10)
+        inc     R10
+        inc     R10
+        to      R6
+        lob
+        hib
+        sm      (LIGHTMAP_WIDTH), R6
         sm      (LIGHTMAP_HEIGHT), R0
-        inc     R10
-        moveb   R0, (R10)
+        from    R2
+        to      R1
         sex
-        move    R1, R0
-        sm      (LIGHTMAP_MIN_BLOCK_S), R0
-        inc     R10
-        moveb   R0, (R10)
+        sm      (LIGHTMAP_MIN_BLOCK_S), R1
+        from    R2
+        hib
         sex
         sm      (LIGHTMAP_MIN_BLOCK_T), R0
-        inc     R10
         ; Pooled samples already live in FX RAM for the lifetime of this
         ; material group. Publish both the base and adjusted address inline.
         sm      (LIGHTMAP_ROM_ADDRESS), R10
@@ -918,7 +1494,10 @@ BrushArbiterMaterialPooledLightmap:
         sm      (LIGHTMAP_ADJUSTED_ADDRESS), R0
         sub     R0
         sm      (LIGHTMAP_ROM_BANK), R0
-        bra     BrushArbiterMaterialLightmapReady
+BrushArbiterMaterialLightmapReady:
+BrushArbiterMaterialReady:
+        lm      R12, (BRUSH_ARBITER_DRAW_ROUTINE)
+        jmp     R12
         nop
 
 BrushArbiterMaterialMissingLightmap:
@@ -943,11 +1522,7 @@ BrushArbiterMaterialLightmapFallback:
         and     R1
         sm      (BRUSH_CURRENT_PACKED_FACE), R0
         jal     BrushLoadFaceLightmap
-        nop
-BrushArbiterMaterialLightmapReady:
-BrushArbiterMaterialReady:
-        lm      R12, (BRUSH_ARBITER_DRAW_ROUTINE)
-        jmp     R12
+        bra     BrushArbiterMaterialLightmapReady
         nop
 
 BrushArbiterCandidateAdvance:
@@ -975,21 +1550,25 @@ BrushArbiterRowDone:
         beq     BrushArbiterRowsDone
         inc     R0
         sm      (BRUSH_ARB_ROW), R0
-        GSU_ABSOLUTE_GOTO BrushArbiterRowLoop
+        GSU_ABSOLUTE_GOTO BrushArbiterRowLoopR0
 BrushArbiterRowsDone:
         lm      R11, (BRUSH_ARB_PROJECT_RETURN)
         ret
         nop
-.if (.defined(PLAYABLE_E1M1_CULL_STREAMED_ALIAS) && .defined(PLAYABLE_MAP_ID) && (BSP_RENDER_SCALE = 2)) || .defined(PLAYABLE_BRUSH_PROJECTED_X_BOUNDS)
+.if ((.defined(PLAYABLE_E1M1_CULL_STREAMED_ALIAS) || .defined(PLAYABLE_START_CULL_STREAMED_ALIAS)) && .defined(PLAYABLE_MAP_ID) && (BSP_RENDER_SCALE = 2)) || .defined(PLAYABLE_BRUSH_PROJECTED_X_BOUNDS) || (.defined(PLAYABLE_E1M1_X3_WORLD_CLIP) && .defined(PLAYABLE_MAP_ID) && (BSP_RENDER_SCALE = 3))
         ; The alias mask walks one polygon to completion. The projector and
         ; preceding row own the two live cursors and the exclusive screen end.
 BrushArbiterPrepareMaskSpan:
-        sm      (BRUSH_ARB_SPAN_RETURN), R11
-        jal     TextureCacheActiveEdgeShaded
+        ; BrushMaskRow primes TextureCacheActiveEdgeShaded once per polygon.
         lm      R10, (CONVEX_FORWARD_PTR)
+        sm      (BRUSH_ARB_SPAN_RETURN), R11
+.if .defined(PLAYABLE_FLAT_BRUSH_PROJECTIVE_EDGE) && ((BSP_RENDER_SCALE = 2) || .defined(FLAT_BRUSH_X3_CACHED_EDGE))
+        .export FlatBrushMaskForwardTarget
+FlatBrushMaskForwardTarget = * + 1
+.endif
         GSU_ABSOLUTE_GOTO BrushArbiterForwardAdvance
 .endif
-        .res GSU_T4_BRUSH_FORWARD_OFFSET - GSU_BRUSH_CODE_OFFSET - 114 - (* - DynamicBrushOverlayStart), $01
+        .res GSU_T4_BRUSH_FORWARD_OFFSET - GSU_BRUSH_CODE_OFFSET - 112 - (* - DynamicBrushOverlayStart), $01
 
 ; Cold edge-step count loader shared by ForwardStep and ReverseStep.
 ; Returns R4=BRUSH_ARB_CANDIDATE_CURSOR (0=mask) and R12=vertex count; preserves R9/R10.
@@ -1040,16 +1619,14 @@ BrushArbiterForwardStep:
 
 ; General entry ensures TextureCacheActiveEdgeShaded is resident before walking.
 BrushArbiterPrepareCandidateSpan:
-        sm      (BRUSH_ARB_SPAN_RETURN), R11
+        move    R5, R11
         jal     TextureCacheActiveEdgeShaded
-        bra     BrushArbiterPrepareCandidateSpanBody
-        nop
+        move    R11, R5
 
 ; Walk both active polygon edges for the current row. Callers pass
 ; R10=BRUSH_ARB_CANDIDATE_CURSOR with TextureCacheActiveEdgeShaded resident.
 ; Return one with the standard span state filled.
 BrushArbiterPrepareCandidateSpanCached:
-        sm      (BRUSH_ARB_SPAN_RETURN), R11
 BrushArbiterPrepareCandidateSpanBody:
         ; Read all four metadata words before RAM stores to avoid sm->movew stalls.
         movew   R0, (R10)
@@ -1062,12 +1639,18 @@ BrushArbiterPrepareCandidateSpanBody:
         inc     R10
         inc     R10
         movew   R3, (R10)
+        sm      (BRUSH_ARB_SPAN_RETURN), R11
         sm      (TEXTURE_EDGE_WALK_SCREEN_START), R0
         sm      (CONVEX_SCREEN_END_PTR), R1
         sm      (CONVEX_REVERSE_PTR), R3
 
 BrushArbiterWalkPreparedEdges:
         move    R10, R2
+.if .defined(PLAYABLE_FLAT_BRUSH_PROJECTIVE_EDGE) && .defined(PLAYABLE_MAP_ID)
+  .if (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID)
+        .export BrushArbiterForwardAdvance
+  .endif
+.endif
 BrushArbiterForwardAdvance:
         jal     TextureEdgeWalkForward
         bpl     BrushArbiterForwardStep
@@ -1075,8 +1658,8 @@ BrushArbiterForwardAdvance:
         ; Fall straight into the CPU-installed technique-4 mode window at its old anchor.
         .assert * - DynamicBrushOverlayStart = GSU_T4_BRUSH_FORWARD_OFFSET - GSU_BRUSH_CODE_OFFSET, error, "BrushArbiterPrepareCandidateSpan fell out of GSU_T4_BRUSH_FORWARD_OFFSET"
 .if .defined(PLAYABLE_FLAT_BRUSH_PROJECTIVE_EDGE) && .defined(PLAYABLE_MAP_ID)
-  .if (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID)
-        .export BrushArbiterForwardIntersect, BrushArbiterReverseNonNegative
+  .if (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID)
+        .export BrushArbiterForwardIntersect, BrushArbiterReverseNonNegative, BrushArbiterXOrderReady
   .endif
 .endif
 BrushArbiterForwardIntersect:
@@ -1148,25 +1731,25 @@ BrushArbiterReverseAdvance:
         nop
 BrushArbiterReverseStep:
         GSU_ABSOLUTE_GOTO BrushArbiterReverseStepCold
-.if FLY_MASK_BATCH_WORLD_CLAIMS && .defined(PLAYABLE_EMPTY_COMPOSED)
-FlyMaskInFrontRowTail:
+.if OCCLUSION_MASK_BATCH_WORLD_CLAIMS && .defined(PLAYABLE_EMPTY_COMPOSED)
+OcclusionMaskInFrontRowTail:
         moves   R8, R8
         beq     @CeilingDone
         nop
-        lm      R0, (FLY_MASK_CEILING)
+        lm      R0, (OCCLUSION_MASK_CEILING)
         lm      R1, (TEXTURE_BASE_DEPTH)
         cmp     R1
         bcs     @CeilingDone
         nop
-        sm      (FLY_MASK_CEILING), R1
+        sm      (OCCLUSION_MASK_CEILING), R1
 @CeilingDone:
-        sm      (FLY_MASK_REMAINING), R5
+        sm      (OCCLUSION_MASK_REMAINING), R5
         moves   R5, R5
         bne     @RowDone
         nop
-        GSU_ABSOLUTE_GOTO FlyBrushMaskRasterCovered
+        GSU_ABSOLUTE_GOTO BrushMaskRasterCovered
 @RowDone:
-        GSU_ABSOLUTE_GOTO FlyMaskRowDone
+        GSU_ABSOLUTE_GOTO BrushMaskNextRow
 .endif
         .res GSU_T4_BRUSH_REVERSE_OFFSET - GSU_BRUSH_CODE_OFFSET - (* - DynamicBrushOverlayStart)
         .assert * - DynamicBrushOverlayStart = GSU_T4_BRUSH_REVERSE_OFFSET - GSU_BRUSH_CODE_OFFSET, error, "BrushArbiterReverseNonNegative fell out of GSU_T4_BRUSH_REVERSE_OFFSET"
@@ -1227,14 +1810,17 @@ BrushArbiterReverseAttributesReady:
 .assert BrushArbiterReverseAttributesReady - FlatBrushReverseSkipSTSite = 12, error, "X2 Flat reverse S/T skip stride changed"
 .endif
         ; R0 still holds CONVEX_MAX_X from BrushArbiterReverseIntersected.
-        move    R3, R0
-        lm      R1, (CONVEX_MIN_X)
-        from    R3
-        sub     R1
+        ; Keep ordered endpoints directly in R6/R7 so BrushArbiterXOrderReady
+        ; avoids extra register moves before BrushArbiterStageSpanPresent.
+        move    R7, R0
+        lm      R6, (CONVEX_MIN_X)
+BrushArbiterReverseCompareR6R7:
+        sub     R6
         bpl     BrushArbiterXOrderReady
         nop
-        sm      (CONVEX_MIN_X), R3
-        sm      (CONVEX_MAX_X), R1
+BrushArbiterReverseSwap:
+        sm      (CONVEX_MIN_X), R7
+        sm      (CONVEX_MAX_X), R6
 .ifdef PLAYABLE_FLAT_BRUSH_PROJECTIVE_EDGE
         .export FlatBrushSwapSkipSTSite
 FlatBrushSwapSkipSTSite:
@@ -1255,16 +1841,12 @@ FlatBrushSwapSkipSTSite:
         lm      R0, (TEXTURE_RIGHT_SHADE)
         sm      (TEXTURE_LEFT_SHADE), R0
         sm      (TEXTURE_RIGHT_SHADE), R2
-        move    R0, R1
-        move    R1, R3
-        move    R3, R0
+        move    R0, R6
+        move    R6, R7
+        move    R7, R0
 BrushArbiterXOrderReady:
-        ; Return ordered subpixel X endpoints in R6/R7 so BrushArbiterStageSpanPresent
-        ; avoids reloading CONVEX_MIN_X/CONVEX_MAX_X from RAM.
-        move    R6, R1
-        move    R7, R3
         ibt     R0, #59
-        add     R1
+        add     R6
         bpl     BrushArbiterFirstPos
         add     R0
         sub     R0
@@ -1273,7 +1855,7 @@ BrushArbiterFirstPos:
         hib
 BrushArbiterFirstReady:
         ibt     R0, #60
-        from    R3
+        from    R7
         sub     R0
         bmi     BrushArbiterNoSpan
         add     R0
@@ -1320,7 +1902,7 @@ BrushArbiterReverseStepCold:
         .res 153 - (* - BrushArbiterReverseAttributesReady), $01 ; Unreachable; retain the next source entry.
 
 .if .defined(PLAYABLE_FLAT_BRUSH_PROJECTIVE_EDGE) && .defined(PLAYABLE_MAP_ID)
-  .if (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID)
+  .if (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID)
         .pushseg
     .if BSP_RENDER_SCALE = 3
         .segment "GSU_PAIRED_WORLD_ROM_CODE"
@@ -1329,17 +1911,70 @@ BrushArbiterReverseStepCold:
     .endif
         .export FlatBrushForwardIntersectPatch, FlatBrushForwardIntersectPatchEnd
         .export FlatBrushReverseIntersectPatch, FlatBrushReverseIntersectPatchEnd
+    .if (BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_E1M1_X3_WORLD_CLIP)
+        .export FlatBrushForwardIntersectCachedPatch, FlatBrushForwardIntersectCachedPatchEnd
+        .export FlatBrushEdgeSpanWalkPatch, FlatBrushEdgeSpanWalkPatchEnd
+        .export FlatBrushForwardAdvanceGoto
+FLAT_BRUSH_REV_INTERSECT_ADDR = TextureIntersectActiveEdgeShaded + (FlatBrushReverseIntersectCached - FlatBrushProjectiveEdge)
+FLAT_BRUSH_REV_ADV_ADDR = TextureDivideQ12EdgeCachedWindow + (FlatBrushReverseAdvancePatch - FlatBrushEdgeSpanWalkPatch)
+FlatBrushForwardAdvanceGoto:
+        GSU_ABSOLUTE_GOTO TextureDivideQ12EdgeCachedWindow
+FlatBrushForwardIntersectPatch:
+        GSU_ABSOLUTE_GOTO TextureShadeIntersectModeDispatch
+FlatBrushForwardIntersectPatchEnd:
+.assert (FlatBrushForwardIntersectPatchEnd - FlatBrushForwardIntersectPatch) <= GSU_T4_BRUSH_FORWARD_CAPACITY, error, "FlatBrushForwardIntersectPatch exceeds T4 forward slot"
+FlatBrushReverseIntersectPatch:
+        GSU_ABSOLUTE_GOTO FLAT_BRUSH_REV_INTERSECT_ADDR
+FlatBrushReverseIntersectPatchEnd:
+.assert (FlatBrushReverseIntersectPatchEnd - FlatBrushReverseIntersectPatch) <= GSU_T4_BRUSH_REVERSE_CAPACITY, error, "FlatBrushReverseIntersectPatch exceeds T4 reverse slot"
+; Copied into TextureShadeIntersectModeDispatch ($70DE98, 15B dead slot in Flat mode).
+FlatBrushForwardIntersectCachedPatch:
+        link    #3
+@FwdEdgeBra:
+        .byte   $05, <((TextureIntersectActiveEdgeShaded - TextureShadeIntersectModeDispatch) - (@FwdEdgeBra - FlatBrushForwardIntersectCachedPatch) - 2)
+        nop
+.assert ((TextureIntersectActiveEdgeShaded - TextureShadeIntersectModeDispatch) - (@FwdEdgeBra - FlatBrushForwardIntersectCachedPatch) - 2) >= -128 && ((TextureIntersectActiveEdgeShaded - TextureShadeIntersectModeDispatch) - (@FwdEdgeBra - FlatBrushForwardIntersectCachedPatch) - 2) <= 127, error, "FlatBrushForwardIntersectCachedPatch edge branch out of range"
+        sm      (CONVEX_MIN_X), R0
+        sm      (TEXTURE_LEFT_SHADE), R12
+        GSU_ABSOLUTE_GOTO FLAT_BRUSH_REV_ADV_ADDR
+FlatBrushForwardIntersectCachedPatchEnd:
+.assert (FlatBrushForwardIntersectCachedPatchEnd - FlatBrushForwardIntersectCachedPatch) <= (TextureShadeIntersectScaleFactor - TextureShadeIntersectModeDispatch), error, "FlatBrushForwardIntersectCachedPatch exceeds mode-dispatch slot"
+; Copied into TextureDivideQ12EdgeCachedWindow ($70DF8C, 41B dead slot in Flat mode).
+FlatBrushEdgeSpanWalkPatch:
+FlatBrushForwardAdvancePatch:
+        link    #3
+@FwdWalkBra:
+        .byte   $05, <((TextureEdgeWalkForward - TextureDivideQ12EdgeCachedWindow) - (@FwdWalkBra - FlatBrushEdgeSpanWalkPatch) - 2)
+        nop
+.assert ((TextureEdgeWalkForward - TextureDivideQ12EdgeCachedWindow) - (@FwdWalkBra - FlatBrushEdgeSpanWalkPatch) - 2) >= -128 && ((TextureEdgeWalkForward - TextureDivideQ12EdgeCachedWindow) - (@FwdWalkBra - FlatBrushEdgeSpanWalkPatch) - 2) <= 127, error, "FlatBrushForwardAdvancePatch walk branch out of range"
+        bpl     @FwdStep
+        nop
+        GSU_ABSOLUTE_GOTO TextureShadeIntersectModeDispatch
+@FwdStep:
+        GSU_ABSOLUTE_GOTO BrushArbiterForwardStep
+FlatBrushReverseAdvancePatch:
+        lm      R10, (CONVEX_REVERSE_PTR)
+        lm      R0, (TEXTURE_EDGE_WALK_SCREEN_START)
+        link    #3
+@RevWalkBra:
+        .byte   $05, <((TextureEdgeWalkReverse - TextureDivideQ12EdgeCachedWindow) - (@RevWalkBra - FlatBrushEdgeSpanWalkPatch) - 2)
+        nop
+.assert ((TextureEdgeWalkReverse - TextureDivideQ12EdgeCachedWindow) - (@RevWalkBra - FlatBrushEdgeSpanWalkPatch) - 2) >= -128 && ((TextureEdgeWalkReverse - TextureDivideQ12EdgeCachedWindow) - (@RevWalkBra - FlatBrushEdgeSpanWalkPatch) - 2) <= 127, error, "FlatBrushReverseAdvancePatch walk branch out of range"
+        bpl     @RevStep
+        nop
+        GSU_ABSOLUTE_GOTO FLAT_BRUSH_REV_INTERSECT_ADDR
+@RevStep:
+        GSU_ABSOLUTE_GOTO BrushArbiterReverseStepCold
+FlatBrushEdgeSpanWalkPatchEnd:
+.assert (FlatBrushEdgeSpanWalkPatchEnd - FlatBrushEdgeSpanWalkPatch) <= (TexturePerspectiveFactorQ12 - TextureDivideQ12EdgeCachedWindow), error, "FlatBrushEdgeSpanWalkPatch exceeds divide-cache slot"
+    .else
 FLAT_BRUSH_FWD_STRIDE = BrushArbiterForwardAttributesReady - BrushArbiterForwardIntersect
 FLAT_BRUSH_REV_STRIDE = BrushArbiterReverseAttributesReady - BrushArbiterReverseNonNegative
 FlatBrushForwardIntersectPatch:
         jal     TextureIntersectActiveEdgeShaded
         sm      (CONVEX_MIN_X), R0
-    .if .defined(PLAYABLE_E1M1_X3_WORLD_CLIP) && (BSP_RENDER_SCALE = 3)
-        sm      (TEXTURE_LEFT_SHADE), R12
-    .else
         lm      R2, (TEXTURE_EDGE_SHADE)
         sm      (TEXTURE_LEFT_SHADE), R2
-    .endif
 @FwdBra:
         .byte   $05, <(FLAT_BRUSH_FWD_STRIDE - (@FwdBra - FlatBrushForwardIntersectPatch + 2))
         nop
@@ -1350,12 +1985,8 @@ FlatBrushForwardIntersectPatchEnd:
 FlatBrushReverseIntersectPatch:
         jal     TextureIntersectActiveEdgeShaded
         sm      (CONVEX_MAX_X), R0
-    .if .defined(PLAYABLE_E1M1_X3_WORLD_CLIP) && (BSP_RENDER_SCALE = 3)
-        sm      (TEXTURE_RIGHT_SHADE), R12
-    .else
         lm      R2, (TEXTURE_EDGE_SHADE)
         sm      (TEXTURE_RIGHT_SHADE), R2
-    .endif
 @RevBra:
         .byte   $05, <(FLAT_BRUSH_REV_STRIDE - (@RevBra - FlatBrushReverseIntersectPatch + 2))
         nop
@@ -1363,6 +1994,7 @@ FlatBrushReverseIntersectPatchEnd:
 .assert (FlatBrushReverseIntersectPatchEnd - FlatBrushReverseIntersectPatch) <= GSU_T4_BRUSH_REVERSE_CAPACITY, error, "FlatBrushReverseIntersectPatch exceeds T4 reverse slot"
 .assert (FLAT_BRUSH_REV_STRIDE - (FlatBrushReverseIntersectPatchEnd - FlatBrushReverseIntersectPatch - 1)) >= 0, error, "FlatBrushReverseIntersectPatch branch underflow"
 .assert (FLAT_BRUSH_REV_STRIDE - (FlatBrushReverseIntersectPatchEnd - FlatBrushReverseIntersectPatch - 1)) <= 127, error, "FlatBrushReverseIntersectPatch branch overflow"
+    .endif
         .popseg
   .endif
 .endif

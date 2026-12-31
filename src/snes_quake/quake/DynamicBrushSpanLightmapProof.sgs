@@ -9,7 +9,7 @@
 ; the row's two edge coordinates, even though integer perspective factors need
 ; not be monotone between adjacent screen samples. Proving both row edges are
 ; strict bilinear interiors is therefore conservative and exact for every
-; possible fly-camera block anchor. When depth does not decrease across the
+; possible camera block anchor. When depth does not decrease across the
 ; row, the implemented perspective factor is monotone, so the already-sampled
 ; first/final visible coordinates provide a tighter equally exact interval.
 ; Select that proof up front; decreasing-depth rows use conservative edges.
@@ -19,6 +19,130 @@
 .segment "GSU_AUX_CODE"
 
 BrushArbiterSpanPrepareLightmap:
+.if .defined(PLAYABLE_MAP_ID) && .defined(BRUSH_SINGLE_BANK_STREAMS) && (BSP_RENDER_SCALE = 2)
+  .if (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID)
+BRUSH_PREP_REPLACED_E1M2 = 1
+  .endif
+.endif
+.ifdef BRUSH_PREP_REPLACED_E1M2
+; BrushSpanInitAndProofROM replaces BrushArbiterSpanPrepareLightmap on E1M2 X2.
+; Reuse its 170B GSU_AUX_CODE slot for mixed-span entry and short-block helpers.
+BrushMixedPrepareAndBuild:
+        lm      R0, (TEXTURE_SPAN_X)
+        sm      (BRUSH_MIXED_ORIG_X), R0
+        lm      R1, (BRUSH_ANCHOR_ORIG_X)
+        sub     R1
+        lsr
+        iwt     R10, #GSU_BRUSH_SPAN_ANCHORS_OFFSET
+        with    R10
+        add     R0
+        sm      (TEXTURE_COORD_PTR), R10
+        iwt     R10, #GSU_BRUSH_SPAN_COORDS_OFFSET
+        lm      R0, (TEXTURE_SPAN_S)
+        movew   (R10), R0
+        inc     R10
+        inc     R10
+        lm      R0, (TEXTURE_SPAN_T)
+        movew   (R10), R0
+        inc     R10
+        inc     R10
+        sm      (BRUSH_MIXED_WRITE_PTR), R10
+        GSU_ABSOLUTE_GOTO BrushMixedBuildAllBlocksCached
+BrushMixedShortBlockCold:
+        lm      R1, (TEXTURE_SPAN_S)
+        ibt     R8, #1
+        from    R5
+        sub     R1
+        bpl     @SPos
+        nop
+        ibt     R8, #$FF
+        not
+        inc     R0
+@SPos:
+        lm      R1, (TEXTURE_SPAN_DEN)
+        jal     TextureDivideBlockUnsigned
+        move    R7, R2
+        move    R9, R3
+        lm      R0, (BRUSH_ARBITER_BLOCK_END_T)
+        lm      R1, (TEXTURE_SPAN_T)
+        move    R10, R8
+        ibt     R8, #1
+        sub     R1
+        bpl     @TPos
+        nop
+        ibt     R8, #$FF
+        not
+        inc     R0
+@TPos:
+        lm      R1, (TEXTURE_SPAN_DEN)
+        jal     TextureDivideBlockUnsigned
+        move    R11, R8
+        move    R8, R2
+        move    R13, R3
+        move    R4, R10
+        move    R3, R1
+        GSU_ABSOLUTE_GOTO BrushMixedShortFracCold
+BrushMixedShortFracDone:
+        lm      R10, (BRUSH_MIXED_WRITE_PTR)
+        lm      R5, (TEXTURE_SPAN_S)
+        lm      R6, (TEXTURE_SPAN_T)
+        GSU_ABSOLUTE_GOTO BrushMixedCoordLoopEntry
+; Final-pixel anchor slot adjustment (falls straight into T4DepthEmitAnchorCold).
+T4DepthFinalAnchor:
+        ibt     R12, #$FF
+        from    R1
+        sub     #4
+        ibt     R4, #$F0
+        and     R4
+        ibt     R4, #$11
+        to      R1
+        add     R4
+; Cold bank-$70 anchor emitter called from T4TextureEndpointDepthBatch on
+; k = 0, 8, 16, ... (and final x via T4DepthFinalAnchor) without flushing CBR = $70:B2A0.
+; Preserves R1, R3, R5, R6 (8*R3), R7, R11, R12.
+T4DepthEmitAnchorCold:
+        lm      R8, (TEXTURE_BASE_S)
+        lm      R9, (TEXTURE_DELTA_S)
+        moves   R6, R6
+        bmi     T4DepthEmitAnchorUnity
+        nop
+        link    #3
+        bra     T4DepthEmitAnchorMul12
+        from    R9
+        to      R8
+        add     R8
+        lm      R2, (TEXTURE_BASE_T)
+        lm      R9, (TEXTURE_DELTA_T)
+        link    #3
+        bra     T4DepthEmitAnchorMul12
+        from    R9
+        to      R13
+        add     R2
+T4DepthEmitAnchorGoStore:
+        GSU_ABSOLUTE_GOTO T4DepthEmitAnchorStore
+T4DepthEmitAnchorMul12:
+        lmult
+        rol
+        bpl     @MulDone
+        nop
+        with    R4
+        add     R4
+        beq     @MulDone
+        nop
+        inc     R0
+@MulDone:
+        ret
+T4DepthEmitAnchorUnity:
+        with    R8
+        add     R9
+        lm      R2, (TEXTURE_BASE_T)
+        lm      R9, (TEXTURE_DELTA_T)
+        from    R2
+        to      R13
+        add     R9
+        bra     T4DepthEmitAnchorGoStore
+        nop
+.else
         ; Retain the final exact pixel-center as the final coordinate block's
         ; anchor and, for monotone-depth rows, as the tight proof endpoint.
         lm      R0, (TEXTURE_SPAN_END_X)
@@ -56,53 +180,38 @@ BrushArbiterSpanLightmapCoordinatesReady:
         ; dimension-1. Unsigned comparisons reject both negative and high
         ; coordinates without separate clamps. R2/R5 are the selected S pair;
         ; R3/R6 are the selected T pair.
-        move    R0, R2
-        hib
-        sex
         lm      R1, (LIGHTMAP_MIN_BLOCK_S)
-        sub     R1
-        lm      R1, (LIGHTMAP_WIDTH)
-        dec     R1
-        cmp     R1
-        bcc     BrushArbiterSpanProofFirstSInterior
-        nop
-        GSU_ABSOLUTE_GOTO BrushArbiterSpanLightmapProofFailed
-BrushArbiterSpanProofFirstSInterior:
-        move    R0, R5
+        lm      R4, (LIGHTMAP_WIDTH)
+        dec     R4
+        from    R2
         hib
         sex
-        lm      R1, (LIGHTMAP_MIN_BLOCK_S)
         sub     R1
-        lm      R1, (LIGHTMAP_WIDTH)
-        dec     R1
-        cmp     R1
-        bcc     BrushArbiterSpanProofSecondSInterior
-        nop
-        GSU_ABSOLUTE_GOTO BrushArbiterSpanLightmapProofFailed
-BrushArbiterSpanProofSecondSInterior:
-        move    R0, R3
+        cmp     R4
+        bcs     BrushArbiterSpanLightmapProofFailed
+        from    R5
         hib
         sex
+        sub     R1
+        cmp     R4
+        bcs     BrushArbiterSpanLightmapProofFailed
+        nop
         lm      R1, (LIGHTMAP_MIN_BLOCK_T)
-        sub     R1
-        lm      R1, (LIGHTMAP_HEIGHT)
-        dec     R1
-        cmp     R1
-        bcc     BrushArbiterSpanProofFirstTInterior
-        nop
-        GSU_ABSOLUTE_GOTO BrushArbiterSpanLightmapProofFailed
-BrushArbiterSpanProofFirstTInterior:
-        move    R0, R6
+        lm      R4, (LIGHTMAP_HEIGHT)
+        dec     R4
+        from    R3
         hib
         sex
-        lm      R1, (LIGHTMAP_MIN_BLOCK_T)
         sub     R1
-        lm      R1, (LIGHTMAP_HEIGHT)
-        dec     R1
-        cmp     R1
+        cmp     R4
+        bcs     BrushArbiterSpanLightmapProofFailed
+        from    R6
+        hib
+        sex
+        sub     R1
+        cmp     R4
         bcc     BrushArbiterSpanLightmapProofReady
         nop
-        GSU_ABSOLUTE_GOTO BrushArbiterSpanLightmapProofFailed
 
 BrushArbiterSpanLightmapProofFailed:
         ; A decreasing-depth factor can backtrack after integer division, so a
@@ -125,6 +234,7 @@ BrushArbiterSpanLightmapProofReady:
         iwt     R0, #$8000
         sm      (LIGHTMAP_BLOCK_FAST), R0
         GSU_ABSOLUTE_GOTO BrushArbiterSpanBlockSetup
+.endif
 
 ; Exact fallback for a decreasing-depth span whose conservative row-edge proof
 ; failed. The caller has the current exact block start in TEXTURE_SPAN_S/T and
@@ -132,55 +242,38 @@ BrushArbiterSpanLightmapProofReady:
 ; the signed quotient/remainder DDA is monotone between them and the whole block
 ; can use LightmapSampleInteriorDirect. R10 is the continuation; preserve R5/R6.
 BrushArbiterSpanPrepareBlockLightmap:
-        move    R0, #0
+        sub     R0
         sm      (LIGHTMAP_BLOCK_FAST), R0
-        lm      R2, (TEXTURE_SPAN_S)
-        lm      R3, (TEXTURE_SPAN_T)
-
-        move    R0, R2
-        hib
-        sex
         lm      R1, (LIGHTMAP_MIN_BLOCK_S)
-        sub     R1
-        lm      R1, (LIGHTMAP_WIDTH)
-        dec     R1
-        cmp     R1
-        bcc     BrushArbiterSpanBlockProofStartSInterior
-        nop
-        GSU_ABSOLUTE_GOTO BrushArbiterSpanBlockProofReturn
-BrushArbiterSpanBlockProofStartSInterior:
-        move    R0, R5
+        lm      R4, (LIGHTMAP_WIDTH)
+        dec     R4
+        lm      R0, (TEXTURE_SPAN_S)
         hib
         sex
-        lm      R1, (LIGHTMAP_MIN_BLOCK_S)
         sub     R1
-        lm      R1, (LIGHTMAP_WIDTH)
-        dec     R1
-        cmp     R1
-        bcc     BrushArbiterSpanBlockProofEndSInterior
-        nop
-        GSU_ABSOLUTE_GOTO BrushArbiterSpanBlockProofReturn
-BrushArbiterSpanBlockProofEndSInterior:
-        move    R0, R3
+        cmp     R4
+        bcs     BrushArbiterSpanBlockProofReturn
+        from    R5
         hib
         sex
+        sub     R1
+        cmp     R4
+        bcs     BrushArbiterSpanBlockProofReturn
+        nop
         lm      R1, (LIGHTMAP_MIN_BLOCK_T)
-        sub     R1
-        lm      R1, (LIGHTMAP_HEIGHT)
-        dec     R1
-        cmp     R1
-        bcc     BrushArbiterSpanBlockProofStartTInterior
-        nop
-        GSU_ABSOLUTE_GOTO BrushArbiterSpanBlockProofReturn
-BrushArbiterSpanBlockProofStartTInterior:
-        move    R0, R6
+        lm      R4, (LIGHTMAP_HEIGHT)
+        dec     R4
+        lm      R0, (TEXTURE_SPAN_T)
         hib
         sex
-        lm      R1, (LIGHTMAP_MIN_BLOCK_T)
         sub     R1
-        lm      R1, (LIGHTMAP_HEIGHT)
-        dec     R1
-        cmp     R1
+        cmp     R4
+        bcs     BrushArbiterSpanBlockProofReturn
+        from    R6
+        hib
+        sex
+        sub     R1
+        cmp     R4
         bcs     BrushArbiterSpanBlockProofReturn
         nop
         iwt     R0, #$8000
@@ -188,3 +281,5 @@ BrushArbiterSpanBlockProofStartTInterior:
 BrushArbiterSpanBlockProofReturn:
         jmp     R10
         nop
+.assert * - BrushArbiterSpanPrepareLightmap <= 269, error, "Brush proof section exceeds 269B"
+        .res    269 - (* - BrushArbiterSpanPrepareLightmap), $01

@@ -1,6 +1,8 @@
-"""Exercise stock knight callbacks and pack the authored map roster."""
+"""Exercise stock knight callbacks and pack the authored castle rosters."""
 
 from struct import pack
+
+from snes_tooling.quake import quakec_patrol
 
 from snes_tooling.quake.quakec_grunt import (
     ACTOR_FIELDS, DOG_GLOBAL_WORDS, GRUNT_SLOT, GruntReference, Q3_FIELDS,
@@ -12,24 +14,37 @@ KNIGHT_MODEL = "progs/knight.mdl"
 KNIGHT_SOUNDS = tuple(f"knight/{name}.wav" for name in (
     "kdeath", "khurt", "ksight", "sword1", "sword2", "idle",
 ))
+KNIGHT_IDLE_TRACK = 47
 KNIGHT_GLOBAL_WORDS = {key: value for key, value in DOG_GLOBAL_WORDS.items() if key != 9312}
 KNIGHT_OPERANDS = {(287, 1): 80 * 8, (423, 1): 60 * 8, (452, 1): 60 * 8, (400, 0): 30 * 8}
 
 
-def spawn_knights(spawn, entities, first_slot):
-    roster = [(number, entity) for number, entity in enumerate(entities, 1)
-              if entity["classname"] == "monster_knight"]
+def spawn_roster(spawn, entities, first_slot, *, castle):
+    # Contiguous class ranges select the correct pose table in the renderer.
+    classes = ("monster_knight",)
+    if castle:
+        classes += ("monster_army", "monster_ogre", "monster_demon1", "monster_wizard")
+        spawn.path_corners = quakec_patrol.spawn_corners(spawn, quakec_patrol.castle_routes(entities))
+    roster = [(number, entity) for kind in classes for number, entity in enumerate(entities, 1)
+              if entity["classname"] == kind]
     spawn.drop_slot = first_slot + len(roster)
     spawn.add(spawn.drop_slot, {})
-    return [spawn.spawn_grunt(slot, number, entity)
-            for slot, (number, entity) in enumerate(roster, first_slot)]
+    actors = []
+    for slot, (number, entity) in enumerate(roster, first_slot):
+        actor = spawn.spawn_grunt(slot, number, entity)
+        if castle:
+            actor["targetname"] = entity.get("targetname")
+            if corner := spawn.get(slot, "movetarget"):
+                actor["patrolToken"] = quakec_patrol.corner_token(corner)
+        actors.append(actor)
+    return actors
 
 
-def pack_knight_roster(spawn, knights, hull_origin, fields, conversion, stride):
+def pack_roster(spawn, actors, hull_origin, fields, conversion, stride):
     """Encode the shared sparse actor initializer without carrying a second VM."""
     rows = []
-    for knight in knights:
-        slot = knight["slot"]
+    for actor in actors:
+        slot = actor["slot"]
         values = {}
         for name in dict.fromkeys((*fields, *ACTOR_FIELDS)):
             kind, offset = spawn.program.fields[name]
@@ -45,6 +60,8 @@ def pack_knight_roster(spawn, knights, hull_origin, fields, conversion, stride):
                     value = int(spawn.get(slot, name))
                 elif name == "pausetime" and spawn.get(slot, name) >= 1e6:
                     value = 0x7fff
+                elif name in ("movetarget", "goalentity") and raw >= quakec_patrol.ORACLE_FIRST:
+                    value = quakec_patrol.corner_token(raw)
                 else:
                     value = conversion(2 if kind == 3 else kind, raw, spawn)
                 if value:
@@ -52,11 +69,11 @@ def pack_knight_roster(spawn, knights, hull_origin, fields, conversion, stride):
         rows.append(values)
     offsets = sorted({at for row in rows for at in row})
     if offsets and offsets[-1] >= stride:
-        raise ValueError("knight fields exceed the shared edict stride")
+        raise ValueError("actor fields exceed the shared edict stride")
     initial = b"".join(
-        pack(f"<{1 + len(offsets)}H", knight["authoredSpawnflags"] & 0x700,
+        pack(f"<{1 + len(offsets)}H", actor["authoredSpawnflags"] & 0x700,
              *(row.get(at, 0) for at in offsets))
-        for knight, row in zip(knights, rows, strict=True)
+        for actor, row in zip(actors, rows, strict=True)
     )
     return initial, pack(f"<{len(offsets)}H", *offsets)
 

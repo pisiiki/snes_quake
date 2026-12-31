@@ -1,9 +1,14 @@
 ; Keep the first 64 exact walk-distance rows for active monster and gib
 ; traces. The rest can hold both results overlays until the next map.
-.if .defined(PLAYABLE_LARGE_DISTANCE_CACHE) || .defined(QC_TERMINAL_EPISODE_EXIT)
-.ifdef QC_TERMINAL_EPISODE_EXIT
+.if .defined(PLAYABLE_LARGE_DISTANCE_CACHE) || .defined(QC_INTERMISSION_SINGLE_CACHE)
+.ifdef QC_INTERMISSION_SINGLE_CACHE
 ; Cache one panel format at a time. Both formats fit the same checked extent.
 INTER_CACHE_BYTES = $1900
+.ifdef SPRITE_RESULTS_SLOTS
+INTER_CACHE = SpriteStreamWramData
+.assert intermission_digits - INTER_CACHE >= INTER_CACHE_BYTES, error, "Panel overlaps its formatting words"
+INTER_CACHE_BANK = $7f
+.else
 .pushseg
 .if .defined(PLAYABLE_MAP_ID) && .defined(PLAYABLE_WEAPON_OBJ)
 ; Hardware sprites leave room after the relocated frame staging slots.
@@ -18,6 +23,7 @@ IntermissionResultCache: .res INTER_CACHE_BYTES
 .assert ^IntermissionResultCache = INTER_CACHE_BANK && ^(IntermissionResultCache + INTER_CACHE_BYTES - 1) = INTER_CACHE_BANK, lderror, "Intermission cache must stay within its WRAM bank"
 .popseg
 INTER_CACHE = IntermissionResultCache
+.endif
 .else
 INTER_CACHE = $7F0000 + w_distance_cache
 INTER_CACHE_HALF = WALK_DISTANCE_CACHE_BYTES/2
@@ -37,6 +43,16 @@ INTERMISSION_SEEK = 0                  ; Standalone source size probe.
 .pushseg
 .segment "BSP_CPU_WALK_RUN"
 IntermissionPrepare:
+.ifdef SPRITE_RESULTS_SLOTS
+        ; The foreground owns WRAM here. Retire all sprite tags before the
+        ; first panel write and restart the variable-size ring in the free tail.
+        lda     #SPRITE_RESULTS_BYTES
+        sta     f:SpriteStreamWramWriteOff
+        lda     #0
+        sta     f:SpriteStreamWramNext
+        sta     f:SpriteStreamWramCount
+        sta     f:SpriteStreamWramPrior
+.endif
         ldy     #0
         lda     f:intermission_seconds
         ldx     #0
@@ -74,13 +90,17 @@ IntermissionPrepare:
         jsr     IntermissionThree
         lda     f:intermission_monsters
         jsr     IntermissionThree
-.ifdef QC_TERMINAL_EPISODE_EXIT
+.ifndef QC_INTERMISSION_SINGLE_CACHE
+        lda     #(INTER_THINKER_CACHE/2)-8
+        sta     f:intermission_walk_cache_mask
+.endif
+.ifdef PANEL_CHR_SEEK
+        jmp     PanelPrepare
+.elseif .defined(QC_INTERMISSION_SINGLE_CACHE)
         lda     f:active_render_scale
         jsr     IntermissionFormatScale
 .else
         stz     a:.loword(intermission_stream_base)
-        lda     #(INTER_THINKER_CACHE/2)-8
-        sta     f:intermission_walk_cache_mask
         lda     #INTER_THINKER_CACHE
         sta     a:.loword(intermission_cache_end)
         jsr     IntermissionFormat
@@ -92,7 +112,7 @@ IntermissionPrepare:
 .endif
         rtl
 
-.ifdef QC_TERMINAL_EPISODE_EXIT
+.if .defined(QC_INTERMISSION_SINGLE_CACHE) .and !.defined(PANEL_CHR_SEEK)
 ; A holds the scale of the frame producer requesting the panel.
 IntermissionFormatScale:
         sta     a:.loword(intermission_cached_scale)
@@ -151,7 +171,21 @@ IntermissionThree:
         iny
         rts
 
+.ifdef PANEL_CHR_SEEK
+.include "quake/IntermissionPanel.i"
+.else
 IntermissionFormat:
+.ifdef PLAYABLE_MAP_ID
+        ; A queued weapon upload can seek the same MSU data port in VBlank.
+        ; Hold its normal foreground lock through the last paired byte.
+        RW      a8
+        lda     f:playable_archive_busy
+        beq     :+
+        jmp     IntermissionBad
+:       inc
+        sta     f:playable_archive_busy
+        RW      a16
+.endif
         lda     a:.loword(intermission_stream_base)
         jsr     IntermissionCachePacket
         lda     a:.loword(intermission_stream_base)
@@ -176,6 +210,12 @@ IntermissionFormat:
         ldx     a:.loword(intermission_cache_end)
         lda     #$ffff
         sta     f:INTER_CACHE,x
+.ifdef PLAYABLE_MAP_ID
+        RW      a8
+        lda     #0
+        sta     f:playable_archive_busy
+        RW      a16
+.endif
         rts
 
 IntermissionCachePacket:
@@ -256,7 +296,7 @@ IntermissionBad:
 ; immutable GSU world and both distance caches used during gameplay are separate.
 IntermissionStage:
         RW_assume a16i16
-.ifdef QC_TERMINAL_EPISODE_EXIT
+.ifdef QC_INTERMISSION_SINGLE_CACHE
         cmp     f:intermission_cached_scale
         beq     @FormatReady
         ; After a menu scale change the producer has completed its GSU work.
@@ -273,7 +313,7 @@ IntermissionStage:
         pea     INTER_CACHE_BANK * $0101
         plb
         plb
-.ifdef QC_TERMINAL_EPISODE_EXIT
+.ifdef QC_INTERMISSION_SINGLE_CACHE
         ldy     #0
 .else
         ldy     #INTER_THINKER_CACHE
@@ -346,5 +386,6 @@ IntermissionSeekLong:
         plb
         rtl
 .popseg
+.endif
 .popseg
 .endif

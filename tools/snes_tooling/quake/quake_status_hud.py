@@ -83,28 +83,53 @@ class StatusHud:
         words += tuple(tile - 0x100 for tile in words)
         return pack(f"<{len(words)}H", *words)
 
+    def _atlas_row_bytes(self, tile_id):
+        index = 0
+        for base, count in self.atlas_runs:
+            first = base // 64
+            if first <= tile_id < first + count:
+                off = (index + tile_id - first) * 64
+                if off + 192 > len(self.graphics):
+                    raise ValueError("HUD icon row escapes packed atlas")
+                return self.graphics[off:off + 192]
+            index += count
+        raise ValueError(f"HUD tile {tile_id:#x} outside atlas runs")
+
+    @property
+    def default_ammo_icon(self):
+        return b"".join(self._atlas_row_bytes(self.map_words[32 * i + 20]) for i in range(3))
+
+    @property
+    def default_face_icon(self):
+        face = self.variants[21]
+        return b"".join(self._atlas_row_bytes(face[3 * i]) for i in range(3))
+
     @property
     def glyphs(self):
         words = tuple(tile for glyph in self.variants for tile in glyph) + self.armor_digits
         tiles = pack(f"<{len(words)}H", *(tile | self.priority for tile in words))
-        return tiles + self.quad_face + self.nail_icon + self.pain_faces + self.obj_glyphs + self.obj_graphics
+        return (tiles + self.quad_face + self.nail_icon + self.pain_faces
+                + self.default_ammo_icon + self.default_face_icon
+                + self.obj_glyphs + self.obj_graphics)
 
     @property
     def payload(self):
         return self.graphics + self.maps + self.glyphs
 
-    def assembly(self, cpu_address, maps, glyphs):
+    def assembly(self, cpu_address, maps, glyphs, *, graphics_msu_seek=None):
         second = min(self.tile_count, self.atlas_runs[0][1]) * 64
         middle = min(max(self.tile_count - self.atlas_runs[0][1], 0), self.atlas_runs[1][1]) * 64
         entries = len(self.map_words) * 2
         quad = glyphs + len(self.variants) * 18 + len(self.armor_digits) * 2
         nails = quad + len(self.quad_face)
+        default_ammo = nails + len(self.nail_icon) + len(self.pain_faces)
+        default_face = default_ammo + len(self.default_ammo_icon)
         face = self.variants[21]
         rows = "".join(f"HUD_FACE_ROW_{i} = ${face[3*i]*64:04X}\n" for i in range(3))
         rows += "".join(f"HUD_AMMO_ROW_{i} = ${self.map_words[32*i+20]*64:04X}\n" for i in range(3))
         obj = ""
         if self.obj_graphics:
-            obj_glyphs = nails + len(self.nail_icon) + len(self.pain_faces)
+            obj_glyphs = default_face + len(self.default_face_icon)
             obj_tiles = obj_glyphs + len(self.obj_glyphs)
             obj = (
                 f"HUD_OBJ_GLYPHS = ${obj_glyphs:06X}\n"
@@ -114,12 +139,19 @@ class StatusHud:
                 f"HUD_OBJ_FIRST = {self.obj_first}\n"
                 f"HUD_OBJ_COUNT = {self.obj_count}\n"
             )
+        atlas_line = (
+            f"HUD_ATLAS_MSU_SEEK = ${graphics_msu_seek:08X}\n"
+            if graphics_msu_seek is not None
+            else f"HUD_ATLAS = ${cpu_address:06X}\n"
+        )
         return (
             rows +
             f"HUD_NAIL_ICON = ${nails:06X}\n"
             f"HUD_QUAD_FACE = ${quad:06X}\n"
             f"HUD_PAIN_FACES = ${nails + len(self.nail_icon):06X}\n"
-            f"HUD_ATLAS = ${cpu_address:06X}\n"
+            f"HUD_DEFAULT_AMMO_ICON = ${default_ammo:06X}\n"
+            f"HUD_DEFAULT_FACE_ICON = ${default_face:06X}\n"
+            + atlas_line +
             f"HUD_ATLAS_SPLIT = {second}\n"
             f"HUD_ATLAS_TAIL_BYTES = {middle}\n"
             f"HUD_ATLAS_EXTRA_BYTES = {len(self.graphics) - second - middle}\n"

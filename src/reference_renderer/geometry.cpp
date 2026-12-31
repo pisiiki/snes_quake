@@ -1,4 +1,6 @@
 #include "geometry.hpp"
+#include "frame_textures.hpp"
+#include "mip_demand.hpp"
 #include "world.hpp"
 #include "turbulence.hpp"
 
@@ -333,8 +335,9 @@ double projection_plane_distance(double ray_depth)
     return ray_depth / kWorldScale;
 }
 
-ExactTextureSample
-sample_exact_texture(const SourceWorld& world, std::uint16_t face, const Ray& ray, double surface_time)
+ExactTextureSample sample_exact_texture(
+    const SourceWorld& world, std::uint16_t face, const Ray& ray, double surface_time, unsigned mip_level
+)
 {
     const auto face_index = static_cast<std::size_t>(face);
     if (face_index >= world.face_texture_infos.size() || face_index >= world.visibility_planes.size())
@@ -368,14 +371,15 @@ sample_exact_texture(const SourceWorld& world, std::uint16_t face, const Ray& ra
     const double t = dot(info.t_axis, point) + info.t_offset;
     const auto u = wrapped_texel(s, texture.width);
     const auto v = wrapped_texel(t, texture.height);
-    const auto index = texture.level_zero[v * texture.width + u];
+    const auto index = texture.sample(u, v, mip_level);
     return {
         index,
         projection_plane_distance(depth),
         s,
         t,
         texture.turbulent,
-        texture.turbulent ? sample_source_turbulent_texture(texture, s, t, surface_time) : index
+        texture.turbulent ? sample_source_turbulent_texture(texture, s, t, surface_time, mip_level) : index,
+        static_cast<std::size_t>(info.texture_id)
     };
 }
 
@@ -545,7 +549,8 @@ void shade_exact_texture_frame(
     ReferenceFrame& frame,
     const SourceWorld& world,
     const ViewTransform& view,
-    double surface_time
+    double surface_time,
+    bool mipmaps
 )
 {
     if (frame.faces.size() != kLogicalPixels)
@@ -553,6 +558,7 @@ void shade_exact_texture_frame(
         fail("exact texture frame has an invalid owner plane");
     }
     frame.texture_indices.assign(frame.faces.size(), kUnwrittenIndex);
+    frame.displayed_mips.assign(frame.faces.size(), 0);
     frame.turbulent_pixels.assign(frame.faces.size(), 0);
     frame.turbulent_texture_indices.assign(frame.faces.size(), kUnwrittenIndex);
     frame.turbulent_lightmap_texture_indices.assign(frame.faces.size(), kUnwrittenIndex);
@@ -562,6 +568,7 @@ void shade_exact_texture_frame(
     frame.lightmap_texture_indices.assign(frame.faces.size(), kUnwrittenIndex);
     frame.lightmap_texture_levels.resize(frame.faces.size());
     frame.untextured_lightmap_indices.assign(frame.faces.size(), kUntexturedDiagnosticIndex);
+    const auto levels = mipmaps ? source_mip_levels(frame, world) : std::vector<unsigned>{};
     for (int y = 0; y < render_height(); ++y)
     {
         for (int x = 0; x < render_width(); ++x)
@@ -570,7 +577,13 @@ void shade_exact_texture_frame(
             const auto face = frame.faces[pixel];
             if (face != kMissFace)
             {
-                const auto sample = sample_exact_texture(world, face, view_ray(view, x, y), surface_time);
+                const auto level = mipmaps ? levels.at(face) : 0;
+                auto sample = sample_exact_texture(world, face, view_ray(view, x, y), surface_time, level);
+                const auto& texture = world.textures.at(sample.texture_id);
+                auto* capture = FrameTextureCapture::active;
+                const int displayed = capture ? capture->source(pixel, texture, level, sample, surface_time)
+                                              : static_cast<int>(texture.sampled_level(level));
+                frame.displayed_mips[pixel] = static_cast<std::int8_t>(displayed);
                 frame.texture_indices[pixel] = sample.index;
                 frame.turbulent_texture_indices[pixel] = sample.turbulent_index;
                 frame.turbulent_pixels[pixel] = static_cast<std::uint8_t>(sample.turbulent);
@@ -790,11 +803,12 @@ ReferenceFrame render_material_reference(
     return frame;
 }
 
-ReferenceFrame
-render_source_reference(const SourceWorld& world, const Bvh& bvh, const Camera& camera, bool flat, double surface_time)
+ReferenceFrame render_source_reference(
+    const SourceWorld& world, const Bvh& bvh, const Camera& camera, bool flat, double surface_time, bool mipmaps
+)
 {
     auto frame = render_material_reference(world, bvh, camera, flat);
-    shade_exact_texture_frame(frame, world, packed_view_transform(world, camera), surface_time);
+    shade_exact_texture_frame(frame, world, packed_view_transform(world, camera), surface_time, mipmaps);
     return frame;
 }
 
@@ -816,13 +830,14 @@ ReferenceFrame render_source_reference(
     const Bvh& bvh,
     const SourceCamera& camera,
     bool flat,
-    double surface_time
+    double surface_time,
+    bool mipmaps
 )
 {
     const auto view = source_view_transform(camera);
     auto frame = render_reference_with_view(world, bvh, view, nullptr, flat, {}, {});
     shade_material_frame(frame, world, packed_position_for_material_shading(world, camera), flat);
-    shade_exact_texture_frame(frame, world, view, surface_time);
+    shade_exact_texture_frame(frame, world, view, surface_time, mipmaps);
     return frame;
 }
 

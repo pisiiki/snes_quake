@@ -6,54 +6,14 @@ from pathlib import Path
 from struct import iter_unpack, pack
 
 from snes_tooling.quake.quake_bsp_assets import lump_data, lump_ranges
-
-EMPTY = -1
-SOLID = -2
-NORMAL_SCALE = 1 << 14
-NODE_BYTES = 6
-PLANE_BYTES = 8
-ENTRANCE_OWNER = {1: 2, 2: 4}
-ENTRANCE_POINT_TERMINAL = {1: -5, 2: -6}
-# Stock E1M1 route movers, in native pose-table order. Axis, minimum and
-# maximum displacement are checked against the generated QuakeC stops.
-E1M1_EXIT_MOVER_SWEEPS = {
-    5: (0, -96, 0), 6: (0, 0, 94), 8: (1, -240, 0), 9: (1, -4, 0),
-    25: (0, 0, 4), 26: (1, 0, 4), 27: (1, -4, 0), 29: (0, -136, 0),
-    7: (2, -152, 0), 22: (2, -400, 0),
-    15: (2, -66, 0), 17: (1, 0, 104), 19: (1, -4, 0),
-    34: (2, -16, 0), 35: (2, -16, 0), 36: (2, -16, 0), 37: (2, -16, 0), 38: (1, -120, 0),
-}
-E1M1_EXIT_MOVER_AXES = {model: sweep[0] for model, sweep in E1M1_EXIT_MOVER_SWEEPS.items()}
-EXIT_POINT_TERMINALS = {model: -32 - index for index, model in enumerate(E1M1_EXIT_MOVER_AXES)}
-# Tags above the exit-team selectors name the two independent horizontal translations.
-SECRET_MODELS = (10, 13, 14, 21, 23, 41, 43)
-SECRET_SHOOT_TRIGGER_MODEL = 40
-ORDINARY_SHOOT_TRIGGER_MODEL = 16
-SECRET_SELECTOR_BASE = 128
-SECRET_TERMINAL_BASE = -64
-EXIT_MOVER_OWNER = 6
-EXIT_MOVER_TRANSLATION_BOUND = max(max(-lo, hi) for _, lo, hi in E1M1_EXIT_MOVER_SWEEPS.values())
-MOVER_TRANSLATION_BOUND = 232
-PLANE_OFFSET_MASK = 0x1FF8
-STATIC_PLANE_HIGH_BIT = 0x2000
-AXIAL_MOVER_FLAG = 4
-
-
-def secret_axis_translation_bounds(legs, axis, fraction_bits):
-    """Conservatively quantize the complete authored secret-door sweep."""
-    factor = 1 << (4 - fraction_bits)
-    deltas = [leg["travelQ4"] for leg in legs if leg["axis"] == axis]
-    low = sum(min(0, delta) for delta in deltas) // factor
-    high = (sum(max(0, delta) for delta in deltas) + factor - 1) // factor
-    return low, high
-
-
-def static_plane_offset(reference):
-    return (reference & PLANE_OFFSET_MASK) | ((reference & 2) << 12)
-
-
-def static_plane_reference(offset):
-    return (offset & PLANE_OFFSET_MASK) | ((offset & STATIC_PLANE_HIGH_BIT) >> 12)
+from snes_tooling.quake.quake_hull_format import (
+    AXIAL_MOVER_FLAG, E1M1_EXIT_MOVER_AXES, E1M1_EXIT_MOVER_SWEEPS, EMPTY, ENTRANCE_OWNER,
+    ENTRANCE_POINT_TERMINAL, EXIT_MOVER_OWNER, EXIT_MOVER_TRANSLATION_BOUND, EXIT_POINT_TERMINALS,
+    MOVER_TRANSLATION_BOUND, NODE_BYTES, NORMAL_SCALE, ORDINARY_SHOOT_TRIGGER_MODEL, PLANE_BYTES,
+    PLANE_OFFSET_MASK, SECRET_MODELS, SECRET_SELECTOR_BASE, SECRET_SHOOT_TRIGGER_MODEL,
+    SECRET_TERMINAL_BASE, SOLID, STATIC_PLANE_HIGH_BIT, secret_axis_translation_bounds,
+    static_plane_offset, static_plane_reference,
+)
 
 
 def _hull(bsp, origin, *, point, static_models=None, exit_movers=False,
@@ -94,11 +54,13 @@ def _hull(bsp, origin, *, point, static_models=None, exit_movers=False,
         if point:
             model_ids += (SECRET_SHOOT_TRIGGER_MODEL, ORDINARY_SHOOT_TRIGGER_MODEL)
     exit_indices = {model: index for index, model in enumerate(E1M1_EXIT_MOVER_AXES)} if exit_movers else {}
-    axial_owners = {
-        model: {axis: index + 1 + lane * len(axial_movers)
-                for lane, axis in enumerate(axes if isinstance(axes, tuple) else (axes,))}
-        for index, (model, axes) in enumerate(axial_movers)
-    }
+    axial_owners = {}
+    for index, (model, axes) in enumerate(axial_movers):
+        owners = axial_owners.setdefault(model, {})
+        for lane, axis in enumerate(axes if isinstance(axes, tuple) else (axes,)):
+            if axis in owners:
+                raise ValueError(f"duplicate moving plane axis for *{model}")
+            owners[axis] = index + 1 + lane * len(axial_movers)
     bevel_owners = {}
     exit_first_plane = None
     exit_selectors = bytearray()
@@ -463,10 +425,14 @@ def static_level_hull_outputs(bsp, origin, *, point, static_models=None, e1m2=Fa
     point_targets = ()
     if e1m2:
         from snes_tooling.quake.quake_e1m2_machinery import (
-            E1M2_EXCLUDED_MODELS, E1M2_MOVER_AXES, E1M2_MOVER_MODELS,
+            E1M2_EXCLUDED_MODELS, E1M2_EXTRA_AXES, E1M2_MOVER_AXES, E1M2_MOVER_MODELS, E1M2_SHOT_BUTTON,
         )
+        from snes_tooling.quake.quake_e1m2_secret import PANEL_AXIS, PANEL_EXTRA
+        from snes_tooling.quake.quake_e1m2_trap import WALL_AXIS
         model_ids = tuple(model for model in model_ids if model not in E1M2_EXCLUDED_MODELS)
-        axial_movers = tuple(zip(E1M2_MOVER_MODELS, E1M2_MOVER_AXES, strict=True))
+        point_targets = (E1M2_SHOT_BUTTON, PANEL_AXIS[0])
+        axial_movers = (tuple(zip(E1M2_MOVER_MODELS, E1M2_MOVER_AXES, strict=True))
+                        + (WALL_AXIS, PANEL_AXIS) + E1M2_EXTRA_AXES + (PANEL_EXTRA,))
         if not set(E1M2_MOVER_MODELS) <= set(model_ids):
             raise ValueError("E1M2 collision is missing an authored mover")
     if e1m3:
@@ -501,12 +467,14 @@ def static_level_hull_outputs(bsp, origin, *, point, static_models=None, e1m2=Fa
         )
     payload, metadata, node_bytes, _ = _hull(
         bsp, origin, point=point, static_models=model_ids, axial_movers=axial_movers,
-        moving_bevels=e1m3 or e1m4, point_targets=point_targets,
+        moving_bevels=e1m2 or e1m3 or e1m4, point_targets=point_targets,
     )
     if axial_movers:
         metadata["axialMoverModels"] = [model for model, _ in axial_movers]
         if any(isinstance(axes, tuple) for _, axes in axial_movers):
             metadata["axialMoverOffsetCount"] = len(axial_movers) * 2
+    if point and point_targets:
+        metadata["pointTargetModels"] = list(point_targets)
     metadata.update(
         schema=f"quake-basic-{'shot' if point else 'walk'}-hull-v1",
         inlineModels=list(model_ids[1:]),

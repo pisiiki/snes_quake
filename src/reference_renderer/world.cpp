@@ -317,7 +317,6 @@ std::uint8_t nearest_texture_family(double hue, const std::array<double, kTextur
 }
 } // namespace
 
-namespace {
 std::vector<MipTexture> parse_mip_textures(std::span<const std::uint8_t> bytes)
 {
     require_range(bytes, 0, 4, "texture lump header");
@@ -327,6 +326,12 @@ std::vector<MipTexture> parse_mip_textures(std::span<const std::uint8_t> bytes)
         fail("texture lump has an invalid texture count");
     }
     std::vector<MipTexture> textures(static_cast<std::size_t>(texture_count));
+    // Directory entries need not be in storage order. A bad lower offset
+    // must not read the header or pixels of the next texture.
+    std::set<std::size_t> boundaries{bytes.size()};
+    for (int id = 0; id < texture_count; ++id)
+        if (const auto offset = read_i32(bytes, 4 + id * 4); offset >= 0)
+            boundaries.insert(static_cast<std::size_t>(offset));
     for (int texture_id = 0; texture_id < texture_count; ++texture_id)
     {
         const auto texture_offset = read_i32(bytes, 4 + texture_id * 4);
@@ -335,8 +340,10 @@ std::vector<MipTexture> parse_mip_textures(std::span<const std::uint8_t> bytes)
             continue;
         }
         const auto offset = static_cast<std::size_t>(texture_offset);
-        require_range(bytes, offset, 40, "mip texture header");
-        const auto texture = bytes.subspan(offset);
+        if (offset >= bytes.size() || offset < 4 + textures.size() * 4)
+            fail("mip texture header offset escapes the texture data");
+        const auto texture = bytes.subspan(offset, *boundaries.upper_bound(offset) - offset);
+        require_range(texture, 0, 40, "mip texture header");
         const auto name = pak_name(texture.first(16));
         const auto width = read_u32(texture, 16);
         const auto height = read_u32(texture, 20);
@@ -346,19 +353,37 @@ std::vector<MipTexture> parse_mip_textures(std::span<const std::uint8_t> bytes)
             fail("mip texture has invalid level-zero dimensions");
         }
         const auto pixel_count = static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
+        if (mip_offset < 40)
+            fail("mip texture level zero overlaps its header");
         require_range(texture, mip_offset, pixel_count, "mip texture level zero");
         auto& parsed = textures[static_cast<std::size_t>(texture_id)];
         parsed.name = name;
         parsed.width = width;
         parsed.height = height;
-        const auto first_pixel = texture.begin() + static_cast<std::ptrdiff_t>(mip_offset);
-        parsed.level_zero.assign(first_pixel, first_pixel + static_cast<std::ptrdiff_t>(pixel_count));
+        const auto base = texture.subspan(mip_offset, pixel_count);
+        parsed.level_zero.assign(base.begin(), base.end());
+        auto lower = std::make_shared<MipTexture::LowerLevels>();
+        auto end = mip_offset + pixel_count;
+        for (unsigned level = 1; level <= lower->size(); ++level)
+        {
+            const auto start = read_u32(texture, 24 + 4 * level);
+            if (!start)
+                continue; // Level-zero-only inputs retain their original sampling.
+            const auto mask = (1U << level) - 1;
+            if (start < end || ((width | height) & mask) != 0)
+                fail("mip texture has overlapping levels or invalid dimensions");
+            const auto count = pixel_count >> (2 * level);
+            require_range(texture, start, count, "mip texture lower level");
+            const auto pixels = texture.subspan(start, count);
+            lower->at(level - 1).assign(pixels.begin(), pixels.end());
+            end = start + count;
+        }
+        parsed.lower_levels = std::move(lower);
         parsed.present = true;
         parsed.turbulent = is_quake_turbulent_texture_name(parsed.name);
     }
     return textures;
 }
-} // namespace
 
 namespace {
 std::vector<TextureEvidence> texture_evidence(std::span<const MipTexture> textures)
@@ -1380,6 +1405,8 @@ SourceWorld build_quantized_world(const fs::path& data_dir, const SourceWorld& s
     world.texture_palette = source.texture_palette;
     world.untextured_palette = source.untextured_palette;
     world.texture_colormap = source.texture_colormap;
+    world.texture_infos = source.texture_infos;
+    world.face_texture_infos = source.face_texture_infos;
     world.face_lightmaps = source.face_lightmaps;
     world.lighting = source.lighting;
     // Packed Q4 UVs can subtract whole texture repeats to fit int16.
@@ -1469,6 +1496,18 @@ SourceWorld build_quantized_world(const fs::path& data_dir, const SourceWorld& s
         texture.present = true;
         texture.turbulent = (flags & kPackedTextureFlagTurbulent) != 0;
         world.packed_textures.push_back(std::move(texture));
+    }
+    // Packed IDs omit unused miptex entries and can change with animation.
+    // Keep the native level-zero bytes and bind only the original lower images.
+    const auto& exact = metadata.at("world").at("packing").at("exact_textures");
+    for (const auto& entry : exact.at("textures"))
+    {
+        auto& packed = world.packed_textures.at(entry.at("packed_id").get<std::size_t>());
+        const auto& original = source.textures.at(entry.at("source_miptex_id").get<std::size_t>());
+        if (packed.width != original.width || packed.height != original.height || !original.present)
+            fail("packed texture dimensions differ from the source miptex");
+        packed.name = original.name;
+        packed.lower_levels = original.lower_levels;
     }
 
     std::vector<Vec3> vertices;

@@ -2,9 +2,10 @@
 ; At level pitch the platform height override cannot change depth. A zero
 ; lower bound disables pruning until the link list is rebuilt.
 BRUSH_ALIAS_LIST_DEPTH = BRUSH_STATE + $74
+BRUSH_ALIAS_DEPTH_PROOF = .defined(__QUAKE_PLAYABLE_LAYOUT_I__) && .defined(PLAYABLE_E1M1_X3_WORLD_CLIP) && ((BSP_RENDER_SCALE = 3) || (BSP_RENDER_SCALE = 2))
 
 .macro BRUSH_ALIAS_RESET_LINKS
-.if .defined(__QUAKE_PLAYABLE_LAYOUT_I__) && .defined(PLAYABLE_E1M1_X3_WORLD_CLIP) && (BSP_RENDER_SCALE = 3)
+.if BRUSH_ALIAS_DEPTH_PROOF
         GSU_ABSOLUTE_GOTO BrushAliasResetDepth
 BrushAliasResetDepthDone:
 .else
@@ -13,7 +14,7 @@ BrushAliasResetDepthDone:
 .endmacro
 
 .macro BRUSH_ALIAS_DEPTH_RESET_HELPER
-.if .defined(__QUAKE_PLAYABLE_LAYOUT_I__) && .defined(PLAYABLE_E1M1_X3_WORLD_CLIP) && (BSP_RENDER_SCALE = 3)
+.if BRUSH_ALIAS_DEPTH_PROOF
 .assert BRUSH_COORD_RETURN + 2 = BRUSH_ALIAS_LIST_DEPTH, error, "Alias depth follows the brush clip return"
 .assert BRUSH_ALIAS_LIST_DEPTH + 2 <= BRUSH_TEXTURE_OVERRIDE_CURSOR, error, "Alias depth overlaps texture overrides"
 BrushAliasResetDepth:
@@ -60,7 +61,7 @@ BrushAliasInitializeDepth:
 .endmacro
 
 .macro BRUSH_ALIAS_GEOMETRY_INSIDE
-.if .defined(__QUAKE_PLAYABLE_LAYOUT_I__) && .defined(PLAYABLE_E1M1_X3_WORLD_CLIP) && (BSP_RENDER_SCALE = 3)
+.if BRUSH_ALIAS_DEPTH_PROOF
         GSU_ABSOLUTE_GOTO BrushAliasAccumulateDepth
         nop
 .else
@@ -71,7 +72,7 @@ BrushAliasInitializeDepth:
 .endmacro
 
 .macro BRUSH_ALIAS_DEPTH_ACCUMULATE_HELPER
-.if .defined(__QUAKE_PLAYABLE_LAYOUT_I__) && .defined(PLAYABLE_E1M1_X3_WORLD_CLIP) && (BSP_RENDER_SCALE = 3)
+.if BRUSH_ALIAS_DEPTH_PROOF
 BrushAliasAccumulateDepth:
         lm      R2, (BRUSH_ALIAS_LIST_DEPTH)
         moves   R2, R2
@@ -101,32 +102,43 @@ BrushAliasDepthBounded:
         nop
         sm      (BRUSH_ALIAS_LIST_DEPTH), R0
 BrushAliasDepthReady:
+.if PACKET_BATCH_SELECTOR
+        GSU_ABSOLUTE_GOTO BrushGeometryAfterInside
+.else
         move    R0, #0
         GSU_ABSOLUTE_GOTO BrushGeometryBoundsDone
+.endif
 .endif
 .endmacro
 
 .macro BRUSH_ALIAS_DEPTH_GATE_HELPER
-.if .defined(__QUAKE_PLAYABLE_LAYOUT_I__) && .defined(PLAYABLE_E1M1_X3_WORLD_CLIP) && (BSP_RENDER_SCALE = 3)
+.if BRUSH_ALIAS_DEPTH_PROOF
 BrushAliasDepthGate:
-        lm      R0, (FLY_MASK_DEPTH)
+        lm      R0, (OCCLUSION_MASK_DEPTH)
         lm      R1, (BRUSH_ALIAS_LIST_DEPTH)
         cmp     R1
-        bcc     FlyBrushMaskFinish
+  .if BSP_RENDER_SCALE = 3
+        bcc     BrushMaskFinish
         nop
+  .else
+        bcs     @ScanBrushes
+        nop
+        GSU_ABSOLUTE_GOTO .loword(BrushMaskFinish)
+@ScanBrushes:
+  .endif
         move    R0, #0
-        sm      (FLY_MASK_LINK), R0
-        GSU_ABSOLUTE_GOTO .loword(FlyBrushMaskLink)
+        sm      (OCCLUSION_MASK_LINK), R0
+        GSU_ABSOLUTE_GOTO .loword(BrushMaskLink)
 .endif
 .endmacro
 
 .macro BRUSH_ALIAS_BEGIN_BRUSH_SCAN
-.if .defined(__QUAKE_PLAYABLE_LAYOUT_I__) && .defined(PLAYABLE_E1M1_X3_WORLD_CLIP) && (BSP_RENDER_SCALE = 3)
+.if BRUSH_ALIAS_DEPTH_PROOF
         GSU_ABSOLUTE_GOTO .loword(BrushAliasDepthGate)
         .res 6, $01
 .else
         move    R0, #0
-        sm      (FLY_MASK_LINK), R0
-        GSU_ABSOLUTE_GOTO .loword(FlyBrushMaskLink)
+        sm      (OCCLUSION_MASK_LINK), R0
+        GSU_ABSOLUTE_GOTO .loword(BrushMaskLink)
 .endif
 .endmacro

@@ -2,12 +2,15 @@
 #include "gameplay_render.hpp"
 #include "gameplay_script.hpp"
 #include "gameplay_tape.hpp"
+#include "mip_demand.hpp"
 #include "aliases.hpp"
 
 namespace quake_bsp_reference {
 
 bool run_gameplay_self_test()
 {
+    test_mip_demand();
+    test_frame_textures();
     auto put16 = [](std::vector<std::uint8_t>& data, std::size_t at, GameWord value) {
         data.at(at) = static_cast<std::uint8_t>(value);
         data.at(at + 1) = static_cast<std::uint8_t>(value >> 8);
@@ -71,9 +74,219 @@ bool run_gameplay_self_test()
     put16(point_hull, 10, gw(-24 * 8));
     put16(point_hull, 12, 0xffff);
     {
+        auto castle = assets;
+        castle.constants["QC_ALERT_THINK"] = 99;
+        for (const auto& [name, offset] : std::array<std::pair<const char*, int>, 6>{{
+                {"ENEMY", 28}, {"FLAGS", 30}, {"THINK", 32}, {"NEXTTHINK", 34},
+                {"IDEAL_YAW", 36}, {"GOALENTITY", 38}}})
+            castle.constants["QC_FIELD_" + std::string(name)] = offset;
+        GameplaySession session({castle}, "e1m3");
+        auto& host = *session.impl_;
+        constexpr GameWord actor = 1024, player = 512;
+        auto& health = host.field(actor, "HEALTH");
+        auto& enemy = host.field(actor, "ENEMY");
+        auto& think = host.field(actor, "THINK");
+        auto& deadline = host.field(actor, "NEXTTHINK");
+        host.clock = 320;
+        think = 42;
+        deadline = 321;
+        for (auto hp : {0, -64})
+        {
+            health = gw(hp);
+            host.monster_use(actor, player);
+            require(!enemy && think == 42 && deadline == 321, "dead actors ignore triggers");
+        }
+        health = 6400;
+        host.monster_use(actor, actor);
+        host.field(player, "FLAGS") = 128;
+        host.monster_use(actor, player);
+        host.field(player, "FLAGS") = 0;
+        host.items_high = 8;
+        host.monster_use(actor, player);
+        require(!enemy && think == 42 && deadline == 321, "monster_use activator guards");
+        host.items_high = 0;
+        host.monster_use(actor, player);
+        require(enemy == player && think == 99 && deadline == 326 && !host.field(actor, "GOALENTITY") &&
+                !host.field(actor, "IDEAL_YAW"), "monster_use only schedules FoundTarget");
+        ++host.clock;
+        host.monster_use(actor, player);
+        require(deadline == 326, "a second use must not defer an existing pursuit");
+    }
+    {
+        auto castle = assets;
+        castle.map = "e1m2";
+        castle.manifest["map"] = castle.map;
+        castle.manifest["metadata"]["gameplay"]["stockExitMachinery"]["movers"] =
+            Json::array({{{"positionsQ4", {0, 0, 0, -1536}}, {"positionsQ3", {0, 0, 0, -768}}}});
+        for (const std::string prefix : {"WALK", "SHOT"})
+        {
+            castle.constants[prefix + "_MOVING_BEVEL_COUNT"] = 1;
+            castle.constants[prefix + "_MOVING_BEVEL_0_OFFSET"] = 0;
+            castle.constants[prefix + "_MOVING_BEVEL_0_MOVER"] = 0;
+            castle.constants[prefix + "_MOVING_BEVEL_0_COEFFICIENT"] = 14654;
+            auto& data = castle.payloads[prefix == "WALK" ? "QuakeBSPWalkHull.bin" : "QuakeBSPShotHull.bin"];
+            put16(data, 6, 7327);
+            put16(data, 8, 14654);
+        }
+        GameplaySession session({castle}, "e1m2");
+        auto& host = *session.impl_;
+        for (const bool shot : {false, true})
+        {
+            host.exit_poses[0] = 0;
+            const auto closed = host.plane_distance(0x2004, {}, shot);
+            host.exit_poses[0] = 3;
+            require(host.plane_distance(0x2004, {}, shot) - closed == 14654 * (shot ? 768 : 1536),
+                    "castle door bevel follows the selected walk or shot pose");
+        }
+        auto& train = host.maps.front();
+        train.constants["QC_E1M3_GOLD_KEY"] = 1;
+        train.manifest["metadata"]["gameplay"]["stockExitMachinery"]["movers"][0]["secondTrajectoryQ4"] = {0, -1536};
+        for (const std::string prefix : {"WALK", "SHOT"})
+        {
+            train.constants[prefix + "_MOVING_BEVEL_0_MOVER"] = 1;
+            const bool shot = prefix == "SHOT";
+            host.exit_offsets_q4[1] = 0;
+            const auto closed = host.plane_distance(0x2004, {}, shot);
+            host.exit_offsets_q4[1] = -1536;
+            require(host.plane_distance(0x2004, {}, shot) - closed == 14654 * (shot ? 768 : 1536),
+                    "train bevel uses the secondary movement lane");
+        }
+    }
+    {
+        // A two-plane gap with a moving lower edge and a fixed ceiling.
+        // The shot hull uses half as many coordinate steps as the walk hull.
+        auto castle = assets;
+        castle.map = "e1m2";
+        castle.manifest["map"] = castle.map;
+        castle.constants["QC_E1M2_MOTION"] = 1;
+        castle.constants["QC_EXIT_MOVER_COUNT"] = 1;
+        const Json mover = {{"axis", 2}, {"damage", 2}, {"ticksQ6", 2},
+            {"positionsQ4", {0, 64, 128}}, {"trajectoryQ4", {0, 64, 128}},
+            {"sweep", {{"eyeMinQ4", {-64, -64, -128}}, {"eyeMaxQ4", {64, 64, 256}}, {"floorQ4", 0}}}};
+        castle.manifest["metadata"]["gameplay"]["stockExitMachinery"]["movers"] = Json::array({mover});
+        for (const std::string prefix : {"WALK", "SHOT"})
+        {
+            castle.constants[prefix + "_HULL_PLANES"] = 12;
+            castle.constants[prefix + "_HULL_STACK_ENTRIES"] = 4;
+            auto& data = castle.payloads[prefix == "WALK" ? "QuakeBSPWalkHull.bin" : "QuakeBSPShotHull.bin"];
+            data.assign(32, 0);
+            put16(data, 0, 0xa004);
+            put16(data, 2, 6);
+            put16(data, 4, 0xfffe);
+            put16(data, 6, 0xa008);
+            put16(data, 8, 0xfffe);
+            put16(data, 10, 0xffff);
+            put16(data, 12, 1);
+            put16(data, 24, prefix == "WALK" ? 96 : 48);
+        }
+        GameplaySession session({castle}, "e1m2");
+        auto& host = *session.impl_;
+        GamePoint eye{0, 0, 2};
+        host.walk.grounded = true;
+        require(host.castle_move(eye, 0, mover, 1) && eye[2] == 66 && host.walk.pending_xyz == eye &&
+                host.castle_mover_age[0] == 1 && host.exit_offsets_q4[0] == 64, "castle rising rider");
+        require(host.plane_distance(0xa004, {0, 0, 16}, true) == -16 &&
+                host.trace({0, 0, 80}, {0, 0, 32}).hit, "castle partial closure blocks both hulls");
+        require(!host.castle_move(eye, 0, mover, 2) && eye[2] == 66 && host.player("HEALTH") == 6272 &&
+                host.castle_mover_age[0] == 1 && host.exit_offsets_q4[0] == 64 && host.castle_revision == 1,
+                "castle blocked trip applies stock damage and retains its previous pose");
+        require(host.castle_move(eye, 0, mover, 0) && eye[2] == 2 && host.exit_offsets_q4[0] == 0 &&
+                host.plane_distance(0xa004, {0, 0, 16}, true) == 16 &&
+                !host.trace({0, 0, 80}, {0, 0, 32}).hit, "castle descending rider and open gap");
+        auto train = mover;
+        train["extraOffset"] = 1;
+        train["extraAxes"] = Json::array({
+            Json{{"trajectoryQ4", {0, -1, -2}}, {"positionsQ4", {0, -1, -2}}},
+            Json{{"trajectoryQ4", {0, 12, 24}}, {"positionsQ4", {0, 12, 24}}}});
+        require(host.castle_move(eye, 0, train, 1) && eye == GamePoint{-1, 12, 66},
+                "train carries a grounded rider along all three axes");
+        require(!host.castle_move(eye, 0, train, 2) && !host.castle_move(eye, 0, train, 2) &&
+                eye == GamePoint{-1, 12, 66} && host.exit_offsets_q4[0] == 64 &&
+                host.exit_offsets_q4[1] == -1 && host.exit_offsets_q4[2] == 12 &&
+                host.castle_mover_age[0] == 1 && host.player("HEALTH") == 6144,
+                "obstruction rolls back the full train step and limits crushing damage");
+    }
+    {
+        // The negative-Y leaf closes against a fixed wall. Its mate should
+        // continue closing even when the blocked leaf reverses.
+        auto castle = assets;
+        castle.map = "e1m2";
+        castle.manifest["map"] = castle.map;
+        castle.constants["QC_E1M2_MOTION"] = 1;
+        castle.constants["QC_EXIT_MOVER_COUNT"] = 2;
+        const Json box = {{"eyeMinQ4", {-64, -64, -64}}, {"eyeMaxQ4", {64, 64, 64}}};
+        const Json left = {{"axis", 1}, {"damage", 2}, {"speed", 100}, {"positionsQ4", {0, 64}}, {"sweep", box}};
+        auto right = left;
+        right["positionsQ4"] = {0, -64};
+        const Json mechanism = {{"movers", Json::array({left, right})},
+            {"automaticDoor", {{"movers", {0, 1}}, {"trigger", box}, {"waitQ6", 192}, {"cooldownQ6", 64}}}};
+        castle.manifest["metadata"]["gameplay"]["stockExitMachinery"] = mechanism;
+        castle.constants["WALK_HULL_PLANES"] = 12;
+        castle.constants["WALK_HULL_STACK_ENTRIES"] = 4;
+        auto& data = castle.payloads["QuakeBSPWalkHull.bin"];
+        data.assign(32, 0);
+        put16(data, 0, 0x8004);
+        put16(data, 2, 6);
+        put16(data, 4, 0xfffe);
+        put16(data, 6, 0x8008);
+        put16(data, 8, 0xfffe);
+        put16(data, 10, 0xffff);
+        put16(data, 12, 2);
+        put16(data, 16, 50);
+        put16(data, 24, 20);
+        GameplaySession session({castle}, "e1m2");
+        auto& host = *session.impl_;
+        host.e1m2_key = 1;
+        host.exit_offsets_q4[0] = 50;
+        host.exit_offsets_q4[1] = -50;
+        host.castle_door_phase = {3, 3};
+        host.castle_door_cooldowns[0] = 8;
+        GamePoint eye{0, 2, 0};
+        host.castle_doors_tick(eye, mechanism);
+        require(host.castle_door_phase[0] == 3 && host.exit_offsets_q4[0] == 25 &&
+                host.castle_door_phase[1] == 1 && host.exit_offsets_q4[1] == -50 &&
+                host.player("HEALTH") == 6272 && eye[1] == 2, "independent blocked door reversal");
+        host.castle_doors_tick(eye, mechanism);
+        require(!host.castle_door_phase[0] && host.exit_offsets_q4[0] == 0 &&
+                host.castle_door_phase[1] == 2 && host.exit_offsets_q4[1] == -64 &&
+                host.castle_door_wait[1] == 192, "reversed leaf completes its clipped last step");
+    }
+    {
+        // Picking up the silver key in E1M2 emits stock misc/medkey.wav on the player item channel.
+        auto castle = assets;
+        castle.map = "e1m2";
+        castle.manifest["map"] = castle.map;
+        castle.constants["QC_E1M2_MOTION"] = 1;
+        castle.constants["QC_E1M2_SILVER_GROUP"] = 0;
+        const Json box = {{"eyeMinQ4", {-64, -64, -64}}, {"eyeMaxQ4", {64, 64, 64}}};
+        castle.manifest["metadata"]["gameplay"]["stockExitMachinery"] = {
+            {"movers", Json::array()},
+            {"groups", Json::array()},
+            {"silverKey", {{"trigger", box}}},
+        };
+        GameplaySession session({castle}, "e1m2");
+        auto& host = *session.impl_;
+        host.e1m2_key = 0;
+        host.camera = {0, 0, 0};
+        host.walk.pending = false;
+        host.collect_sound = true;
+        host.pending_sounds.clear();
+        const auto sounds_before = host.sounds;
+        host.e1m2_machinery_tick();
+        require(host.e1m2_key == 1 && host.sounds == sounds_before + 1 &&
+                host.pending_sounds.size() == 1 &&
+                host.pending_sounds[0].name == "misc/medkey.wav" &&
+                host.pending_sounds[0].entity == 512 &&
+                host.pending_sounds[0].channel == 3,
+                "E1M2 silver key pickup emits misc/medkey.wav on player channel 3");
+    }
+    for (const bool castle_exit : {false, true})
+    {
         auto source = assets, destination = assets;
-        source.map = "e1m1";
-        destination.map = "e1m2";
+        source.map = castle_exit ? "e1m2" : "e1m1";
+        destination.map = castle_exit ? "e1m3" : "e1m2";
+        if (castle_exit)
+            source.constants["QC_CAMPAIGN_ITEMS"] = 1;
         destination.constants["QC_CAMPAIGN_ITEMS"] = 1;
         for (auto* map : {&source, &destination})
         {
@@ -83,13 +296,15 @@ bool run_gameplay_self_test()
                 map->constants["QC_FIELD_" + std::string(field)] = offset;
             map->constants["QC_FIELD_WEAPON"] = 50;
         }
-        GameplaySession campaign({source, destination}, "e1m1");
+        GameplaySession campaign({source, destination}, source.map);
         auto& host = *campaign.impl_;
         for (const auto health : {0, 1, 49, 50, 99, 100, 125})
         for (const auto shells : {0, 24, 25, 57})
         for (const auto selection : {0, 1, 2, 4})
         {
-            campaign.reset("e1m1", 0);
+            campaign.reset(source.map, 0);
+            const unsigned viewport = selection == 4 ? 3 : 2;
+            campaign.set_initial_render_scale(viewport);
             host.field(512, "HEALTH") = gw(health*64);
             host.field(512, "ITEMS") = 0x5107;
             host.items_high = 0x7f;
@@ -101,11 +316,32 @@ bool run_gameplay_self_test()
             host.field(512, "AMMO_CELLS") = 12*64;
             host.field(512, "WEAPON") = gw((selection ? selection : 1)*64);
             host.axe_selected = selection == 0;
-            host.campaign_exit = host.switch_pending = true;
-            host.pending_map = "e1m2";
+            host.buttons = host.previous_buttons = 0x30;
+            host.nails[0].life = 42;
+            host.e1m2_key = 2;
+            host.found_secrets = host.secret_mask = 3;
+            host.alert_uses = host.exit_targets = 7;
+            if (castle_exit && health)
+            {
+                auto& exit = host.hub_exits.emplace_back();
+                exit.lower = exit.upper = host.camera;
+                exit.target = destination.map;
+                host.hub_tick();
+                require(host.campaign_exit && host.switch_pending, "castle exit carries inventory");
+            }
+            else
+            {
+                host.campaign_exit = host.switch_pending = true;
+                host.pending_map = destination.map;
+            }
             campaign.service_tick();
+            require(host.scale == viewport && host.menu_scale == viewport - 2,
+                    "campaign retains the selected render scale");
             const int ammo = !health ? 25 : selection == 4 ? 31 : selection ? std::max(25, shells) : 0;
-            require(host.assets().map == "e1m2" && !host.skill_active &&
+            require(!host.e1m2_key && !host.nails[0].life && !host.alert_uses && !host.exit_targets &&
+                    !host.found_secrets && !host.secret_mask && !host.buttons && !host.previous_buttons &&
+                    !host.switch_pending && !host.campaign_exit, "campaign clears local play state");
+            require(host.assets().map == destination.map && !host.skill_active &&
                     host.player("HEALTH") == (health ? std::clamp(health, 50, 100) : 100)*64 &&
                     host.player("ITEMS") == (health ? 0x5107 : 4097) && host.items_high == (health ? 1 : 0) &&
                     host.player("ARMORVALUE") == (health ? 126*64 : 0) && host.player("ARMORTYPE") == (health ? 38 : 0) &&
@@ -115,8 +351,12 @@ bool run_gameplay_self_test()
                     host.player("WEAPON") == (health && selection ? selection : 1)*64 &&
                     host.axe_selected == (!selection && health ? 1 : 0), "stock campaign changelevel parameters");
         }
+        host.queue_restart();
+        campaign.service_tick();
+        require(!host.items_high && !host.player("AMMO_NAILS") && !host.player("ARMORVALUE"),
+                "restart consumes no prior transfer");
         host.switch_pending = true;
-        host.pending_map = "e1m2";
+        host.pending_map = destination.map;
         campaign.service_tick();
         require(host.player("ARMORVALUE") == 0 && host.items_high == 0 &&
                 host.player("AMMO_NAILS") == 0, "manual map requests reset the campaign loadout");
@@ -301,6 +541,47 @@ bool run_gameplay_self_test()
     engine.budget = 16;
     engine.invoke(0);
     require(engine.g(2) == gw(-1) && engine.statements == 2, "packed Q6 multiply and return VM instructions");
+    {
+        auto level = assets;
+        level.constants["QC_FIELD_TAKEDAMAGE"] = 118;
+        level.constants["QC_FIELD_ARMORTYPE"] = 120;
+        level.constants["QC_FIELD_ARMORVALUE"] = 122;
+        level.constants["QC_ARMOR_COUNT"] = 1;
+        level.payloads["QuakeBSPQuakeCFunctions.bin"].resize(16);
+        auto& load = level.payloads["QuakeBSPQuakeCCode.bin"];
+        load = code;
+        put16(load, 0, 24 * 2); // LOAD_F target.takedamage, then RETURN
+        GameplaySession inspection({level}, "e1m3");
+        auto& host = *inspection.impl_;
+        host.globals.resize(32);
+        host.field(512, "TAKEDAMAGE") = host.field(1024, "TAKEDAMAGE") = 128;
+        const auto damageable = [&](GameWord target) {
+            host.g(8) = target;
+            host.g(10) = 118;
+            host.budget = 16;
+            host.invoke(0);
+            return host.g(2);
+        };
+        require(!inspection.god_mode() && damageable(512) == 128, "ordinary player damage by default");
+        host.field(512, "HEALTH") = 40 * 64;
+        host.field(512, "ARMORTYPE") = 19;
+        host.field(512, "ARMORVALUE") = 20 * 64;
+        inspection.set_god_mode(true);
+        host.apply_environmental_damage(100);
+        require(!damageable(512) && damageable(1024) == 128 && host.player("HEALTH") == 40 * 64 &&
+                host.player("ARMORVALUE") == 20 * 64 && !host.damage_flash, "only player damage is suppressed");
+        inspection.set_god_mode(false);
+        host.apply_environmental_damage(100);
+        require(damageable(512) == 128 && gs(host.player("HEALTH")) < 0 && host.damage_flash,
+                "ordinary damage returns immediately");
+        const auto camera = host.camera;
+        host.respawn_armed = true;
+        inspection.set_god_mode(true);
+        require(host.player("HEALTH") == 100 * 64 && !host.respawn_armed && !host.damage_flash &&
+                host.camera == camera, "god mode revives in place");
+        inspection.reset("e1m3", 1);
+        require(inspection.god_mode(), "god mode survives a restart");
+    }
     {
         auto length_assets = assets;
         length_assets.constants["QC_GRUNT_DROP"] = 1536;
@@ -648,6 +929,53 @@ bool run_gameplay_self_test()
                 require(immediate.state().at(field) == delayed.state().at(field), "queued simulation ignores video lag");
         }
         require(!delayed.service_tick() && immediate.state() == delayed.state(), "queued input drains in order");
+    }
+    {
+        GameplaySession direct({assets}, "e1m3"), split({assets}, "e1m3");
+        for (auto* playback : {&direct, &split})
+        {
+            playback->use_queued_input(true);
+            for (unsigned i = 0; i < playback->impl_->input_vblanks; ++i)
+                playback->video_tick({});
+            playback->impl_->damage_flash = 3;
+        }
+        require(direct.service_tick(), "queued return has a complete input");
+        const auto before = direct.state();
+        direct.video_tick({0x40});
+        split.begin_service();
+        while (split.resume_service() != "service.end")
+            require(split.service_phase() != "done", "queued return precedes completion");
+        split.begin_deferred_video();
+        const auto pending = split.state();
+        require(pending.at("videoTick") == direct.state().at("videoTick") &&
+                    pending.at("surfaceClock") == direct.state().at("surfaceClock") &&
+                    pending.at("controlDivider") == before.at("controlDivider") &&
+                    pending.at("inputTick") == before.at("inputTick"),
+                "VBlank advances presentation before the controller IRQ");
+        require(split.resume_service() == "done", "return finishes before the controller IRQ");
+        split.finish_deferred_video({0x40});
+        require(split.state() == direct.state(), "timer IRQ applies controls exactly once");
+    }
+    for (const bool stock_tape : {false, true})
+    {
+        GameplaySession game({assets}, "e1m3");
+        game.use_queued_input(true);
+        auto& host = *game.impl_;
+        host.maps.front().constants["QC_INTERMISSION_COUNT"] = 1;
+        host.intermission_phase = 2;
+        host.intermission_wait = 120;
+        if (stock_tape)
+        {
+            for (unsigned i = 0; i < 4; ++i)
+                game.tape_video_tick({});
+            const std::array<GameplayInput, 3> samples{};
+            game.tape_video_tick(samples);
+        }
+        else
+            for (unsigned i = 0; i < 5; ++i)
+                game.video_tick({});
+        require(game.service_tick() && host.intermission_wait == (stock_tape ? 117 : 115),
+                "intermission uses admitted tape time or live video time");
     }
     {
         for (const bool knight_map : {false, true})
@@ -1098,6 +1426,37 @@ bool run_gameplay_self_test()
         leaves = correct_leaves;
         leaves[0]["poseRows"][0] = false;
         reject(Json{{"op", "snapshot"}, {"renderEntrancePoses", {0, 16}}});
+    }
+
+    for (const int yaw : {64, 192})
+    {
+        GameplaySession portal({assets}, "e1m3", true);
+        auto& host = *portal.impl_;
+        host.maps.front().map = "e1m2";
+        host.maps.front().constants["QC_CASTLE_FOG_ROW"] = 120;
+        host.hub_exits.resize(1);
+        host.hub_teleporters.resize(2);
+        auto& trigger = host.hub_teleporters.back();
+        trigger.lower = trigger.upper = host.camera = {512, 96, 352};
+        trigger.destination = {1024, 192, 352};
+        trigger.value = gw(yaw);
+        host.collect_sound = true;
+        host.hub_tick();
+        const auto poses = portal.render_snapshot(false).actors;
+        const auto y = yaw == 64 ? 704 : -320;
+        require(poses.size() >= 6 && poses[poses.size() - 6].entity == 0x5820 &&
+                    poses.back().entity == 0x5825 && poses.back().sprite_row == 122 &&
+                    poses.back().render_origin_q2 == GamePoint{16, gs(y / 64), 0},
+                "castle player fog follows the selected destination and exit heading");
+        for (int tick = 0; tick < 13; ++tick)
+            host.hub_tick();
+        require(host.pending_sounds.size() == 2 && host.pending_sounds[0].origin.x == 32 &&
+                    host.pending_sounds[1].origin.y == y / 16 && host.pending_sounds[1].origin.z == 0,
+                "castle arrival plays at both fog positions");
+        for (int tick = 13; tick < 22; ++tick)
+            host.hub_tick();
+        require(portal.render_snapshot(false).actors.size() + 6 == poses.size() &&
+                    host.pending_sounds.size() == 2, "player fog ends without repeating the arrival cue");
     }
 
     {

@@ -1,0 +1,1715 @@
+; Exact world and brush coverage for Live aliases. Reuse the normal projection,
+; span rounding and perspective depth kernels after opaque raster retires.
+; Separate one-bit occlusion and world-ownership planes avoid full-frame depth.
+.segment "GSU_SKY_ROM_CODE"
+
+.ifdef PLAYABLE_MAP_ID
+  .if OCCLUSION_MASK_BATCH_WORLD_CLAIMS && .defined(PLAYABLE_EMPTY_COMPOSED) && .defined(PLAYABLE_BRUSH_STAGE_ROM_BANK) && ((PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID))
+ALIAS_MASK_HAS_INFRONT_BANK = 1
+ALIAS_MASK_INFRONT_BANK = PLAYABLE_BRUSH_STAGE_ROM_BANK
+  .else
+ALIAS_MASK_HAS_INFRONT_BANK = 0
+  .endif
+.else
+ALIAS_MASK_HAS_INFRONT_BANK = 0
+.endif
+
+.macro OCCLUSION_MASK_CALL routine
+        iwt     R8, #routine
+        iwt     R9, #.loword(:+)
+        sm      (OCCLUSION_MASK_ROM_RETURN), R9
+        move    R9, #$70
+        iwt     R10, #BrushMaskCallRAM
+        from    R10
+        ljmp    R9
+        nop
+:
+.endmacro
+
+.macro OCCLUSION_MASK_COPY source, destination, words
+        .assert (words & 1) = 0, error, "Live mask copy requires an even word count"
+        iwt     R4, #source
+        iwt     R6, #destination
+  .if (words / 2) <= 127
+        move    R12, #(words / 2)
+  .else
+        iwt     R12, #(words / 2)
+  .endif
+        jal     OcclusionMaskCopyWords
+.endmacro
+
+.if BSP_RENDER_SCALE = 2
+BrushResetMaskROM:
+        ibt     R0, #$FF
+        sm      (OCCLUSION_MASK_TOKEN), R0
+        GSU_ABSOLUTE_GOTO .loword(AliasBuildVisibilityDone)
+.endif
+
+BrushTestMaskROM:
+BrushMaskEnabled:
+        lm      R0, (BRUSH_CURRENT_TOKEN)
+        lm      R1, (OCCLUSION_MASK_TOKEN)
+.if !(.defined(PLAYABLE_E1M1_CULL_STREAMED_ALIAS) && .defined(PLAYABLE_MAP_ID) && (BSP_RENDER_SCALE = 2))
+        cmp     R1
+        bne     BrushMaskBuild
+        nop
+        GSU_ABSOLUTE_GOTO .loword(BrushMaskRead)
+.endif
+        ; On the playable E1M1 path the RAM caller already rejected a matching token.
+BrushMaskBuild:
+        sm      (OCCLUSION_MASK_TOKEN), R0
+; This bank has space for the repeat check and records the exact covered count.
+.if .defined(PLAYABLE_MAP_ID) && .defined(PLAYABLE_E1M1_MAP_ID) && .defined(PLAYABLE_E1M2_MAP_ID) && .defined(PLAYABLE_START_MAP_ID)
+  .if (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID)
+BRUSH_REPEAT_MASK = 1
+  .endif
+.endif
+        ; The previous token is $FFFF only on the first mask. Both
+        ; delay slots clear R0 for the initial $FFFF fill.
+        inc     R1
+.ifdef BRUSH_REPEAT_MASK
+        beq     @First
+        sub     R0
+        GSU_ABSOLUTE_GOTO .loword(BrushTryMask)
+.else
+        bne     WorldBoundsReady
+        sub     R0
+.endif
+@First: dec     R0
+        .assert (OCCLUSION_MASK_BOUNDS_BYTES & 3) = 0, error, "Live world bounds clear requires 4-byte alignment"
+        iwt     R10, #OCCLUSION_MASK_BOUNDS
+        ; WorldMaskStart walks only the emitted prefix, from count - 1
+        ; down to zero. A zero trip count would wrap the GSU LOOP.
+        lm      R12, (GSU_TELEMETRY_PACKET_FACE_COUNT)
+        dec     R12
+        bmi     @BoundsEmpty
+        inc     R12
+        jal     OcclusionMaskFillWords
+@BoundsEmpty:
+        sm      (OCCLUSION_MASK_CEILING), R0
+.if ALIAS_MASK_HAS_INFRONT_BANK
+        ibt     R0, #BSP_RENDER_SCALE - 2
+        sm      (OCCLUSION_MASK_SCALE_X3), R0
+  .ifdef PLAYABLE_BRUSH_MASK_POLY_CACHE
+        iwt     R0, #.loword(BrushMaskCacheBailReturnRAM)
+        sm      (OCCLUSION_MASK_BAIL_RETURN), R0
+  .endif
+.endif
+.ifdef PLAYABLE_BRUSH_MASK_POLY_CACHE
+        ; Clear per-frame 1-byte/link brush-mask polygon directory in retired
+        ; projection-cache tail and reset polygon arena cursor to retired
+        ; GSU_BRUSH_MATERIAL_POOL (both idle during the alias suffix and
+        ; disjoint from persistent GSU_PACKET_SCREEN_COORDS).
+        lm      R0, (BRUSH_OVERLAY_FLAGS)
+        and     #BSP_OVERLAY_DYNAMIC_BRUSHES
+        beq     @BrushPolyDirDone
+        nop
+        lm      R0, (BRUSH_LINK_COUNT)
+        add     #3
+        lsr
+        to      R12
+        lsr
+        beq     @BrushPolyDirDone
+        sub     R0
+        iwt     R10, #BRUSH_MASK_POLY_DIR
+        jal     OcclusionMaskFillWords
+        sm      (BRUSH_MASK_POLY_CURSOR), R0
+@BrushPolyDirDone:
+.endif
+WorldBoundsReady:
+        lm      R0, (ALIAS_FIRST_X)
+        moves   R0, R0
+        bpl     OcclusionMaskLeftClamped
+        nop
+        move    R0, #0
+OcclusionMaskLeftClamped:
+        sm      (OCCLUSION_MASK_RECT_FIRST_X), R0
+        lm      R0, (ALIAS_LAST_X)
+        iwt     R1, #BSP_VIEW_WIDTH-1
+        cmp     R1
+        bcc     OcclusionMaskRightClamped
+        nop
+        move    R0, R1
+OcclusionMaskRightClamped:
+        sm      (OCCLUSION_MASK_RECT_LAST_X), R0
+        lm      R0, (ALIAS_LAST_Y)
+        iwt     R1, #BSP_VIEW_HEIGHT-1
+        cmp     R1
+        bcc     OcclusionMaskBottomClamped
+        nop
+        move    R0, R1
+OcclusionMaskBottomClamped:
+        sm      (OCCLUSION_MASK_RECT_LAST_Y), R0
+        lm      R0, (CLIP_DEPTH)
+        sm      (OCCLUSION_MASK_DEPTH), R0
+        lm      R0, (ALIAS_DEST_Y)
+        sm      (OCCLUSION_MASK_FIRST_Y), R0
+        lm      R1, (OCCLUSION_MASK_RECT_LAST_Y)
+        with    R1
+        sub     R0
+        inc     R1
+        lm      R0, (OCCLUSION_MASK_RECT_LAST_X)
+        lm      R2, (OCCLUSION_MASK_RECT_FIRST_X)
+        sub     R2
+        inc     R0
+        umult   R1
+        sm      (OCCLUSION_MASK_REMAINING), R0
+        sm      (OCCLUSION_MASK_WORLD_REMAINING), R0
+        ; Delay the state backup until WorldMaskStart so cached-mask reuse
+        ; hits skip both 768-byte RAM copies completely.
+        lm      R0, (OCCLUSION_MASK_DEPTH)
+        lm      R1, (OCCLUSION_MASK_CEILING)
+        cmp     R1
+        bcc     BrushMaskClearStart
+        nop
+        GSU_ABSOLUTE_GOTO .loword(BrushMaskReuse)
+BrushMaskClearStart:
+        .assert (OCCLUSION_MASK_BYTES & 3) = 0, error, "Live mask clear requires 4-byte alignment"
+        move    R0, #0
+        sm      (OCCLUSION_MASK_CEILING), R0
+        iwt     R10, #OCCLUSION_MASK_BITS
+        iwt     R12, #OCCLUSION_MASK_BYTES/4
+        jal     OcclusionMaskFillWords
+        GSU_ABSOLUTE_GOTO .loword(WorldMaskStart)
+
+; Only retain bits while every recorded occluder is in front of the new alias.
+; Depth and geometry are unchanged throughout the alias suffix of this frame.
+.if (.defined(PLAYABLE_E1M1_CULL_STREAMED_ALIAS) || .defined(PLAYABLE_START_CULL_STREAMED_ALIAS)) && .defined(PLAYABLE_MAP_ID) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_BRUSH_PROJECTED_X_BOUNDS) || .defined(PLAYABLE_E1M1_X3_WORLD_CLIP))
+BrushMaskReuse:
+        ; The cached plane cannot change during this rectangle count.
+        ; Clip the first and last byte, including single-byte rectangles.
+        lm      R2, (OCCLUSION_MASK_RECT_FIRST_X)
+        lm      R7, (OCCLUSION_MASK_RECT_LAST_X)
+        iwt     R3, #GSU_PACKET_BIT_MASK_OFFSET
+        from    R2
+        and     #7
+        to      R10
+        add     R3
+        moveb   R0, (R10)
+        iwt     R6, #$0100
+        with    R6
+        sub     R0
+        from    R7
+        and     #7
+        to      R10
+        add     R3
+        moveb   R0, (R10)
+        add     R0
+        to      R11
+        sub     #1
+        from    R2
+        lsr
+        lsr
+        to      R2
+        lsr
+        from    R7
+        lsr
+        lsr
+        lsr
+        to      R7
+        sub     R2
+        lm      R0, (OCCLUSION_MASK_FIRST_Y)
+        lm      R9, (OCCLUSION_MASK_RECT_LAST_Y)
+        with    R9
+        sub     R0
+        .repeat 4
+        add     R0
+        .endrepeat
+        add     R2
+        iwt     R4, #OCCLUSION_MASK_BITS
+        with    R4
+        add     R0
+        iwt     R8, #16
+        lm      R5, (OCCLUSION_MASK_REMAINING)
+        cache
+BrushMaskReuseRow:
+        move    R10, R4
+        move    R2, R6
+        moves   R13, R7
+        bra     BrushMaskReuseClipLast
+        nop
+BrushMaskReuseNextByte:
+        inc     R10
+        ibt     R2, #$FF
+        dec     R13
+BrushMaskReuseClipLast:
+        bne     BrushMaskReuseByte
+        nop
+        with    R2
+        and     R11
+BrushMaskReuseByte:
+        moveb   R0, (R10)
+        and     R2
+        beq     BrushMaskReuseAdvance
+        nop
+BrushMaskReuseCount:
+        ; Clear one set bit per iteration of the clipped byte.
+        to      R3
+        sub     #1
+        and     R3
+        bne     BrushMaskReuseCount
+        dec     R5
+BrushMaskReuseAdvance:
+        moves   R13, R13
+        bne     BrushMaskReuseNextByte
+        nop
+        with    R4
+        add     R8
+        dec     R9
+        bpl     BrushMaskReuseRow
+        nop
+        sm      (OCCLUSION_MASK_REMAINING), R5
+        ; A zero count proves coverage before any new painter ownership.
+        moves   R5, R5
+        bne     WorldMaskStart
+        nop
+        GSU_ABSOLUTE_GOTO .loword(BrushMaskRead)
+.else
+BrushMaskReuse:
+        lm      R4, (OCCLUSION_MASK_FIRST_Y)
+        lm      R5, (OCCLUSION_MASK_REMAINING)
+        lm      R7, (OCCLUSION_MASK_RECT_LAST_X)
+        lm      R8, (OCCLUSION_MASK_RECT_LAST_Y)
+BrushMaskReuseRow:
+        lm      R6, (OCCLUSION_MASK_RECT_FIRST_X)
+BrushMaskReusePixel:
+        move    R0, R4
+        move    R2, R6
+        OCCLUSION_MASK_BIT
+        move    R0, #0
+        moveb   R0, (R10)
+        and     R1
+        beq     BrushMaskReuseNextPixel
+        nop
+        dec     R5
+        bne     BrushMaskReuseNextPixel
+        nop
+        GSU_ABSOLUTE_GOTO .loword(BrushMaskRead)
+BrushMaskReuseNextPixel:
+        with    R6
+        cmp     R7
+        beq     BrushMaskReuseNextRow
+        nop
+        inc     R6
+        bra     BrushMaskReusePixel
+        nop
+BrushMaskReuseNextRow:
+        with    R4
+        cmp     R8
+        beq     BrushMaskReuseReady
+        nop
+        inc     R4
+        bra     BrushMaskReuseRow
+        nop
+BrushMaskReuseReady:
+        sm      (OCCLUSION_MASK_REMAINING), R5
+        GSU_ABSOLUTE_GOTO .loword(WorldMaskStart)
+.endif
+
+OCCLUSION_MASK_ROM_BRUSH_SCAN = (.defined(PLAYABLE_E1M1_CULL_STREAMED_ALIAS) && .defined(PLAYABLE_MAP_ID) && (BSP_RENDER_SCALE = 2)) || (.defined(PLAYABLE_E1M1_X3_WORLD_CLIP) && (BSP_RENDER_SCALE = 3))
+BrushMaskLink:
+.ifdef PLAYABLE_BRUSH_MASK_POLY_CACHE
+        ; Run cached brush-mask bounds/polygon lookup and Bank-$6F rasterization directly.
+        ibt     R9, #ALIAS_MASK_INFRONT_BANK
+        iwt     R8, #.loword(BrushMaskScanEntryROM)
+        from    R8
+        ljmp    R9
+        nop
+  .if BSP_RENDER_SCALE = 3
+        .res $60 - (* - BrushMaskLink), $01
+        BRUSH_ALIAS_DEPTH_GATE_HELPER
+        .res $76 - (* - BrushMaskLink), $01
+  .endif
+.elseif .defined(OCCLUSION_MASK_RAM_BRUSH_SCAN)
+        ; Scan and rasterize all admitted brush links in bank $70 with a single
+        ; ROM2<->RAM round trip per alias.
+        lm      R5, (OCCLUSION_MASK_LINK)
+        OCCLUSION_MASK_CALL BrushMaskRunAllLinks
+        GSU_ABSOLUTE_GOTO .loword(BrushMaskFinish)
+  .if BSP_RENDER_SCALE = 3
+        ; Keep BrushAliasDepthGate near the tail of the $76 slot so its short
+        ; branch to BrushMaskFinish stays in range and following entries stay fixed.
+        .res $60 - (* - BrushMaskLink), $01
+        BRUSH_ALIAS_DEPTH_GATE_HELPER
+        .res $76 - (* - BrushMaskLink), $01
+  .endif
+.elseif .defined(BRUSH_DEPTH_VIEW_CACHED)
+        lm      R0, (OCCLUSION_MASK_LINK)
+        moves   R0, R0
+        bpl     BrushMaskBrushLink
+        nop
+        GSU_ABSOLUTE_GOTO .loword(WorldMaskLink)
+BrushMaskBrushLink:
+        move    R5, R0
+        OCCLUSION_MASK_CALL BrushMaskRunAllLinks
+        GSU_ABSOLUTE_GOTO .loword(BrushMaskFinish)
+.else
+.if OCCLUSION_MASK_ROM_BRUSH_SCAN
+        ; WorldMaskScan has finished. Walk the frozen brush links in order
+        ; and publish the cursor only when a link needs the raster callback.
+        cache
+        lm      R5, (OCCLUSION_MASK_LINK)
+        lm      R0, (BRUSH_LINK_COUNT)
+        to      R12
+        sub     R5
+        beq     BrushMaskScanDone
+        nop
+        from    R5
+        add     R5
+        add     R0
+        iwt     R7, #BRUSH_LINKS
+        with    R7
+        add     R0
+.if BSP_RENDER_SCALE = 2
+        lm      R3, (OCCLUSION_MASK_DEPTH)
+.endif
+        iwt     R13, #.loword(BrushMaskScanBrush)
+BrushMaskScanBrush:
+        movew   R1, (R7)
+        from    R1
+        add     R1                      ; Sign is the old bit 14, carry bit 15.
+        bpl     BrushMaskAdmit
+        nop
+.if BSP_RENDER_SCALE = 2
+        bcs     BrushMaskSkip
+        nop
+        moves   R3, R3
+        bmi     BrushMaskAdmit       ; Negative raw depth needs the callback.
+        nop
+.else
+        ; The X3 loader already rejects tag 01 for every depth. Tag 11
+        ; would load the descriptor only to return zero from lazy facing.
+.endif
+BrushMaskSkip:
+        with    R7
+        add     #4
+        loop
+        inc     R5
+BrushMaskScanDone:
+        sm      (OCCLUSION_MASK_LINK), R5
+        GSU_ABSOLUTE_GOTO .loword(BrushMaskFinish)
+BrushMaskAdmit:
+        sm      (OCCLUSION_MASK_LINK), R5
+        sm      (BRUSH_CURRENT_LINK), R5
+.else
+        lm      R0, (OCCLUSION_MASK_LINK)
+        moves   R0, R0
+        bpl     BrushMaskBrushLink
+        nop
+        GSU_ABSOLUTE_GOTO .loword(WorldMaskLink)
+BrushMaskBrushLink:
+        lm      R1, (BRUSH_LINK_COUNT)
+        cmp     R1
+        bne     BrushMaskLinkPresent
+        nop
+        GSU_ABSOLUTE_GOTO .loword(BrushMaskFinish)
+BrushMaskLinkPresent:
+        sm      (BRUSH_CURRENT_LINK), R0
+.endif
+        ; Mixed links already bind admitted inline, VSTATIC and external BSP
+        ; slots to their active scene state. All opaque links can occlude an
+        ; alias; excluding QER1 slots lets sprites draw through pickups.
+BrushMaskInline:
+        OCCLUSION_MASK_CALL BrushMaskPrepareRaster
+        moves   R0, R0
+        beq     BrushMaskNextLink
+        nop
+        GSU_ABSOLUTE_GOTO .loword(BrushMaskFinish)
+BrushMaskNextLink:
+        lm      R0, (OCCLUSION_MASK_LINK)
+.if !OCCLUSION_MASK_ROM_BRUSH_SCAN
+        moves   R0, R0
+        bpl     BrushMaskNextBrush
+        nop
+        dec     R0
+        sm      (OCCLUSION_MASK_LINK), R0
+        GSU_ABSOLUTE_GOTO .loword(WorldMaskLink)
+BrushMaskNextBrush:
+.endif
+        inc     R0
+        sm      (OCCLUSION_MASK_LINK), R0
+        GSU_ABSOLUTE_GOTO .loword(BrushMaskLink)
+
+.if !OCCLUSION_MASK_ROM_BRUSH_SCAN
+BrushMaskProjected:
+        OCCLUSION_MASK_CALL BrushMaskRasterize
+        moves   R0, R0
+        beq     BrushMaskRasterNext
+        nop
+        GSU_ABSOLUTE_GOTO .loword(BrushMaskFinish)
+BrushMaskRasterNext:
+        GSU_ABSOLUTE_GOTO .loword(BrushMaskNextLink)
+.elseif BSP_RENDER_SCALE = 3
+        ; Keep the following ROM mask entries at their linked addresses.
+        BRUSH_ALIAS_DEPTH_GATE_HELPER
+        .res $76 - (* - BrushMaskLink), $01
+.endif
+.endif
+
+; A polygon's scanlines and depth samples stay in the deferred RAM overlay.
+.pushseg
+.segment "GSU_ALIAS_VISIBILITY_CODE"
+; Cache the projection, then rasterize it with the same coverage policy as
+; the world painter. Integer projection can bend a face out of Y monotonicity.
+WorldMaskRasterize:
+.if .defined(PLAYABLE_MAP_ID)
+        move    R8, R0
+        WORLD_BOUNDS_ADDRESS
+        moves   R8, R8
+        bne     WorldBoundsPolygon
+        nop
+        ; An empty polygon's inverted X interval rejects every visible alias.
+        iwt     R0, #$00FF
+        movew   (R10), R0
+        bra     WorldBoundsStored
+        nop
+WorldBoundsPolygon:
+  .if ALIAS_MASK_HAS_INFRONT_BANK
+        sm      (ALIAS_VIS_RASTER_RETURN), R11
+    .if BSP_RENDER_SCALE = 3
+        sub     R0
+        sm      (CONVEX_PLANE), R0
+    .endif
+        ibt     R9, #ALIAS_MASK_INFRONT_BANK
+        iwt     R8, #.loword(WorldMaskClassifyAndDispatchROM)
+        from    R8
+        ljmp    R9
+        nop
+WorldBoundsLoopDone:
+WorldBoundsStored:
+        move    R0, R8
+        ret
+        nop
+  .ifdef PLAYABLE_BRUSH_MASK_POLY_CACHE
+BRUSH_MASK_POLY_CURSOR = OCCLUSION_MASK_RECT_LAST_Y + 2
+BRUSH_MASK_POLY_DIR    = OCCLUSION_MASK_RECT_LAST_Y + 4
+BRUSH_MASK_POLY_ARENA  = .max(GSU_BRUSH_MATERIAL_POOL_OFFSET, (.loword(SpriteStreamRequestResume) + 2 + 3) & $FFFC)
+BRUSH_MASK_POLY_BYTES  = .min(254 * 4, (GSU_BRUSH_MATERIAL_POOL_LIMIT - BRUSH_MASK_POLY_ARENA) & $FFFC)
+.assert BRUSH_MASK_POLY_ARENA >= .loword(SpriteStreamRequestResume) + 2, error, "Brush mask poly arena overlaps live sprite stream state"
+.assert BRUSH_MASK_POLY_ARENA >= GSU_BRUSH_MATERIAL_POOL_OFFSET, error, "Brush mask poly arena starts below retired material pool"
+.assert (BRUSH_MASK_POLY_ARENA & 3) = 0, error, "Brush mask poly arena must be 4-byte aligned"
+.assert BRUSH_MASK_POLY_ARENA + BRUSH_MASK_POLY_BYTES <= GSU_BRUSH_MATERIAL_POOL_LIMIT, error, "Brush mask poly arena exceeds retired material pool"
+.assert BRUSH_MASK_POLY_BYTES <= 254 * 4, error, "Brush mask poly arena exceeds 1-byte slot index"
+.assert BRUSH_MASK_POLY_DIR + ((GSU_BRUSH_LINK_CAPACITY + 3) & $FFFC) <= GSU_PROJECTION_CACHE_GUARD_OFFSET, error, "Brush mask poly dir exceeds projection cache guard"
+
+  .if BSP_RENDER_SCALE = 3
+.pushseg
+.segment "GSU_AUX_CODE"
+  .endif
+BrushMaskAcceptHookRAM:
+        lm      R0, (OCCLUSION_MASK_DEPTH)
+        moves   R0, R0
+        bmi     @NegDepth
+        nop
+        ibt     R9, #ALIAS_MASK_INFRONT_BANK
+        iwt     R8, #.loword(BrushMaskCacheStoreAndDispatchROM)
+        from    R8
+        ljmp    R9
+        nop
+@NegDepth:
+        lm      R11, (OCCLUSION_MASK_DEPTH_RETURN)
+        GSU_ABSOLUTE_GOTO BrushMaskRasterize
+
+BrushMaskCacheMissRAM:
+        jal     BrushMaskPrepareRaster
+        nop
+        ibt     R9, #ALIAS_MASK_INFRONT_BANK
+        iwt     R8, #.loword(BrushMaskScanNextROM)
+        from    R8
+        ljmp    R9
+        nop
+
+BrushMaskCacheBailReturnRAM:
+        ibt     R9, #ALIAS_MASK_INFRONT_BANK
+        moves   R0, R0
+        bne     @Covered
+        nop
+        iwt     R8, #.loword(BrushMaskScanNextROM)
+        from    R8
+        ljmp    R9
+        nop
+@Covered:
+        iwt     R8, #.loword(BrushMaskScanDoneROM)
+        from    R8
+        ljmp    R9
+        nop
+  .if BSP_RENDER_SCALE = 3
+.popseg
+  .endif
+  .endif
+  .else
+        iwt     R3, #32767
+        iwt     R4, #-32768
+        iwt     R9, #TEXTURE_SCREEN
+        lm      R12, (CONVEX_SCREEN_COUNT)
+        iwt     R13, #WorldBoundsVertex
+        GSU_ABSOLUTE_GOTO WorldBoundsVertexLoopCached
+WorldBoundsLoopDone:
+        .assert .loword(WorldBoundsLoopDone) >= (.loword(WorldBoundsVertexLoopCached) + $0200), lderror, "WorldBounds epilogue overlaps WorldBoundsVertexLoopCached CBR"
+        ; Exact arithmetic >>7 for Q7 screen X: clamp negative R3 to 0, and use
+        ; 4B (x<<1)>>8 unsigned hib for all non-negative R3/R4 (0..32767).
+        moves   R3, R3
+        bpl     @MinNonNeg
+        nop
+        move    R3, #0
+        bra     WorldBoundsLeftReady
+        nop
+@MinNonNeg:
+        from    R3
+        add     R3
+        to      R3
+        hib
+WorldBoundsLeftReady:
+        moves   R4, R4
+        bmi     WorldBoundsMaxNeg
+        nop
+        from    R4
+        add     R4
+        to      R4
+        hib
+        inc     R4
+        ibt     R0, #BSP_VIEW_WIDTH-1
+        cmp     R4
+        bcs     WorldBoundsRightReady
+        nop
+        move    R4, R0
+WorldBoundsRightReady:
+        lm      R1, (CONVEX_RASTER_Y)
+        lm      R2, (CONVEX_TOP_PTR)
+        moveb   (R10), R3
+        inc     R10
+        moveb   (R10), R4
+        inc     R10
+        moveb   (R10), R1
+        inc     R10
+        moveb   (R10), R2
+        ; Reject newly projected polygons whose exact X bounds miss the alias rect.
+        moves   R4, R4
+        bmi     WorldBoundsDisjoint
+        nop
+        lm      R0, (OCCLUSION_MASK_RECT_FIRST_X)
+        from    R4
+        cmp     R0
+        bcc     WorldBoundsDisjoint
+        nop
+        lm      R0, (OCCLUSION_MASK_RECT_LAST_X)
+        cmp     R3
+        bcc     WorldBoundsDisjoint
+        nop
+    .if BSP_RENDER_SCALE = 2
+        lm      R0, (CONVEX_PLANE)
+        moves   R0, R0
+        beq     WorldMaskConvex
+        nop
+        move    R12, #BSP_GSU_ROM3_BANK
+        from    R0
+        ljmp    R12
+        nop
+    .endif
+WorldMaskConvex:
+        GSU_ABSOLUTE_GOTO BrushMaskRasterize
+WorldBoundsDisjoint:
+WorldBoundsStored:
+        sub     R0
+        ret
+        nop
+WorldBoundsMaxNeg:
+    .repeat 7
+        with    R4
+        asr
+    .endrepeat
+        inc     R4
+        bra     WorldBoundsRightReady
+        nop
+  .endif
+.else
+        move    R8, R0
+        WORLD_BOUNDS_ADDRESS
+        moves   R8, R8
+        bne     WorldBoundsPolygon
+        nop
+        ; An empty polygon's inverted X interval rejects every visible alias.
+        iwt     R0, #$00FF
+        movew   (R10), R0
+        bra     WorldBoundsStored
+        nop
+WorldBoundsPolygon:
+        iwt     R3, #32767
+        iwt     R4, #-32768
+        iwt     R9, #TEXTURE_SCREEN
+        lm      R12, (CONVEX_SCREEN_COUNT)
+        iwt     R13, #WorldBoundsVertex
+        bra     WorldBoundsVertexCache
+        nop
+        .align  GSU_CACHE_LINE_BYTES, $01
+WorldBoundsVertexCache:
+        cache
+WorldBoundsVertex:
+        movew   R0, (R9)
+        cmp     R3
+        MASK_SIGNED_BRANCH $06, WorldBoundsMinReady
+        nop
+        move    R3, R0
+WorldBoundsMinReady:
+        cmp     R4
+        MASK_SIGNED_BRANCH $07, WorldBoundsMaxReady
+        nop
+        move    R4, R0
+WorldBoundsMaxReady:
+        with    R9
+        add     #TEXTURE_SHADE_SCREEN_RECORD_BYTES
+        loop
+        nop
+WorldBoundsLoopDone:
+        ; Exact arithmetic >>7 for Q7 screen X: clamp negative R3 to 0, and use
+        ; 4B (x<<1)>>8 unsigned hib for all non-negative R3/R4 (0..32767).
+        moves   R3, R3
+        bpl     @MinNonNeg
+        nop
+        move    R3, #0
+        bra     WorldBoundsLeftReady
+        nop
+@MinNonNeg:
+        from    R3
+        add     R3
+        to      R3
+        hib
+WorldBoundsLeftReady:
+        moves   R4, R4
+        bmi     WorldBoundsMaxNeg
+        nop
+        from    R4
+        add     R4
+        to      R4
+        hib
+        inc     R4
+        ibt     R0, #BSP_VIEW_WIDTH-1
+        cmp     R4
+        bcs     WorldBoundsRightReady
+        nop
+        move    R4, R0
+WorldBoundsRightReady:
+        lm      R1, (CONVEX_RASTER_Y)
+        lm      R2, (CONVEX_TOP_PTR)
+        moveb   (R10), R3
+        inc     R10
+        moveb   (R10), R4
+        inc     R10
+        moveb   (R10), R1
+        inc     R10
+        moveb   (R10), R2
+  .if BSP_RENDER_SCALE = 2
+        lm      R0, (CONVEX_PLANE)
+        moves   R0, R0
+        beq     WorldMaskConvex
+        nop
+        move    R12, #BSP_GSU_ROM3_BANK
+        from    R0
+        ljmp    R12
+        nop
+  .endif
+WorldMaskConvex:
+        GSU_ABSOLUTE_GOTO BrushMaskRasterize
+WorldBoundsStored:
+        move    R0, R8
+        ret
+        nop
+WorldBoundsMaxNeg:
+  .repeat 7
+        with    R4
+        asr
+  .endrepeat
+        inc     R4
+        bra     WorldBoundsRightReady
+        nop
+.endif
+
+; Keep a brush's whole preparation/raster chain in bank $70. All intermediate
+; routines already live here; repeated ROM round trips only invalidate caches.
+; Projection writes the clip scratch aliased by ALIAS_VIS_RASTER_RETURN, so save
+; the outer link in the depth slot until immediately before rasterization. The
+; pixel-depth routine can then reuse it after the rasterizer saves that link.
+.if !PLAYABLE_ALIAS_MASK_DEPTH_CACHE
+BrushMaskPrepareRaster:
+        sm      (OCCLUSION_MASK_DEPTH_RETURN), R11
+.if (.defined(PLAYABLE_E1M1_CULL_STREAMED_ALIAS) || (.defined(PLAYABLE_START_CULL_STREAMED_ALIAS) && .defined(PLAYABLE_MAP_ID))) && (BSP_RENDER_SCALE = 2)
+        jal     BrushMaskLoadFacing
+.elseif .defined(PLAYABLE_E1M1_X3_WORLD_CLIP) && (BSP_RENDER_SCALE = 3)
+        jal     BrushMaskLoadX3Link
+.else
+        jal     BrushLoadCurrentFragment
+.endif
+        moves   R0, R0
+        beq     BrushMaskPrepareReturn
+        nop
+        ; The mask uses geometry/depth; its S/T fields are deliberately zero.
+        jal     BrushBuildDepthView
+.if ((.defined(PLAYABLE_E1M1_CULL_STREAMED_ALIAS) || .defined(PLAYABLE_START_CULL_STREAMED_ALIAS)) && .defined(PLAYABLE_MAP_ID) && (BSP_RENDER_SCALE = 2)) || (.defined(PLAYABLE_E1M1_X3_WORLD_CLIP) && (BSP_RENDER_SCALE = 3))
+        GSU_ABSOLUTE_GOTO BrushMaskProject
+        .res 15, $01                    ; Keep the later alias overlay entries fixed.
+.else
+        jal     BrushArbiterProjectCurrent
+        nop
+        moves   R0, R0
+        beq     BrushMaskPrepareReturn
+        nop
+.endif
+BrushMaskProjectionAccepted:
+        lm      R11, (OCCLUSION_MASK_DEPTH_RETURN)
+        GSU_ABSOLUTE_GOTO BrushMaskRasterize
+BrushMaskPrepareReturn:
+        lm      R11, (OCCLUSION_MASK_DEPTH_RETURN)
+        ret
+        nop
+
+BrushMaskRasterize:
+        lm      R0, (CONVEX_RASTER_Y)
+        lm      R1, (OCCLUSION_MASK_FIRST_Y)
+        lm      R2, (CONVEX_TOP_PTR)
+        lm      R3, (OCCLUSION_MASK_RECT_LAST_Y)
+        sm      (ALIAS_VIS_RASTER_RETURN), R11
+        cmp     R1
+        bcs     BrushMaskFirstYReady
+        nop
+        move    R0, R1
+BrushMaskFirstYReady:
+        move    R1, R0
+        from    R2
+        cmp     R3
+        bcc     BrushMaskLastYReady
+        nop
+        move    R2, R3
+BrushMaskLastYReady:
+        from    R2
+        sub     R1
+        bpl     BrushMaskRowsPresent
+        nop
+        GSU_ABSOLUTE_GOTO BrushMaskNextPolygon
+.endif
+BrushMaskRowsPresent:
+        sm      (OCCLUSION_MASK_Y), R1
+        sm      (OCCLUSION_MASK_LAST_Y), R2
+.if (.defined(PLAYABLE_E1M1_CULL_STREAMED_ALIAS) || .defined(PLAYABLE_START_CULL_STREAMED_ALIAS)) && .defined(PLAYABLE_MAP_ID) && (BSP_RENDER_SCALE = 2)
+        .assert CONVEX_VERTEX_CAPACITY < 64, error, "Mask count must match the packed brush count"
+        ; Set the screen base once. Both projected edge cursors stay live
+        ; until the mask finishes this polygon.
+        iwt     R0, #TEXTURE_SCREEN
+        sm      (TEXTURE_EDGE_WALK_SCREEN_START), R0
+        sub     R0
+        sm      (BRUSH_ARB_CANDIDATE_CURSOR), R0
+        bra     BrushMaskRow
+        nop
+.if !PLAYABLE_ALIAS_MASK_DEPTH_CACHE
+        .res $24 - (* - BrushMaskRowsPresent), $01
+.endif
+.elseif .defined(PLAYABLE_BRUSH_PROJECTED_X_BOUNDS)
+        GSU_ABSOLUTE_GOTO BrushCheckProjectedBounds
+.if !PLAYABLE_ALIAS_MASK_DEPTH_CACHE
+        .res $1D - (* - BrushMaskRowsPresent), $01
+.endif
+.elseif .defined(PLAYABLE_E1M1_X3_WORLD_CLIP) && .defined(PLAYABLE_MAP_ID) && (BSP_RENDER_SCALE = 3)
+        .assert CONVEX_VERTEX_CAPACITY < 64, error, "Mask count must match the packed brush count"
+        ; Set the screen base once and walk directly from TEXTURE_SCREEN,
+        ; avoiding BrushArbiterStoreCurrent and per-row candidate setup on X3.
+        iwt     R0, #TEXTURE_SCREEN
+        sm      (TEXTURE_EDGE_WALK_SCREEN_START), R0
+        sub     R0
+        sm      (BRUSH_ARB_CANDIDATE_CURSOR), R0
+        bra     BrushMaskRow
+        nop
+.else
+        move    R0, #0
+        sm      (BRUSH_ARB_METADATA_COUNT), R0
+        sm      (BRUSH_ARB_GROUP_MAX_Y), R0
+        move    R0, #BSP_VIEW_HEIGHT
+        sm      (BRUSH_ARB_GROUP_MIN_Y), R0
+        iwt     R0, #OCCLUSION_MASK_SCREEN
+        sm      (BRUSH_ARB_SCREEN_CURSOR), R0
+        jal     BrushArbiterStoreCurrent
+        nop
+.endif
+
+.if ALIAS_MASK_HAS_INFRONT_BANK
+.pushseg
+.segment "GSU_BRUSH_CODE"
+BrushMaskStraddleMixedExitRAM:
+        moves   R0, R0
+        bne     @StraddleResumeEmit
+        nop
+        sub     R0
+        sm      (BRUSH_ARB_CANDIDATE_CURSOR), R0
+        lm      R0, (TEXTURE_LEFT_S)
+        moves   R0, R0
+        bpl     @StraddleNextBatch
+        nop
+        GSU_ABSOLUTE_GOTO BrushMaskNextPolygon
+@StraddleNextBatch:
+        iwt     R8, #.loword(AliasMaskStraddleNextBatchROM)
+        bra     @StraddleLjmpBank6F
+        nop
+@StraddleResumeEmit:
+        iwt     R8, #.loword(AliasMaskStraddleEmitResumeROM)
+@StraddleLjmpBank6F:
+        ibt     R9, #ALIAS_MASK_INFRONT_BANK
+        move    R0, #BSP_GSU_ROM2_BANK
+        romb
+        from    R8
+        ljmp    R9
+        nop
+.segment "GSUCODE"
+BrushMaskDepthRowDoneE1M2:
+        lm      R9, (BRUSH_ARB_CANDIDATE_CURSOR)
+        moves   R9, R9
+  .if (BSP_RENDER_SCALE = 2) && (PLAYABLE_MAP_ID <> PLAYABLE_E1M2_MAP_ID)
+        beq     @StraddleRowNext
+        nop
+        GSU_ABSOLUTE_GOTO BrushMaskStraddleMixedLoopRAM
+@StraddleRowNext:
+        GSU_ABSOLUTE_GOTO BrushMaskNextRow
+.segment "GSU_ALIAS_VISIBILITY_CODE"
+  .else
+        bne     BrushMaskStraddleMixedLoopRAM
+        nop
+        GSU_ABSOLUTE_GOTO BrushMaskNextRow
+  .endif
+BrushMaskStraddleMixedLoopRAM:
+        ; Drain consecutive mixed-depth rows from OCCLUSION_MASK_SCREEN while
+        ; keeping BrushMaskPixel cached in bank $70 (R9 = cursor on entry).
+        movew   R0, (R9)
+        moves   R0, R0
+        bmi     @StraddleUnpack
+        nop
+        GSU_ABSOLUTE_GOTO BrushMaskStraddleMixedExitRAM
+@StraddleUnpack:
+        inc     R9
+        inc     R9
+        to      R1
+        lob                             ; R1 = y (0..95)
+        sm      (OCCLUSION_MASK_Y), R1
+        hib
+        and     #1                      ; 0=brush mixed, 1=world mixed
+        sm      (OCCLUSION_MASK_WORLD_ROW_MODE), R0
+        movew   R0, (R9)
+        inc     R9
+        inc     R9
+        to      R1
+        lob
+        sm      (OCCLUSION_MASK_X), R1
+        hib
+        sm      (OCCLUSION_MASK_LAST_X), R0
+        movew   R0, (R9)
+        inc     R9
+        inc     R9
+        sm      (CONVEX_MIN_X), R0
+        movew   R2, (R9)
+        inc     R9
+        inc     R9
+        sm      (BRUSH_ARBITER_SCREEN_DEN), R2
+        movew   R0, (R9)
+        inc     R9
+        inc     R9
+        sm      (TEXTURE_BASE_DEPTH), R0
+        movew   R0, (R9)
+        inc     R9
+        inc     R9
+        sm      (TEXTURE_DELTA_DEPTH), R0
+        sm      (BRUSH_ARB_CANDIDATE_CURSOR), R9
+        moves   R2, R2
+        beq     @StraddleDenZero
+        nop
+        jal     TexturePrepareDivideQ12
+@StraddleDenZero:
+        ibt     R5, #0
+        GSU_ABSOLUTE_GOTO BrushMaskCursorStart
+.popseg
+.elseif (!.defined(PLAYABLE_MAP_ID)) && (BSP_RENDER_SCALE = 2) && .defined(QC_OGRE_FIRE)
+.pushseg
+.segment "GSU_BRUSH_CODE"
+        .res    44, $01                 ; Match relocated BrushMaskStraddleMixedExitRAM for P_GSU_BRUSH_CODE sizing.
+.segment "GSUCODE"
+        .res    112, $01                ; Match relocated BrushMaskDepthRowDoneE1M2 + BrushMaskStraddleMixedLoopRAM for P_GSUCODE.
+.popseg
+.endif
+
+BrushMaskRow:
+.if .defined(PLAYABLE_MAP_ID)
+  .if OCCLUSION_MASK_BATCH_WORLD_CLAIMS && .defined(PLAYABLE_EMPTY_COMPOSED)
+    .if (BSP_RENDER_SCALE = 2) || ALIAS_MASK_HAS_INFRONT_BANK
+        ; Slim all-behind pre-classifier in bank $70: behind brushes exit with
+        ; zero cache flushes; all-behind world jumps to ROM0; with Bank-$6F
+        ; in-front/straddle support, any vertex <= OCCLUSION_MASK_DEPTH dispatches straight to bank $6F.
+        lm      R1, (OCCLUSION_MASK_DEPTH)
+        moves   R1, R1
+        bmi     BrushMaskRowFallbackRAM
+        nop
+        iwt     R9, #TEXTURE_SCREEN + 8
+        lm      R12, (CONVEX_SCREEN_COUNT)
+        iwt     R13, #@SlimDepthLoop
+@SlimDepthLoop:
+        movew   R0, (R9)
+        moves   R0, R0
+        bmi     BrushMaskRowFallbackRAM
+        nop
+        from    R1
+        cmp     R0
+      .if ALIAS_MASK_HAS_INFRONT_BANK
+        bcs     @SlimGoBank6F
+        nop
+      .else
+        bcs     BrushMaskRowFallbackRAM
+        nop
+      .endif
+        with    R9
+        add     #TEXTURE_SHADE_SCREEN_RECORD_BYTES
+        loop
+        nop
+        lm      R0, (OCCLUSION_MASK_LINK)
+        moves   R0, R0
+        bpl     @SlimBehindBrushSkip
+        nop
+        ibt     R9, #PLAYABLE_MAP_ID
+        iwt     R8, #.loword(AliasMaskPolygonEntryROM)
+@SlimLjmpRom:
+        move    R0, #BSP_GSU_ROM2_BANK
+        romb
+        from    R8
+        ljmp    R9
+        nop
+      .if ALIAS_MASK_HAS_INFRONT_BANK
+@SlimGoBank6F:
+        ibt     R9, #ALIAS_MASK_INFRONT_BANK
+        iwt     R8, #.loword(AliasMaskBank6FDispatchROM)
+        bra     @SlimLjmpRom
+        nop
+      .endif
+@SlimBehindBrushSkip:
+        GSU_ABSOLUTE_GOTO BrushMaskNextPolygon
+    .else
+        ibt     R9, #PLAYABLE_MAP_ID
+        iwt     R8, #.loword(AliasMaskPolygonEntryROM)
+        from    R8
+        ljmp    R9
+        nop
+    .endif
+BrushMaskRowFallbackRAM:
+  .endif
+.else
+  .if (BSP_RENDER_SCALE = 2)
+        .res    80, $01                 ; Match relocated pre-classifier (+ E1M2 NextRow hook) for P_GSU_ALIAS_VISIBILITY_CODE.
+  .endif
+.endif
+.if ((.defined(PLAYABLE_E1M1_CULL_STREAMED_ALIAS) || .defined(PLAYABLE_START_CULL_STREAMED_ALIAS)) && .defined(PLAYABLE_MAP_ID) && (BSP_RENDER_SCALE = 2)) || .defined(PLAYABLE_BRUSH_PROJECTED_X_BOUNDS) || (.defined(PLAYABLE_E1M1_X3_WORLD_CLIP) && .defined(PLAYABLE_MAP_ID) && (BSP_RENDER_SCALE = 3))
+        ; Prime TextureCacheActiveEdgeShaded once per polygon; BrushMaskNextRow
+        ; re-enters at BrushMaskRowR0 with CBR=$DE00 and R0=OCCLUSION_MASK_Y live.
+        jal     TextureCacheActiveEdgeShaded
+.endif
+        lm      R0, (OCCLUSION_MASK_Y)
+BrushMaskRowR0:
+        BSP_SCALE_LOGICAL_TO_Q7 R0
+        ibt     R1, #64
+        add     R1
+        sm      (CONVEX_SAMPLE_Y), R0
+.if (.defined(PLAYABLE_E1M1_CULL_STREAMED_ALIAS) || .defined(PLAYABLE_START_CULL_STREAMED_ALIAS)) && .defined(PLAYABLE_MAP_ID) && (BSP_RENDER_SCALE = 2)
+        jal     BrushArbiterPrepareMaskSpan
+.elseif .defined(PLAYABLE_BRUSH_PROJECTED_X_BOUNDS) || (.defined(PLAYABLE_E1M1_X3_WORLD_CLIP) && .defined(PLAYABLE_MAP_ID) && (BSP_RENDER_SCALE = 3))
+BrushMaskSpanSetup:
+        jal     BrushArbiterPrepareMaskSpan
+        bne     BrushMaskSpanPresent
+        nop
+        GSU_ABSOLUTE_GOTO .loword(BrushMaskNextRow)
+        .res $0D - (* - BrushMaskSpanSetup), $01
+.else
+        iwt     R10, #GSU_BRUSH_ARBITER_METADATA_OFFSET
+        sm      (BRUSH_ARB_CANDIDATE_CURSOR), R10
+        jal     BrushArbiterPrepareCandidateSpan
+.endif
+        bne     BrushMaskSpanPresent
+        nop
+        GSU_ABSOLUTE_GOTO .loword(BrushMaskNextRow)
+BrushMaskSpanPresent:
+.if OCCLUSION_MASK_BATCH_WORLD_CLAIMS && .defined(PLAYABLE_EMPTY_COMPOSED)
+        ; BrushArbiterPrepareCandidateSpan preserves R1=TEXTURE_SPAN_X,
+        ; R3=TEXTURE_SPAN_END_X, R6=CONVEX_MIN_X, R7=CONVEX_MAX_X.
+        ; Batch rect-bound reads and reject empty clips before any RAM store.
+        lm      R2, (OCCLUSION_MASK_RECT_FIRST_X)
+        lm      R0, (OCCLUSION_MASK_RECT_LAST_X)
+        from    R2
+        cmp     R1
+        bcs     BrushMaskFirstXReady
+        nop
+        move    R2, R1
+BrushMaskFirstXReady:
+        cmp     R3
+        bcc     BrushMaskLastXReady
+        nop
+        move    R0, R3
+BrushMaskLastXReady:
+        cmp     R2
+        bpl     BrushMaskSpanReady
+        nop
+        GSU_ABSOLUTE_GOTO .loword(BrushMaskNextRow)
+BrushMaskSpanReady:
+        ; Compute den = R7 - R6 first so R6=first_x and R7=last_x survive
+        ; OcclusionMaskClassifyRowDepthExt into WorldMaskClaimBytes / OcclusionMaskInFrontBytes.
+        to      R8
+        from    R7
+        sub     R6
+        move    R6, R2
+        move    R7, R0
+        lm      R5, (TEXTURE_LEFT_SHADE)
+        lm      R3, (TEXTURE_RIGHT_SHADE)
+        lm      R4, (OCCLUSION_MASK_LINK)
+        moves   R2, R8
+        bne     BrushMaskCallRowDepth
+        nop
+        sm      (OCCLUSION_MASK_X), R6
+        sm      (OCCLUSION_MASK_LAST_X), R7
+        sm      (TEXTURE_BASE_DEPTH), R5
+        from    R3
+        sub     R5
+        sm      (TEXTURE_DELTA_DEPTH), R0
+        sm      (BRUSH_ARBITER_SCREEN_DEN), R2
+        ibt     R5, #0
+        moves   R4, R4
+        bpl     BrushMaskZeroBrush
+        nop
+        inc     R5
+BrushMaskZeroBrush:
+        sm      (OCCLUSION_MASK_WORLD_ROW_MODE), R5
+        bra     BrushMaskCursorStart
+        nop
+BrushMaskCallRowDepth:
+        jal     OcclusionMaskClassifyRowDepthExt
+BrushMaskCursorStart:
+        ; Fast paths (R5=3 behind-world, 4/5 in-front) keep R6=first_x and
+        ; R7=last_x live in registers with zero RAM round trips. Fallback paths
+        ; (R5=0/1) saved OCCLUSION_MASK_X because packed Q12 misses clobber R6.
+        from    R5
+        lsr
+        bne     BrushMaskFastRow
+        nop
+        lm      R6, (OCCLUSION_MASK_X)
+BrushMaskFastRow:
+        move    R2, R6
+        lm      R0, (OCCLUSION_MASK_Y)
+        OCCLUSION_MASK_BIT , 1, R6
+        from    R5
+        lsr
+        beq     BrushMaskPixel
+        nop
+        GSU_ABSOLUTE_GOTO WorldMaskClaimBytes
+.else
+        ; BrushArbiterPrepareCandidateSpan preserves R1=TEXTURE_SPAN_X and R3=TEXTURE_SPAN_END_X.
+        lm      R0, (OCCLUSION_MASK_RECT_FIRST_X)
+        cmp     R1
+        bcs     BrushMaskFirstXReady
+        nop
+        move    R0, R1
+BrushMaskFirstXReady:
+        sm      (OCCLUSION_MASK_X), R0
+        move    R2, R0
+        lm      R0, (OCCLUSION_MASK_RECT_LAST_X)
+        cmp     R3
+        bcc     BrushMaskLastXReady
+        nop
+        move    R0, R3
+BrushMaskLastXReady:
+        sm      (OCCLUSION_MASK_LAST_X), R0
+        sub     R2
+        bpl     BrushMaskSpanReady
+        nop
+        GSU_ABSOLUTE_GOTO .loword(BrushMaskNextRow)
+BrushMaskSpanReady:
+  .if OCCLUSION_MASK_BATCH_WORLD_CLAIMS
+        move    R8, R0
+  .endif
+        lm      R0, (TEXTURE_LEFT_SHADE)
+        sm      (TEXTURE_BASE_DEPTH), R0
+        lm      R1, (TEXTURE_RIGHT_SHADE)
+        with    R1
+        sub     R0
+        sm      (TEXTURE_DELTA_DEPTH), R1
+        ; The edge walker returns ordered Q7 endpoints in R6/R7. Flat
+        ; skips the CONVEX_MAX_X store when the edges need no swap.
+        from    R7
+        to      R2
+        sub     R6
+        sm      (BRUSH_ARBITER_SCREEN_DEN), R2
+        lm      R0, (OCCLUSION_MASK_LINK)
+        moves   R0, R0
+        bpl     BrushMaskPrepareBrushRow
+        nop
+        move    R0, #1
+        sm      (OCCLUSION_MASK_WORLD_ROW_MODE), R0
+        moves   R2, R2
+        beq     BrushMaskCursorStart
+        nop
+        jal     WorldMaskPrepareRowDepth
+        bra     BrushMaskCursorStart
+        nop
+BrushMaskPrepareBrushRow:
+        sub     R0
+        sm      (OCCLUSION_MASK_WORLD_ROW_MODE), R0
+        moves   R2, R2
+        beq     BrushMaskCursorStart
+        nop
+        jal     BrushMaskPrepareRowDepth
+BrushMaskCursorStart:
+        ; Both bitplanes share a row stride. Keep its byte offset and bit in
+        ; R6/R1, saving them only around the depth helpers that clobber them.
+        lm      R0, (OCCLUSION_MASK_Y)
+        lm      R2, (OCCLUSION_MASK_X)
+        OCCLUSION_MASK_BIT , 1, R6
+  .if OCCLUSION_MASK_BATCH_WORLD_CLAIMS
+        lm      R0, (OCCLUSION_MASK_WORLD_ROW_MODE)
+        moves   R0, R0
+        beq     BrushMaskDepthPixel
+        lsr
+        beq     BrushMaskWorldPixel
+        nop
+        moves   R8, R8
+        beq     BrushMaskWorldPixel
+        nop
+        GSU_ABSOLUTE_GOTO WorldMaskClaimBytes
+  .endif
+.endif
+.if PLAYABLE_ALIAS_MASK_DEPTH_CACHE
+.align 16, $01
+BrushMaskPixel:
+AliasMaskDepthSpanStart:
+        cache
+AliasMaskDepthPixelLoop:
+        lm      R0, (OCCLUSION_MASK_WORLD_ROW_MODE)
+        moves   R0, R0
+        beq     AliasMaskDepthTest
+        nop
+        iwt     R10, #OCCLUSION_MASK_WORLD_BITS
+        with    R10
+        add     R6
+        moveb   R0, (R10)
+        to      R3
+        and     R1
+        beq     AliasMaskDepthWorldUnclaimed
+        nop
+        GSU_ABSOLUTE_GOTO AliasMaskDepthNextPixel
+AliasMaskDepthWorldUnclaimed:
+        or      R1
+        moveb   (R10), R0
+        lm      R0, (OCCLUSION_MASK_WORLD_REMAINING)
+        dec     R0
+        sm      (OCCLUSION_MASK_WORLD_REMAINING), R0
+        lm      R0, (OCCLUSION_MASK_WORLD_ROW_MODE)
+        dec     R0
+        beq     AliasMaskDepthTest
+        nop
+        GSU_ABSOLUTE_GOTO AliasMaskDepthNextPixel
+AliasMaskDepthTest:
+        sm      (OCCLUSION_MASK_CURSOR_SAVED_OFFSET), R6
+        sm      (OCCLUSION_MASK_CURSOR_SAVED_BIT), R1
+        lm      R0, (OCCLUSION_MASK_X)
+        BSP_SCALE_LOGICAL_TO_Q7 R0
+        ibt     R1, #64
+        add     R1
+        lm      R1, (CONVEX_MIN_X)
+        sub     R1
+        bpl     AliasMaskDepthNumPos
+        nop
+        sub     R0
+AliasMaskDepthNumPos:
+        lm      R2, (BRUSH_ARBITER_SCREEN_DEN)
+        moves   R2, R2
+        bne     AliasMaskDepthDenPresent
+        nop
+        move    R3, #0
+        bra     AliasMaskDepthFactorReady
+        nop
+AliasMaskDepthDenPresent:
+        move    R8, R0
+        from    R8
+        sub     R2
+        bmi     AliasMaskDepthScreenDiv
+        nop
+        iwt     R3, #4096
+        bra     AliasMaskDepthFactorReady
+        nop
+AliasMaskDepthScreenDiv:
+        move    R9, R2
+        lm      R12, (TEXTURE_RECIPROCAL_HIGH)
+        lm      R13, (TEXTURE_RECIPROCAL_LOW)
+        jal     AliasMaskDepthQ12Mul
+AliasMaskDepthFactorReady:
+        lm      R5, (TEXTURE_BASE_DEPTH)
+        from    R3
+        add     R3
+        add     R0
+        to      R6
+        add     R0
+        bpl     AliasMaskDepthScaledProducts
+        nop
+        move    R12, R5
+        lm      R7, (TEXTURE_DELTA_DEPTH)
+        move    R1, R7
+        bra     AliasMaskDepthProductsReady
+        nop
+AliasMaskDepthScaledProducts:
+        BSP_SIGNED_MUL_SCALED8_SHIFT12 R5
+        move    R12, R0
+        lm      R7, (TEXTURE_DELTA_DEPTH)
+        BSP_SIGNED_MUL_SCALED8_SHIFT_TRUNC12 R7
+        move    R1, R0
+AliasMaskDepthProductsReady:
+        to      R2
+        from    R5
+        add     R7
+        with    R2
+        sub     R1
+        from    R12
+        cmp     R2
+        bne     AliasMaskDepthPerspDiv
+        nop
+        iwt     R3, #4096
+        bra     AliasMaskDepthFinish
+        nop
+AliasMaskDepthPerspDiv:
+        move    R8, R12
+        move    R9, R2
+        iwt     R4, #GSU_DIVIDE_Q12_HOT_MIRROR_LOOKUP_ENTRIES + 1
+        from    R2
+        sub     R4
+        bcs     AliasMaskDepthPerspMiss
+        from    R2
+        add     R2
+        add     R0
+        iwt     R4, #GSU_DIVIDE_Q12_HOT_MIRROR_OFFSET - GSU_DIVIDE_Q12_RECIPROCAL_ENTRY_BYTES
+        with    R4
+        add     R0
+        sub     R0
+        ramb
+        movew   R12, (R4)
+        inc     R4
+        inc     R4
+        movew   R13, (R4)
+        inc     R0
+        ramb
+AliasMaskDepthPerspLoaded:
+        iwt     R11, #.loword(AliasMaskDepthFinish)
+AliasMaskDepthQ12Mul:
+        move    R6, R12
+        from    R8
+        lmult
+        move    R3, R4
+        move    R6, R13
+        from    R8
+        lmult
+        with    R4
+        add     R4
+        rol
+        with    R3
+        add     R0
+        from    R4
+        lsr
+        sub     R8
+        bcs     AliasMaskDepthQ12Done
+        nop
+        GSU_ABSOLUTE_GOTO TextureDivideQ12CorrectionCold
+AliasMaskDepthQ12Done:
+        jmp     R11
+        nop
+AliasMaskDepthPerspMiss:
+        iwt     R10, #.loword(AliasMaskDepthPerspLoaded)
+        GSU_ABSOLUTE_GOTO TextureDivideQ12HotMirrorMissCold
+AliasMaskDepthFinish:
+        BSP_SIGNED_MUL_UNIT_FACTOR_TRUNC12 R7, R3
+        with    R5
+        add     R0
+        lm      R6, (OCCLUSION_MASK_CURSOR_SAVED_OFFSET)
+        lm      R1, (OCCLUSION_MASK_CURSOR_SAVED_BIT)
+        lm      R0, (OCCLUSION_MASK_DEPTH)
+        sub     R5
+        bmi     AliasMaskDepthNextPixel
+        nop
+        iwt     R10, #OCCLUSION_MASK_BITS
+        with    R10
+        add     R6
+        moveb   R0, (R10)
+        to      R3
+        and     R1
+        bne     AliasMaskDepthNextPixel
+        nop
+        or      R1
+        moveb   (R10), R0
+        lm      R0, (OCCLUSION_MASK_CEILING)
+        cmp     R5
+        bcs     AliasMaskDepthCeilingReady
+        nop
+        sm      (OCCLUSION_MASK_CEILING), R5
+AliasMaskDepthCeilingReady:
+        lm      R0, (OCCLUSION_MASK_REMAINING)
+        dec     R0
+        sm      (OCCLUSION_MASK_REMAINING), R0
+        bne     AliasMaskDepthNextPixel
+        nop
+        GSU_ABSOLUTE_GOTO BrushMaskRasterCovered
+AliasMaskDepthNextPixel:
+        lm      R0, (OCCLUSION_MASK_X)
+        lm      R2, (OCCLUSION_MASK_LAST_X)
+        cmp     R2
+        beq     AliasMaskDepthRowDone
+        inc     R0
+        sm      (OCCLUSION_MASK_X), R0
+        with    R1
+        add     R1
+        with    R1
+        lob
+        bne     AliasMaskDepthLoopBack
+        nop
+        inc     R6
+        move    R1, #1
+AliasMaskDepthLoopBack:
+        GSU_ABSOLUTE_GOTO AliasMaskDepthSpanStart
+AliasMaskDepthRowDone:
+.if ALIAS_MASK_HAS_INFRONT_BANK
+        GSU_ABSOLUTE_GOTO BrushMaskDepthRowDoneE1M2
+.else
+        GSU_ABSOLUTE_GOTO BrushMaskNextRow
+.endif
+AliasMaskDepthSpanEnd:
+.assert AliasMaskDepthSpanEnd - AliasMaskDepthSpanStart <= 512, error, "AliasMaskDepthSpan exceeds 512B CACHE window"
+.else
+BrushMaskPixel:
+        lm      R0, (OCCLUSION_MASK_WORLD_ROW_MODE)
+        moves   R0, R0
+        beq     BrushMaskDepthPixel
+        nop
+BrushMaskWorldPixel:
+        iwt     R10, #OCCLUSION_MASK_WORLD_BITS
+        with    R10
+        add     R6
+        moveb   R0, (R10)
+        to      R3
+        and     R1
+        beq     WorldMaskPixelUnclaimed
+        nop
+        GSU_ABSOLUTE_GOTO BrushMaskNextPixel
+WorldMaskPixelUnclaimed:
+        or      R1
+        moveb   (R10), R0
+        lm      R0, (OCCLUSION_MASK_WORLD_REMAINING)
+        dec     R0
+        sm      (OCCLUSION_MASK_WORLD_REMAINING), R0
+        lm      R0, (OCCLUSION_MASK_WORLD_ROW_MODE)
+        dec     R0
+        beq     BrushMaskDepthPixel
+        nop
+        GSU_ABSOLUTE_GOTO BrushMaskNextPixel
+BrushMaskDepthPixel:
+        sm      (OCCLUSION_MASK_CURSOR_SAVED_OFFSET), R6
+        sm      (OCCLUSION_MASK_CURSOR_SAVED_BIT), R1
+        lm      R0, (OCCLUSION_MASK_X)
+        BSP_SCALE_LOGICAL_TO_Q7 R0
+        ibt     R1, #64
+        add     R1
+        lm      R1, (CONVEX_MIN_X)
+        sub     R1
+        bpl     BrushMaskNumeratorPositive
+        nop
+        sub     R0
+BrushMaskNumeratorPositive:
+        jal     BrushMaskDepth
+        lm      R6, (OCCLUSION_MASK_CURSOR_SAVED_OFFSET)
+        lm      R1, (OCCLUSION_MASK_CURSOR_SAVED_BIT)
+        lm      R0, (OCCLUSION_MASK_DEPTH)
+        sub     R5
+        bmi     BrushMaskNextPixel
+        nop
+        iwt     R10, #OCCLUSION_MASK_BITS
+        with    R10
+        add     R6
+        moveb   R0, (R10)
+        to      R3
+        and     R1
+        bne     BrushMaskNextPixel
+        nop
+        or      R1
+        moveb   (R10), R0
+        lm      R0, (OCCLUSION_MASK_CEILING)
+        cmp     R5
+        bcs     BrushMaskCeilingReady
+        nop
+        sm      (OCCLUSION_MASK_CEILING), R5
+BrushMaskCeilingReady:
+        lm      R0, (OCCLUSION_MASK_REMAINING)
+        dec     R0
+        sm      (OCCLUSION_MASK_REMAINING), R0
+        bne     BrushMaskNextPixel
+        nop
+        GSU_ABSOLUTE_GOTO BrushMaskRasterCovered
+BrushMaskNextPixel:
+        lm      R0, (OCCLUSION_MASK_X)
+        lm      R2, (OCCLUSION_MASK_LAST_X)
+        cmp     R2
+        beq     BrushMaskNextRow
+        inc     R0
+        sm      (OCCLUSION_MASK_X), R0
+        with    R1
+        add     R1
+        with    R1
+        lob
+        bne     BrushMaskCursorReady
+        nop
+        inc     R6
+        move    R1, #1
+BrushMaskCursorReady:
+        GSU_ABSOLUTE_GOTO .loword(BrushMaskPixel)
+BrushMaskNextRow:
+        lm      R0, (OCCLUSION_MASK_Y)
+        lm      R1, (OCCLUSION_MASK_LAST_Y)
+        cmp     R1
+        beq     BrushMaskNextPolygon
+        inc     R0
+        sm      (OCCLUSION_MASK_Y), R0
+        GSU_ABSOLUTE_GOTO .loword(BrushMaskRowR0)
+BrushMaskNextPolygon:
+        sub     R0
+BrushMaskRasterReturn:
+        lm      R11, (ALIAS_VIS_RASTER_RETURN)
+        ret
+        nop
+BrushMaskRasterCovered:
+        move    R0, #1
+        bra     BrushMaskRasterReturn
+        nop
+
+; Behind-alias world spans still claim final painter ownership. Only their
+; division is skipped; invalid endpoints retain the exact existing math.
+WorldMaskPrepareRowDepth:
+.if OCCLUSION_MASK_BATCH_WORLD_CLAIMS && .defined(PLAYABLE_EMPTY_COMPOSED)
+        GSU_ABSOLUTE_GOTO WorldMaskPrepareRowDepthExt
+.else
+        moves   R2, R2
+        bmi     @Prepare
+        nop
+        lm      R0, (TEXTURE_BASE_DEPTH)
+        lm      R3, (TEXTURE_RIGHT_SHADE)
+        to      R4
+        from    R0
+        or      R3
+        bmi     @Prepare
+        nop
+        lm      R1, (OCCLUSION_MASK_DEPTH)
+        from    R1
+        sub     R0
+        bcs     @Prepare
+        from    R1
+        sub     R3
+        bcs     @Prepare
+        nop
+        move    R0, #3
+        sm      (OCCLUSION_MASK_WORLD_ROW_MODE), R0
+        ret
+        nop
+@Prepare:
+        GSU_ABSOLUTE_GOTO TexturePrepareDivideQ12
+.endif
+.endif
+
+.popseg
+
+WorldMaskStart:
+        ; Preserve texture/convex/visibility state and mixed-token cursors only
+        ; when occluder rasterization is actually required.
+        jal     OcclusionMaskSaveState
+        ; Claims are fresh after both mask clear and monotonic-depth reuse.
+        ; Every access is clipped to this contiguous active-Y stripe.
+        lm      R0, (OCCLUSION_MASK_FIRST_Y)
+        move    R1, R0
+  .repeat 4
+        add     R0
+  .endrepeat
+        iwt     R10, #OCCLUSION_MASK_WORLD_BITS
+        with    R10
+        add     R0
+        lm      R12, (OCCLUSION_MASK_RECT_LAST_Y)
+        with    R12
+        sub     R1
+        inc     R12
+        with    R12
+        add     R12
+        with    R12
+        add     R12
+        sub     R0
+        jal     OcclusionMaskFillWords
+        lm      R0, (GSU_TELEMETRY_PACKET_FACE_COUNT)
+        iwt     R1, #$8000
+        or      R1
+        dec     R0
+        sm      (OCCLUSION_MASK_LINK), R0
+WorldMaskLink:
+        OCCLUSION_MASK_CALL WorldMaskScan
+        moves   R0, R0
+        bne     BrushMaskFinish
+        nop
+        lm      R0, (BRUSH_OVERLAY_FLAGS)
+        and     #BSP_OVERLAY_DYNAMIC_BRUSHES
+        beq     BrushMaskFinish
+        nop
+WorldMaskBrushes:
+        BRUSH_ALIAS_BEGIN_BRUSH_SCAN
+BrushMaskFinish:
+        ; Only the alias pixel-loop save block in CLIP_V0_RIGHT..CLIP_B_RIGHT
+        ; (14 words / 28 bytes) is live across AliasRenderBillboard and
+        ; clobbered by WorldMaskScan / BrushMask.
+        .assert ALIAS_VIS_VISIBILITY_RETURN = CLIP_V0_RIGHT, error, "OcclusionMaskSaveState expects ALIAS_VIS_VISIBILITY_RETURN at CLIP_V0_RIGHT"
+        .assert ALIAS_VIS_SAVED_R13 + 2 <= CLIP_V0_RIGHT + 28, error, "OcclusionMaskSaveState save window omits ALIAS_VIS_SAVED_R13"
+        OCCLUSION_MASK_COPY OCCLUSION_MASK_BACKUP, CLIP_V0_RIGHT, 14
+BrushMaskRead:
+.if ((.defined(PLAYABLE_E1M1_CULL_STREAMED_ALIAS) || .defined(PLAYABLE_START_CULL_STREAMED_ALIAS)) && .defined(PLAYABLE_MAP_ID) && ((BSP_RENDER_SCALE = 2) || (.defined(PLAYABLE_E1M1_X3_WORLD_CLIP) && (BSP_RENDER_SCALE = 3))))
+        lm      R0, (ALIAS_DEST_Y)
+        .repeat 4
+        add     R0
+        .endrepeat
+        move    R8, R0
+        lm      R2, (ALIAS_VIS_SAVED_R12)
+        from    R2
+        and     #7
+        iwt     R10, #GSU_PACKET_BIT_MASK_OFFSET
+        with    R10
+        add     R0
+        moveb   R1, (R10)
+        from    R2
+        lsr
+        lsr
+        lsr
+        add     R8
+        iwt     R10, #OCCLUSION_MASK_BITS
+        with    R10
+        add     R0
+        moveb   R0, (R10)
+        and     R1
+.else
+        lm      R0, (ALIAS_DEST_Y)
+        lm      R2, (ALIAS_VIS_SAVED_R12)
+        OCCLUSION_MASK_BIT
+        move    R0, #0
+        moveb   R0, (R10)
+        and     R1
+.endif
+        beq     BrushMaskVisible
+        nop
+        move    R0, #0
+        bra     BrushMaskReturn
+        nop
+BrushMaskVisible:
+        move    R0, #1
+BrushMaskReturn:
+        move    R9, #$70
+        iwt     R8, #AliasBrushMaskDone
+        from    R8
+        ljmp    R9
+        nop
+
+; Fill R12 pairs of words at (R10) with R0 in a resident cache window.
+.if BSP_RENDER_SCALE = 2
+OcclusionMaskFillWords:
+        cache
+        iwt     R13, #.loword(OcclusionMaskFillPair)
+OcclusionMaskFillPair:
+        movew   (R10), R0
+        inc     R10
+        inc     R10
+        movew   (R10), R0
+        inc     R10
+        loop
+        inc     R10
+        ret
+        nop
+.endif
+
+; Preserve the alias pixel-loop register save block (CLIP_V0_RIGHT..CLIP_B_RIGHT,
+; 14 words = 7 pairs) in OCCLUSION_MASK_BACKUP.
+OcclusionMaskSaveState:
+        iwt     R4, #CLIP_V0_RIGHT
+        iwt     R6, #OCCLUSION_MASK_BACKUP
+        move    R12, #7
+.if BSP_RENDER_SCALE = 2
+        bra     OcclusionMaskCopyWords
+        nop
+        .align  GSU_CACHE_LINE_BYTES, $01
+; Copy R12 pairs of words from (R4) to (R6) in a 16-byte-aligned resident cache
+; window so falling through from OcclusionMaskSaveState never double-reloads its line.
+OcclusionMaskCopyWords:
+        cache
+        iwt     R13, #.loword(OcclusionMaskCopyPair)
+OcclusionMaskCopyPair:
+        movew   R0, (R4)
+        movew   (R6), R0
+        inc     R4
+        inc     R4
+        inc     R6
+        inc     R6
+        movew   R0, (R4)
+        movew   (R6), R0
+        inc     R4
+        inc     R4
+        inc     R6
+        loop
+        inc     R6
+        ret
+        nop
+.else
+        GSU_ABSOLUTE_GOTO .loword(OcclusionMaskCopyWords)
+.endif
+
+.ifdef PLAYABLE_BRUSH_PROJECTED_X_BOUNDS
+; The mask consumes one polygon at a time. Scan only its X words and leave
+; the projector's records, two cursors and exclusive end in their live arena.
+BrushCheckProjectedBoundsROM:
+        cache
+        iwt     R9, #TEXTURE_SCREEN
+        movew   R6, (R9)
+        move    R7, R6
+        lm      R12, (CONVEX_SCREEN_COUNT)
+        dec     R12
+        iwt     R13, #.loword(@Vertex)
+@Vertex:
+        with    R9
+        add     #TEXTURE_SHADE_SCREEN_RECORD_BYTES
+        movew   R0, (R9)
+        from    R0
+        cmp     R6
+        bpl     @MinReady
+        nop
+        move    R6, R0
+@MinReady:
+        from    R7
+        cmp     R0
+        bpl     @MaxReady
+        nop
+        move    R7, R0
+@MaxReady:
+        loop
+        nop
+        BRUSH_CHECK_PROJECTED_X @Admit, @Skip
+@Admit:
+        iwt     R0, #TEXTURE_SCREEN
+        sm      (TEXTURE_EDGE_WALK_SCREEN_START), R0
+        ; Zero marks the single-polygon mask path for cold edge-step persistence.
+        sub     R0
+        sm      (BRUSH_ARB_CANDIDATE_CURSOR), R0
+        iwt     R8, #.loword(BrushMaskRow)
+        bra     @Return
+        nop
+@Skip:
+        iwt     R8, #.loword(BrushMaskNextPolygon)
+@Return:
+        ibt     R9, #$70
+        from    R8
+        ljmp    R9
+        nop
+.endif
+.if BSP_RENDER_SCALE = 2
+        BRUSH_ALIAS_DEPTH_GATE_HELPER
+.endif
+.if .defined(PLAYABLE_MAP_ID) && OCCLUSION_MASK_BATCH_WORLD_CLAIMS && .defined(PLAYABLE_EMPTY_COMPOSED)
+.include "AliasMaskRomKernel.sgs"
+.endif

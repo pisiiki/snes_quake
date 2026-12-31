@@ -18,7 +18,7 @@ BOUND = {
 
 def profile_paths(config: Path) -> dict[str, Path]:
     document = json.loads(config.read_text(encoding="utf-8"))
-    if document.get("target", {}).get("mode") == "fly":
+    if document.get("target", {}).get("mode") == "map":
         return {}
     external = document.get("externalBsp", {})
     paths = {"predecessor": config.parent / "ordered30-predecessor-reuse.json"}
@@ -89,7 +89,7 @@ def _check_fly_bindings(config: Path, data: Path, pak: Path, *, require_generate
 def check_bindings(config: Path, data: Path, pak: Path, *, require_generated: bool = False) -> dict:
     """Collect independent failures; consumer validators still own full semantics."""
     document = json.loads(config.read_bytes())
-    if document.get("target", {}).get("mode") == "fly":
+    if document.get("target", {}).get("mode") == "map":
         return _check_fly_bindings(config, data, pak, require_generated=require_generated)
     from snes_tooling.quake.generate_quake_alias_visibility import _load_predecessor_reuse_contract
     from snes_tooling.quake.quake_external_bsp_snes import (
@@ -186,10 +186,10 @@ def require_generated_input_bindings(data: Path) -> None:
     if qav_path.is_file():
         visibility = json.loads(qav_path.read_bytes())
         world = json.loads((data / 'QuakeBSPMetadata.json').read_bytes())
-        fly_only = world.get('target', {}).get('mode') == 'fly'
-        if fly_only and visibility.get('enabled') is not False:
-            raise ValueError('Fly-only level must not contain a demo visibility archive')
-    if qav_path.is_file() and not fly_only:
+        standalone_map = world.get('target', {}).get('mode') == 'map'
+        if standalone_map and visibility.get('enabled') is not False:
+            raise ValueError('Standalone level must not contain a demo visibility archive')
+    if qav_path.is_file() and not standalone_map:
         from snes_tooling.quake import quake_alias_visibility_projection as projection
         try:
             archive = visibility['archive']

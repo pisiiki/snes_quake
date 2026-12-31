@@ -11,16 +11,20 @@ from tempfile import TemporaryDirectory
 
 from snes_tooling.quake.quake_capture_cache import CaptureCache, code_identity
 from snes_tooling.quake.quake_playable_footing import build_e1m1_footing
-from snes_tooling.quake.quake_playable_relocation import integer_definitions
-from snes_tooling.quake.quake_point_tail_certificate import build_table as point_tail_table, build_walk_tail, pack_column_masks
+from snes_tooling.quake.quake_include_scalars import integer_definitions
+from snes_tooling.quake.quake_point_tail_certificate import (
+    _clip_branch, build_e1m2_tail, build_table as point_tail_table, build_walk_tail,
+    e1m1_actor_rooms, pack_column_masks,
+)
 from snes_tooling.quake.quake_walk_floor_certificate import build_floor_table
-from snes_tooling.quake.quake_walk_hull import (
+from snes_tooling.quake.quake_hull_format import (
     AXIAL_MOVER_FLAG, E1M1_EXIT_MOVER_AXES, E1M1_EXIT_MOVER_SWEEPS, ENTRANCE_POINT_TERMINAL,
     EXIT_MOVER_OWNER, EXIT_MOVER_TRANSLATION_BOUND, EXIT_POINT_TERMINALS,
     MOVER_TRANSLATION_BOUND, ORDINARY_SHOOT_TRIGGER_MODEL, SECRET_MODELS,
     SECRET_SELECTOR_BASE, SECRET_SHOOT_TRIGGER_MODEL, SECRET_TERMINAL_BASE, secret_axis_translation_bounds,
     static_plane_offset,
 )
+from snes_tooling.quake.quake_mover_lanes import collision_lanes
 from snes_tooling.workspace import Workspace, primary_checkout
 
 INLINE_WALK_MAPS = ("start", "e1m1", "e1m2", "e1m3")
@@ -39,7 +43,7 @@ E1M1_HULL_INPUTS = (
 E1M1_HULL_OUTPUTS = frozenset((
     "PlayableWalkHull.bin", "PlayableWalkHull.i", "PlayableWalkMovingRanks.bin", "PlayableWalkTail.bin",
     "PlayableGruntFloor.bin",
-    "PlayableShotHull.bin", "PlayableShotMoverPrefixes.bin", "PlayableShotMovingRanks.bin",
+    "PlayableShotHull.bin", "PlayableShotMoverBoxes.bin", "PlayableShotMovingRanks.bin",
     "PlayableShotObliqueBounds.bin", "PlayableShotPair.bin", "PlayableShotResume.bin",
     "PlayableShotSupport.bin", "PlayableShotTailMask.bin",
 ))
@@ -238,6 +242,11 @@ def derive_inline_walk_hull(payload, meta, *, shot_size=None, compact_point=Fals
         offsets = range(0, (nodes+1)*8, 8)
 
     terminals = {0xfffe, 0xffff}
+    if meta["schema"] == "quake-basic-shot-hull-v1":
+        for model in meta.get("pointTargetModels", ()):
+            if model not in meta["inlineModels"] or not 2 < model < 0x8000:
+                raise ValueError("point target must identify a distinct inline model")
+            terminals.add(-model & 0xffff)
     if meta["schema"] == "quake-e1m1-shot-hull-v1":
         terminals.update((SECRET_TERMINAL_BASE - index) & 0xffff for index in range(len(SECRET_MODELS) + 2))
         terminals.update(EXIT_POINT_TERMINALS.get(model, ENTRANCE_POINT_TERMINAL.get(model, -model)) & 0xffff
@@ -258,7 +267,7 @@ def derive_inline_walk_hull(payload, meta, *, shot_size=None, compact_point=Fals
     exit_axial_fields = {}
     secret_axes = 2 * len(SECRET_MODELS)
     other_plane_users = set()
-    oblique_bound = moving and bool(exit_movers)
+    oblique_bound = (moving and bool(exit_movers)) or (static and bool(axial_movers))
     translation_limit = max(EXIT_MOVER_TRANSLATION_BOUND, MOVER_TRANSLATION_BOUND) * (1 << meta["positionFractionBits"])
     for reference, front, back in raw_nodes:
         if exit_movers and reference in (EXIT_TAIL_GUARD, POINT_MOVER_TAIL_GUARD):
@@ -292,6 +301,8 @@ def derive_inline_walk_hull(payload, meta, *, shot_size=None, compact_point=Fals
                     raise ValueError("exit axial plane has conflicting live displacement fields")
         elif plane >= planes * 8 or (static and (owner or tag == 7)) or (moving and owner not in (0, 2, 4)):
             raise ValueError("inline walk hull encountered an invalid plane reference")
+        if oblique_bound and static and tag == 6:
+            oblique_bound = False
         if oblique_bound and tag < 3:
             a, b, distance = unpack_from("<hhi", payload, plane_start + plane)
             l1 = abs(a) + abs(b)
@@ -374,6 +385,28 @@ def derive_inline_walk_hull(payload, meta, *, shot_size=None, compact_point=Fals
     return derived, constants
 
 
+def _tag_e1m1_mover_cache(packed, plane_start):
+    """Deduplicate unranked axial planes in each 64-byte live threshold cache."""
+    # The CPU decodes Z, X and Y from the slot ranges. Moving entrance
+    # references 6 and 7 use the alternate Z and X axes, respectively.
+    slots = {2: iter(range(0, 40, 2)), 0: iter(range(40, 52, 2)), 1: iter(range(52, 64, 2))}
+    offsets = {}
+    for node in range(0, plane_start, 8):
+        tag, _, _, reference = unpack_from("<4H", packed, node)
+        if tag != MOVING_AXIAL_NODE:
+            continue
+        if reference not in offsets:
+            kind = reference >> 13
+            if kind < 3 or reference & 1:
+                raise ValueError("invalid unranked moving axial reference")
+            axis = (0, 1, 2, 2, 0)[kind - 3]
+            offset = next(slots[axis], None)
+            if offset is None:
+                raise ValueError("E1M1 moving plane cache exceeds its axis allocation")
+            offsets[reference] = offset
+        pack_into("<H", packed, node, MOVING_AXIAL_NODE + offsets[reference])
+
+
 def inline_e1m1_moving_ranks(payload, constants, *, fraction_bits):
     """Bind exact live exit axial ranks to unused packed node tag bits."""
     plane_start = constants["PLAYABLE_WALK_HULL_PLANES"]
@@ -408,6 +441,7 @@ def inline_e1m1_moving_ranks(payload, constants, *, fraction_bits):
     for node, slot, axis, distance in nodes:
         tag = 0xc100 + axis * 128 + ids[slot, distance]
         pack_into("<H", packed, node * 8, tag)
+    _tag_e1m1_mover_cache(packed, plane_start)
     if fraction_bits == 4:
         # Reuse the original plane's slot and base at refresh time.
         rows = b"".join(pack("<H", plane_offsets[key]) for key in keys)
@@ -417,10 +451,10 @@ def inline_e1m1_moving_ranks(payload, constants, *, fraction_bits):
     return bytes(packed), rows
 
 
-def _order_e1m1_inline_nodes(payload, constants, order):
+def _order_e1m1_inline_nodes(payload, constants, order, *, require_exit_guard=True):
     plane_start = constants["PLAYABLE_WALK_HULL_PLANES"]
     if (not 0 < plane_start < 0x8000 or plane_start % 8
-            or "PLAYABLE_WALK_HULL_EXIT_GUARD" not in constants):
+            or (require_exit_guard and "PLAYABLE_WALK_HULL_EXIT_GUARD" not in constants)):
         raise ValueError("axis ranges require an inline E1M1 exit hull")
     groups = {axis: [] for axis in order}
     for offset in range(0, plane_start, 8):
@@ -446,6 +480,23 @@ def _order_e1m1_inline_nodes(payload, constants, order):
     nodes = b"".join(pack("<4H", tag, retarget(front), retarget(back), threshold)
                      for _, tag, front, back, threshold in ordered)
     return nodes + payload[plane_start:], offsets, ends
+
+
+def order_e1m2_inline_axes(payload, constants, meta):
+    """Group static axial nodes by axis after cold oblique/moving nodes on E1M2."""
+    result, offsets, ends = _order_e1m1_inline_nodes(
+        payload, constants, (None, 3, 5, 4), require_exit_guard=False)
+    tail = meta["roots"][1] // 6 * 8
+    if unpack_from("<H", payload, tail)[0] != STATIC_HULL_MOVING_AXIAL_NODE:
+        raise ValueError("E1M2 inline chain must start with a moving axial plane")
+    return result, {
+        "PLAYABLE_WALK_HULL_E1M2_TAIL_ROOT": offsets[tail],
+        **constants,
+        "PLAYABLE_WALK_HULL_ROOT": offsets[constants["PLAYABLE_WALK_HULL_ROOT"]],
+        "PLAYABLE_WALK_HULL_E1M2_COLD_END": ends[None],
+        "PLAYABLE_WALK_HULL_E1M2_X_END": ends[3],
+        "PLAYABLE_WALK_HULL_E1M2_Z_END": ends[5],
+    }
 
 
 def order_e1m1_shot_axes(payload, constants, *, z_only=False):
@@ -791,7 +842,7 @@ def inline_e1m1_shot_bounds(payload, constants):
 
 def _e1m2_mover_plane_table(payload, meta, gameplay, fraction):
     """Prove the direct cache index and the signed threshold for every pose."""
-    movers = gameplay["stockExitMachinery"]["movers"]
+    movers = collision_lanes(gameplay["stockExitMachinery"]["movers"])
     if (meta["bspSha256"] != gameplay["bspSha256"]
             or meta["positionFractionBits"] != fraction
             or meta["axialMoverModels"] != [row["inlineModel"] for row in movers]):
@@ -804,6 +855,11 @@ def _e1m2_mover_plane_table(payload, meta, gameplay, fraction):
         if reference & AXIAL_MOVER_FLAG == 0:
             continue
         plane = static_plane_offset(reference)
+        if reference >> 13 < 3:
+            # Bevels use their own signed normal and mover translation.
+            if not any(row[0] == plane for row in meta.get("movingBevelPlanes", ())):
+                raise ValueError("unbound E1M2 moving bevel")
+            continue
         owner, _, distance = unpack_from("<Hhi", payload, plane_start + plane)
         if not (1 <= owner <= len(movers) and plane < 0x2000 and plane < meta["planes"] * 8):
             raise ValueError("E1M2 mover plane index exceeds its table")
@@ -813,16 +869,490 @@ def _e1m2_mover_plane_table(payload, meta, gameplay, fraction):
         ):
             raise ValueError("E1M2 mover plane needs a wide distance")
         rows[owner - 1].add((plane, distance))
-    if any(len(row) != 2 for row in rows):
-        raise ValueError("E1M2 mover requires exactly two axial planes")
+    if any(not row for row in rows):
+        raise ValueError("E1M2 mover is missing its axial planes")
     first = min(plane for row in rows for plane, _ in row)
     last = max(plane for row in rows for plane, _ in row)
-    payload = b"".join(pack("<Hh", (plane - first) // 4, distance)
-                       for row in rows for plane, distance in sorted(row))
-    return payload, first // 4, (last - first) // 4 + 2
+    # Each leaf can be a union of solids. Index the whole list of axial
+    # thresholds, including the stepped lower edges of the t53 doors.
+    table = bytearray(len(rows) * 2)
+    for i, row in enumerate(rows):
+        pack_into("<H", table, 2 * i, len(table))
+        for plane, distance in sorted(row):
+            table.extend(pack("<Hh", (plane - first) // 4, distance))
+        table.extend(pack("<H", 0xffff))
+    return bytes(table), first // 4, (last - first) // 4 + 2
 
 
-def prepare_inline_walk_hull(example, *, check=False):
+def _index_movers(prefix, first, size, group_nodes=()):
+    """Replace redundant markers with signed axis pages and threshold offsets."""
+    indexed = bytearray(prefix)
+    if len(indexed) % 8 or not 0 < size <= 256:
+        raise ValueError("invalid E1M2 mover prefix or threshold page")
+    flagged = set(group_nodes)
+    for node in range(0, len(indexed), 8):
+        tag, _, _, live = unpack_from("<4H", indexed, node)
+        if tag < 0x6000:
+            continue  # Oblique nodes retain their nonnegative plane references.
+        axis = (live >> 13) - 3
+        offset = (live & 0x1ff8) // 4 - first
+        if (tag != STATIC_HULL_MOVING_AXIAL_NODE or not 0 <= axis <= 2
+                or live & 7 != AXIAL_MOVER_FLAG or offset % 2 or not 0 <= offset <= size-2):
+            raise ValueError("invalid E1M2 cached axial plane")
+        marker = 0x8000 + axis * 256 + offset
+        if node in flagged:
+            if axis != 2:
+                raise ValueError(f"E1M2 mover group gate 0x{node:04X} requires Z-axis marker")
+            marker |= 0x0400
+            flagged.remove(node)
+        # Keep the original +6 word for exact split and impact handling.
+        pack_into("<H", indexed, node, marker)
+    if flagged:
+        raise ValueError(f"unmatched E1M2 mover group gate nodes: {sorted(flagged)}")
+    return bytes(indexed)
+
+
+def _e1m2_group_debts(nodes, planes, models, start_i, end_i, low, high):
+    """Prove worst-case visit/stack debt to skip contiguous mover models[start_i:end_i]."""
+    from functools import cache
+    from snes_tooling.quake.quake_point_tail_certificate import side_bounds
+
+    sub = models[start_i:end_i]
+    next_root = models[end_i]["root"] if end_i < len(models) else 0xFFFF
+    first = repeated = stack = cumulative_splits = 0
+    for model, next_model in zip(sub, (*sub[1:], {"root": next_root}), strict=True):
+        cont = next_model["root"]
+        split_paths = {}
+
+        @cache
+        def depth(node):
+            if node == cont:
+                return 0, 0
+            if node >= 0x8000:
+                return None
+            ref, front, back = nodes[node // 6]
+            front_only, back_only = side_bounds(planes[ref], low, high)
+            if front_only or back_only:
+                res = depth(front if front_only else back)
+                return (res[0] + 1, res[1]) if res is not None else None
+            front_res, back_res = depth(front), depth(back)
+            if front_res is None or back_res is None:
+                return None
+            split_paths[ref] = max(split_paths.get(ref, 0), front_res[0], back_res[0])
+            return 1 + max(front_res[0], back_res[0]), 1 + max(front_res[1], back_res[1])
+
+        res = depth(model["root"])
+        if res is None:
+            return None
+        visits, extra_stack = res
+        first += visits * (1 + cumulative_splits) + sum(split_paths.values())
+        cumulative_splits += len(split_paths)
+        repeated += visits
+        stack += extra_stack
+    return first + cumulative_splits, repeated, stack
+
+
+# Reverse-biased endpoint comparisons use the same world bounds for both hulls.
+_M26_MAX_X = 435
+_M26_NORTH_MIN_Y = -220
+_M26_WEST_MAX_X = -384
+_M26_WEST_MAX_Y = 768
+
+
+def _e1m2_last_group_debts(nodes, planes, models, scale):
+    """Prove both disjointness tests for models 26..34, covering every untested signed coordinate."""
+    north = _e1m2_group_debts(nodes, planes, models, 26, 35,
+                              (-32768, _M26_NORTH_MIN_Y * scale, -32768), (_M26_MAX_X * scale, 32767, 32767))
+    west = _e1m2_group_debts(nodes, planes, models, 26, 35,
+                             (-32768,) * 3, (_M26_WEST_MAX_X * scale, _M26_WEST_MAX_Y * scale, 32767))
+    if north is None or west is None:
+        return None
+    # The endpoints are invariant across disjoint intervals of one trace.
+    # Both tests can therefore share one first-visit bit and the larger bounds.
+    return tuple(map(max, north, west))
+
+
+def _e1m2_shot_group_prefix(nodes, planes, models, groups):
+    """Certify the first half of a Q3 ray against the existing skip budgets."""
+    # Endpoint ranges are half open. For each axis the extrema over [0, 1/2]
+    # are at the start or midpoint. Pad by one Q12 split step (8 Q3 units).
+    axes = {"X": (-2048, -640, -2048, 768), "Y": (-256, 768, -2048, 768)}
+    low, high = [], []
+    values = {}
+    for axis, bounds in axes.items():
+        first, stop, last, end = (coord * 8 for coord in bounds)
+        low.append(min(first, (first + last) // 2) - 8)
+        high.append(max(stop, (stop + end) // 2) - 1 + 8)
+        labels = ("FROM_LO", "FROM_HI", "TO_LO", "TO_HI")
+        for label, value in zip(labels, (first, stop, last, end), strict=True):
+            values[f"E1M2_SHOT_HALF_{axis}_{label}"] = value & 0xFFFF
+    return values if _e1m2_shot_group_fits(nodes, planes, models, groups, low, high) else {}
+
+
+def _e1m2_shot_group_fits(nodes, planes, models, groups, low, high):
+    """Cover every Z for both the full skip and its low-stack M26..28 fallback."""
+    for name, start, end in (("M26_ALL", 26, 35), ("M26", 26, 29)):
+        debts = _e1m2_group_debts(nodes, planes, models, start, end, (*low, -32768), (*high, 32767))
+        if debts is None or any(cost > groups[f"E1M2_SHOT_{name}_{key}"]
+                                for cost, key in zip(debts, ("DEBT", "REP", "STACK"), strict=True)):
+            return False
+    return True
+
+
+def _e1m2_shot_south(nodes, planes, models, groups):
+    """A second clear strip under the same X limit as the northern route."""
+    # Q3 inclusive bounds. Farther south a mover can intersect the ray.
+    # Farther north the proof exceeds the existing traversal budget.
+    bottom, top = -1191 * 8, -273 * 8
+    if not _e1m2_shot_group_fits(nodes, planes, models, groups, (-32768, bottom), (_M26_MAX_X * 8, top)):
+        return {}
+    return {"E1M2_SHOT_SOUTH_Y_STOP": 0x8000 - bottom, "E1M2_SHOT_SOUTH_Y_LO": 0x7FFF - top}
+
+
+_E1M1_SHOT_MOVER_GROUPS = ((0, 4), (4, 6), (6, 8), (8, 12), (12, 13), (13, 21), (21, 27), (27, 31))
+_E1M1_SHOT_MOVER_BOXES_OFF = len(_E1M1_SHOT_MOVER_GROUPS) * 16 + 2
+
+
+def _e1m1_map_mover_roots(raw, meta, packed, packed_root):
+    raw_nodes = tuple(iter_unpack("<3H", raw[: meta["nodes"] * 6]))
+    mapping = {}
+    exit_guard_off = None
+    pending = [(meta["roots"][0], packed_root)]
+    while pending:
+        rn, pn = pending.pop()
+        if rn >= 0x8000 or pn >= 0x8000:
+            if rn != pn:
+                raise ValueError("E1M1 mover root correspondence leaf mismatch")
+            continue
+        tag, p_f, p_b, _ = unpack_from("<4H", packed, pn)
+        while tag in (POINT_MOVER_TAIL_GUARD, EXIT_TAIL_GUARD):
+            if tag == EXIT_TAIL_GUARD:
+                exit_guard_off = pn
+            pn = p_f
+            tag, p_f, p_b, _ = unpack_from("<4H", packed, pn)
+        if rn in mapping:
+            if mapping[rn] != pn:
+                raise ValueError("E1M1 mover root correspondence node mismatch")
+            continue
+        mapping[rn] = pn
+        _, r_f, r_b = raw_nodes[rn // 6]
+        pending.append((r_f, p_f))
+        pending.append((r_b, p_b))
+    return [mapping[r] for r in meta["roots"][1:]], exit_guard_off
+
+
+def _e1m1_shot_mover_boxes(nodes, bound_planes, models, packed_roots):
+    """Build conservative all-poses AABBs (biased ^0x8000) for all 31 E1M1 shot movers."""
+    if len(models) != 31 or len(packed_roots) != 31:
+        raise ValueError("E1M1 shot mover AABBs require 31 inline mover models")
+    aabbs = []
+    for idx, model in enumerate(models):
+        lo_u = [32767, 32767, 32767]
+        hi_u = [-32768, -32768, -32768]
+        next_root = models[idx + 1]["root"] if idx + 1 < len(models) else 0xFFFF
+        stop = model["nodeEnd"]
+
+        def dfs(node, box):
+            if box is None or node == 0xFFFF or node == next_root or node == stop:
+                return
+            if node >= 0x8000:
+                for k in range(3):
+                    lo_u[k] = min(lo_u[k], box[0][k])
+                    hi_u[k] = max(hi_u[k], box[1][k])
+                return
+            ref, front, back = nodes[node // 6]
+            plane = bound_planes[ref]
+            dfs(front, _clip_branch(plane, box, (0, 0, 0), True))
+            dfs(back, _clip_branch(plane, box, (0, 0, 0), False))
+
+        dfs(model["root"], ((-32768, -32768, -32768), (32767, 32767, 32767)))
+        lo = tuple(max(-32768, v - 1) for v in lo_u)
+        hi = tuple(min(32767, v + 1) for v in hi_u)
+        if min(lo) <= -32000 or max(hi) >= 32000 or any(a > b for a, b in zip(lo, hi, strict=True)):
+            raise ValueError(f"E1M1 shot mover {idx} has invalid all-poses AABB: {lo}..{hi}")
+        aabbs.append((lo, hi))
+    buf = bytearray()
+    for a, b in _E1M1_SHOT_MOVER_GROUPS:
+        glo = tuple(min(aabbs[i][0][k] for i in range(a, b)) for k in range(3))
+        ghi = tuple(max(aabbs[i][1][k] for i in range(a, b)) for k in range(3))
+        buf.extend(pack(
+            "<8H",
+            (glo[0] & 0xFFFF) ^ 0x8000, (ghi[0] & 0xFFFF) ^ 0x8000,
+            (glo[1] & 0xFFFF) ^ 0x8000, (ghi[1] & 0xFFFF) ^ 0x8000,
+            (glo[2] & 0xFFFF) ^ 0x8000, (ghi[2] & 0xFFFF) ^ 0x8000,
+            a * 14, b * 14,
+        ))
+    buf.extend(pack("<H", 0xFFFF))
+    if len(buf) != _E1M1_SHOT_MOVER_BOXES_OFF:
+        raise ValueError("unexpected E1M1 shot mover group table length")
+    for (lo, hi), root in zip(aabbs, packed_roots, strict=True):
+        buf.extend(pack(
+            "<7H",
+            (lo[0] & 0xFFFF) ^ 0x8000, (hi[0] & 0xFFFF) ^ 0x8000,
+            (lo[1] & 0xFFFF) ^ 0x8000, (hi[1] & 0xFFFF) ^ 0x8000,
+            (lo[2] & 0xFFFF) ^ 0x8000, (hi[2] & 0xFFFF) ^ 0x8000,
+            root,
+        ))
+    return bytes(buf)
+
+
+def _unchain_e1m1_shot_movers(packed, packed_roots, exit_guard_off, planes_off):
+    """Rewrite inter-mover EMPTY edges to 0xFFFF across the E1M1 packed shot hull."""
+    buf = bytearray(packed)
+    if len(packed_roots) != 31:
+        raise ValueError("E1M1 shot mover unchaining requires 31 mover roots")
+    for root in packed_roots:
+        if not 0 <= root < planes_off or root % 8:
+            raise ValueError(f"E1M1 shot mover root out of range: {root}")
+    seen_nodes = set()
+    for i in range(31):
+        stop = packed_roots[i + 1] if i + 1 < 31 else 0xFFFF
+        stops = {stop}
+        if exit_guard_off is not None:
+            stops.add(exit_guard_off)
+        local = set()
+        pending = [packed_roots[i]]
+        while pending:
+            node = pending.pop()
+            if node >= 0x8000 or node in stops or node in local:
+                continue
+            if not 0 <= node < planes_off or node % 8:
+                raise ValueError(f"E1M1 shot mover {i} node out of range: {node}")
+            if node in seen_nodes:
+                raise ValueError(f"E1M1 shot mover {i} shares node {node} with another mover")
+            local.add(node)
+            for off in (2, 4):
+                child = unpack_from("<H", buf, node + off)[0]
+                if child in stops and child != 0xFFFF:
+                    pack_into("<H", buf, node + off, 0xFFFF)
+                elif child < 0x8000:
+                    pending.append(child)
+        seen_nodes.update(local)
+    return bytes(buf)
+
+
+def _e1m2_map_mover_roots(raw, meta, packed, tail_root):
+    raw_nodes = tuple(iter_unpack("<3H", raw[: meta["nodes"] * 6]))
+    mapping = {}
+    pending = [(meta["roots"][1], tail_root)]
+    while pending:
+        rn, pn = pending.pop()
+        if rn >= 0x8000 or pn >= 0x8000:
+            if rn != pn:
+                raise ValueError("E1M2 mover root correspondence leaf mismatch")
+            continue
+        if rn in mapping:
+            if mapping[rn] != pn:
+                raise ValueError("E1M2 mover root correspondence node mismatch")
+            continue
+        mapping[rn] = pn
+        _, r_f, r_b = raw_nodes[rn // 6]
+        _, p_f, p_b, _ = unpack_from("<4H", packed, pn)
+        pending.append((r_f, p_f))
+        pending.append((r_b, p_b))
+    return [mapping[r] for r in meta["roots"][1:]]
+
+
+_E1M2_SHOT_MOVER_GROUPS = ((0, 7), (7, 14), (14, 19), (19, 26), (26, 29), (29, 35))
+_E1M2_SHOT_MOVER_BOXES_OFF = len(_E1M2_SHOT_MOVER_GROUPS) * 16 + 2
+
+
+def _e1m2_shot_mover_boxes(nodes, bound_planes, models, packed_roots):
+    """Build conservative all-poses AABBs (biased ^0x8000) for all 35 E1M2 shot movers."""
+    if len(models) != 35 or len(packed_roots) != 35:
+        raise ValueError("E1M2 shot mover AABBs require 35 inline mover models")
+    aabbs = []
+    for idx, model in enumerate(models):
+        lo_u = [32767, 32767, 32767]
+        hi_u = [-32768, -32768, -32768]
+        stop = model["nodeEnd"]
+
+        def dfs(node, box):
+            if box is None or node == 0xFFFF or node == stop:
+                return
+            if node >= 0x8000:
+                for k in range(3):
+                    lo_u[k] = min(lo_u[k], box[0][k])
+                    hi_u[k] = max(hi_u[k], box[1][k])
+                return
+            ref, front, back = nodes[node // 6]
+            plane = bound_planes[ref]
+            dfs(front, _clip_branch(plane, box, (0, 0, 0), True))
+            dfs(back, _clip_branch(plane, box, (0, 0, 0), False))
+
+        dfs(model["root"], ((-32768, -32768, -32768), (32767, 32767, 32767)))
+        lo = tuple(max(-32768, v - 1) for v in lo_u)
+        hi = tuple(min(32767, v + 1) for v in hi_u)
+        if min(lo) <= -32000 or max(hi) >= 32000 or any(a > b for a, b in zip(lo, hi, strict=True)):
+            raise ValueError(f"E1M2 shot mover {idx} has invalid all-poses AABB: {lo}..{hi}")
+        aabbs.append((lo, hi))
+    buf = bytearray()
+    for a, b in _E1M2_SHOT_MOVER_GROUPS:
+        glo = tuple(min(aabbs[i][0][k] for i in range(a, b)) for k in range(3))
+        ghi = tuple(max(aabbs[i][1][k] for i in range(a, b)) for k in range(3))
+        buf.extend(pack(
+            "<8H",
+            (glo[0] & 0xFFFF) ^ 0x8000, (ghi[0] & 0xFFFF) ^ 0x8000,
+            (glo[1] & 0xFFFF) ^ 0x8000, (ghi[1] & 0xFFFF) ^ 0x8000,
+            (glo[2] & 0xFFFF) ^ 0x8000, (ghi[2] & 0xFFFF) ^ 0x8000,
+            a * 14, b * 14,
+        ))
+    buf.extend(pack("<H", 0xFFFF))
+    if len(buf) != _E1M2_SHOT_MOVER_BOXES_OFF:
+        raise ValueError("unexpected E1M2 shot mover group table length")
+    for (lo, hi), root in zip(aabbs, packed_roots, strict=True):
+        buf.extend(pack(
+            "<7H",
+            (lo[0] & 0xFFFF) ^ 0x8000, (hi[0] & 0xFFFF) ^ 0x8000,
+            (lo[1] & 0xFFFF) ^ 0x8000, (hi[1] & 0xFFFF) ^ 0x8000,
+            (lo[2] & 0xFFFF) ^ 0x8000, (hi[2] & 0xFFFF) ^ 0x8000,
+            root,
+        ))
+    return bytes(buf)
+
+
+def _unchain_e1m2_shot_movers(indexed_nodes, packed_roots, tail_root, planes_off):
+    """Rewrite inter-mover EMPTY edges to 0xFFFF across the entire packed node table."""
+    buf = bytearray(indexed_nodes)
+    if len(packed_roots) != 35:
+        raise ValueError("E1M2 shot mover unchaining requires 35 mover roots")
+    for root in packed_roots:
+        if not 0 <= root < planes_off or root % 8:
+            raise ValueError(f"E1M2 shot mover root out of range: {root}")
+    if tail_root % 8 or not 0 <= tail_root < planes_off:
+        raise ValueError(f"E1M2 shot tail root out of range: {tail_root}")
+    seen_nodes = set()
+    for i in range(35):
+        stop = packed_roots[i + 1] if i + 1 < 35 else 0xFFFF
+        local = set()
+        pending = [packed_roots[i]]
+        while pending:
+            node = pending.pop()
+            if node >= 0x8000 or node == stop or node in local:
+                continue
+            if not 0 <= node < planes_off or node % 8:
+                raise ValueError(f"E1M2 shot mover {i} node out of range: {node}")
+            if node in seen_nodes:
+                raise ValueError(f"E1M2 shot mover {i} shares node {node} with another mover")
+            local.add(node)
+            for off in (2, 4):
+                child = unpack_from("<H", buf, node + off)[0]
+                if child == stop and stop != 0xFFFF:
+                    pack_into("<H", buf, node + off, 0xFFFF)
+                elif child < 0x8000:
+                    pending.append(child)
+        seen_nodes.update(local)
+    return bytes(buf)
+
+
+def e1m2_mover_prefixes(data, movers=None):
+    """Index the final linked copy and optionally prove/mark E1M2 mover spatial group skips."""
+    from snes_tooling.quake.quake_point_tail_certificate import _inline_tail, e1m2_actor_rooms, e1m2_sight_boxes
+
+    hull = integer_definitions((data / "PlayableWalkHull.i").read_text(encoding="ascii"))
+    planes = integer_definitions((data / "PlayableE1M2MoverPlanes.i").read_text(encoding="ascii"))
+    outputs = {}
+    group_values = {}
+    shot_values = {}
+    for name, stem, fraction in (("Walk", "QuakeBSPWalkHull", 4), ("Shot", "QuakeBSPShotHull", 3)):
+        upper = name.upper()
+        end = hull[f"PLAYABLE_{upper}_HULL_E1M2_COLD_END"]
+        packed = (data / f"Playable{name}Hull.bin").read_bytes()
+        prefix = packed[:end]
+        if len(prefix) != end:
+            raise ValueError("truncated E1M2 cold nodes")
+        gate_nodes = ()
+        if movers is not None:
+            raw = (data / f"{stem}.bin").read_bytes()
+            meta = json.loads((data / f"{stem}.json").read_text(encoding="utf-8"))
+            tail_root = hull[f"PLAYABLE_{upper}_HULL_E1M2_TAIL_ROOT"]
+            nodes, bound_planes, models = _inline_tail(raw, meta, movers, fraction)
+            if len(models) == 35:
+                packed_roots = _e1m2_map_mover_roots(raw, meta, packed, tail_root)
+                scale = 1 << fraction
+                lo, hi = -2048 * scale, 2048 * scale - 1
+                m00_y = _e1m2_group_debts(nodes, bound_planes, models, 0, 7, (lo, -500 * scale, lo), (hi, hi, hi))
+                m00_x = _e1m2_group_debts(nodes, bound_planes, models, 0, 7, (lo, lo, lo), (100 * scale, hi, hi))
+                m07_x = _e1m2_group_debts(nodes, bound_planes, models, 7, 26, (80 * scale, lo, lo), (hi, hi, hi))
+                m07_y = _e1m2_group_debts(nodes, bound_planes, models, 7, 26, (lo, lo, lo), (hi, -1020 * scale, hi))
+                m07_18_x = _e1m2_group_debts(nodes, bound_planes, models, 7, 19, (-340 * scale, lo, lo), (hi, hi, hi))
+                m07_18_y = _e1m2_group_debts(nodes, bound_planes, models, 7, 19, (lo, lo, lo), (hi, -300 * scale, hi))
+                m26_x = _e1m2_group_debts(nodes, bound_planes, models, 26, 29, (lo, lo, lo), (_M26_MAX_X * scale, hi, hi))
+                m26_all = _e1m2_last_group_debts(nodes, bound_planes, models, scale)
+                if all(d is not None for d in (m00_y, m00_x, m07_x, m07_y, m07_18_x, m07_18_y, m26_x, m26_all)):
+                    m07_node, m19_node, m26_node, m29_node = (
+                        packed_roots[7], packed_roots[19], packed_roots[26], packed_roots[29]
+                    )
+                    if m07_node < end and m26_node < end:
+                        gate_nodes = (m07_node, m26_node)
+                        bias = lambda v: ((v * scale) ^ 0x7FFF) & 0xFFFF
+                        group_values.update({
+                            f"E1M2_{upper}_M07_NODE": m07_node,
+                            f"E1M2_{upper}_M19_NODE": m19_node,
+                            f"E1M2_{upper}_M26_NODE": m26_node,
+                            f"E1M2_{upper}_M29_NODE": m29_node,
+                            f"E1M2_{upper}_M00_Y_HI": bias(-500),
+                            f"E1M2_{upper}_M00_X_LO": bias(100),
+                            f"E1M2_{upper}_M00_DEBT": max(m00_y[0], m00_x[0]),
+                            f"E1M2_{upper}_M00_REP": max(m00_y[1], m00_x[1]),
+                            f"E1M2_{upper}_M00_STACK": max(m00_y[2], m00_x[2]),
+                            f"E1M2_{upper}_M07_X_HI": bias(80),
+                            f"E1M2_{upper}_M07_DEBT": m07_x[0],
+                            f"E1M2_{upper}_M07_REP": m07_x[1],
+                            f"E1M2_{upper}_M07_STACK": m07_x[2],
+                            f"E1M2_{upper}_M07_Y_LO": bias(-1020),
+                            f"E1M2_{upper}_M07_Y_DEBT": m07_y[0],
+                            f"E1M2_{upper}_M07_Y_REP": m07_y[1],
+                            f"E1M2_{upper}_M07_Y_STACK": m07_y[2],
+                            f"E1M2_{upper}_M07_18_X_HI": bias(-340),
+                            f"E1M2_{upper}_M07_18_X_DEBT": m07_18_x[0],
+                            f"E1M2_{upper}_M07_18_X_REP": m07_18_x[1],
+                            f"E1M2_{upper}_M07_18_X_STACK": m07_18_x[2],
+                            f"E1M2_{upper}_M07_18_Y_LO": bias(-300),
+                            f"E1M2_{upper}_M07_18_Y_DEBT": m07_18_y[0],
+                            f"E1M2_{upper}_M07_18_Y_REP": m07_18_y[1],
+                            f"E1M2_{upper}_M07_18_Y_STACK": m07_18_y[2],
+                            f"E1M2_{upper}_M26_X_LO": bias(_M26_MAX_X),
+                            f"E1M2_{upper}_M26_WEST_X": bias(_M26_WEST_MAX_X),
+                            f"E1M2_{upper}_M26_WEST_Y": bias(_M26_WEST_MAX_Y),
+                            f"E1M2_{upper}_M26_DEBT": m26_x[0],
+                            f"E1M2_{upper}_M26_REP": m26_x[1],
+                            f"E1M2_{upper}_M26_STACK": m26_x[2],
+                            f"E1M2_{upper}_M29_Y_HI": bias(_M26_NORTH_MIN_Y),
+                            f"E1M2_{upper}_M26_ALL_DEBT": m26_all[0],
+                            f"E1M2_{upper}_M26_ALL_REP": m26_all[1],
+                            f"E1M2_{upper}_M26_ALL_STACK": m26_all[2],
+                        })
+                        if name == "Shot":
+                            shot_values = _e1m2_shot_group_prefix(nodes, bound_planes, models, group_values)
+                            shot_values.update(_e1m2_shot_south(nodes, bound_planes, models, group_values))
+                            shot_values.update(e1m2_actor_rooms(raw, meta, movers))
+        shot_static_first = name == "Shot" and movers is not None and len(models) == 35 and bool(gate_nodes)
+        dispatch = _index_movers(
+            prefix, planes[f"QC_E1M2_Q{fraction}_FIRST"], planes[f"QC_E1M2_Q{fraction}_BYTES"],
+            group_nodes=() if shot_static_first else gate_nodes,
+        )
+        if shot_static_first:
+            planes_off = hull["PLAYABLE_SHOT_HULL_PLANES"]
+            dispatch = _unchain_e1m2_shot_movers(
+                dispatch + packed[end:planes_off], packed_roots, tail_root, planes_off,
+            )
+            outputs["Data/PlayableShotMoverBoxes.bin"] = _e1m2_shot_mover_boxes(
+                nodes, bound_planes, models, packed_roots,
+            )
+            shot_values.update(e1m2_sight_boxes(raw, meta))
+            shot_values["PLAYABLE_E1M2_SHOT_STATIC_FIRST"] = 1
+            shot_values["PLAYABLE_E1M2_SHOT_MOVER_BOXES_OFF"] = _E1M2_SHOT_MOVER_BOXES_OFF
+        outputs[f"Data/Playable{name}Dispatch.bin"] = dispatch
+    if movers is not None:
+        if len(group_values) == 70:
+            group_values["PLAYABLE_E1M2_MOVER_GROUPS"] = 1
+            group_values.update(shot_values)
+        return outputs, group_values
+    return outputs
+
+
+def prepare_inline_walk_hull(example, *, check=False, submit_coarse=None):
     data = example / "Data"
     meta = json.loads((data / "QuakeBSPWalkHull.json").read_bytes())
     outputs = None
@@ -831,13 +1361,15 @@ def prepare_inline_walk_hull(example, *, check=False):
         machinery = gameplay.get("stockExitMachinery") or {}
         shot = json.loads((data / "QuakeBSPShotHull.json").read_bytes())
         if machinery.get("secretDoors") and "silverKey" not in machinery and shot.get("exitMoverModels"):
-            outputs = _cached_e1m1_hulls(data, Workspace.discover().root)
+            outputs = _cached_e1m1_hulls(data, Workspace.discover().root, submit_coarse=submit_coarse)
     if outputs is None:
+        if submit_coarse is not None:
+            raise ValueError("experimental coarse support requires verified E1M1 hull inputs")
         outputs = _derive_inline_walk_hull_outputs(data)
     _write_derived_hulls(data, outputs, check)
 
 
-def _cached_e1m1_hulls(data, workspace):
+def _cached_e1m1_hulls(data, workspace, *, submit_coarse=None):
     inputs = {name: (data / name).read_bytes() for name in E1M1_HULL_INPUTS}
     # Keep visibility and other renderer changes out of the collision proof.
     # The producer sees only these fields, so new dependencies fail closed.
@@ -861,7 +1393,10 @@ def _cached_e1m1_hulls(data, workspace):
             snapshot = Path(temporary)
             for name, payload in inputs.items():
                 (snapshot / name).write_bytes(payload)
-            outputs = _derive_inline_walk_hull_outputs(snapshot)
+            if submit_coarse is None:
+                outputs = _derive_inline_walk_hull_outputs(snapshot)
+            else:
+                outputs = _derive_inline_walk_hull_outputs(snapshot, submit_coarse=submit_coarse)
         if outputs.keys() != E1M1_HULL_OUTPUTS:
             raise ValueError("unexpected E1M1 collision proof outputs")
         _write_derived_hulls(folder, outputs, False)
@@ -874,7 +1409,7 @@ def _cached_e1m1_hulls(data, workspace):
     return {name: (folder / name).read_bytes() for name in sorted(E1M1_HULL_OUTPUTS)}
 
 
-def _derive_inline_walk_hull_outputs(data):
+def _derive_inline_walk_hull_outputs(data, *, submit_coarse=None):
     payload = (data / "QuakeBSPWalkHull.bin").read_bytes()
     meta = json.loads((data / "QuakeBSPWalkHull.json").read_bytes())
     gameplay = {}
@@ -895,10 +1430,23 @@ def _derive_inline_walk_hull_outputs(data):
                                                         point_mover_tail=point_mover_tail)
         if shot_meta["schema"] == "quake-e1m1-shot-hull-v1" and shot_meta.get("exitMoverModels"):
             shot, shot_constants = order_e1m1_shot_axes(shot, shot_constants)
+        elif e1m2_movers:
+            shot, shot_constants = order_e1m2_inline_axes(shot, shot_constants, shot_meta)
         outputs["PlayableShotHull.bin"] = shot
         shot_size = len(shot)
+        if e1m2_movers and shot_size + 2 * meta["planes"] > 0x8000:
+            # The split walk tail follows the shot hull. Keep the full
+            # certificate input, trimming only proven unused words in ROM.
+            from snes_tooling.quake.quake_castle_clear_boxes import _check_space
+            _check_space(shot, shot_meta["nodes"], shot_meta["planes"])
+            shot_size = 0x8000 - 2 * meta["planes"]
+            if shot_size < shot_constants["PLAYABLE_WALK_HULL_THIRD"]:
+                raise ValueError("castle walk tail overlaps live shot planes")
+            shot_constants["PLAYABLE_WALK_HULL_STORED_BYTES"] = shot_size
     walk, constants = derive_inline_walk_hull(
         payload, meta, shot_size=shot_size, secret_doors=secret_doors)
+    if e1m2_movers and "PLAYABLE_WALK_HULL_EXIT_GUARD" not in constants:
+        walk, constants = order_e1m2_inline_axes(walk, constants, meta)
     if "PLAYABLE_WALK_HULL_EXIT_GUARD" in constants:
         walk, constants = order_e1m1_walk_axes(walk, constants, meta)
         brush_constants = integer_definitions((data / "QuakeBSPBrushAssets.i").read_text(encoding="ascii"))
@@ -919,13 +1467,7 @@ def _derive_inline_walk_hull_outputs(data):
             if point_mover_tail:
                 brush_constants = integer_definitions((data / "QuakeBSPBrushAssets.i").read_text(encoding="ascii"))
                 mover_inputs = (shot_payload, brush_constants, gameplay)
-                from snes_tooling.quake.quake_point_prefix_certificate import RUNTIME_RESERVE, build_prefix_boxes
-
-                prefix_boxes, box_count = build_prefix_boxes(
-                    shot_payload, shot_meta, brush_constants, gameplay, geometry)
-                outputs["PlayableShotMoverPrefixes.bin"] = prefix_boxes
-                constants["PLAYABLE_SHOT_MOVER_PREFIX_BOXES"] = box_count
-                constants["PLAYABLE_SHOT_MOVER_PREFIX_RESERVE"] = RUNTIME_RESERVE
+                constants.update(e1m1_actor_rooms(shot_payload, shot_meta, brush_constants, gameplay))
             grid, resume_constants = _shot_resume_grid(
                 outputs["PlayableShotHull.bin"], shot_constants, geometry, shot_meta,
                 mover_tail_inputs=mover_inputs)
@@ -952,11 +1494,28 @@ def _derive_inline_walk_hull_outputs(data):
                                                      resume_constants["PLAYABLE_SHOT_RESUME_VISITS"])
             outputs["PlayableShotPair.bin"] = pair
             constants.update(pair_constants)
+            if point_mover_tail and len(shot_meta["modelRanges"]) == 32:
+                from snes_tooling.quake.quake_playable_footing import _plane_bounds
+
+                raw_shot_nodes = tuple(iter_unpack("<3H", shot_payload[: shot_meta["nodes"] * 6]))
+                bound_planes = _plane_bounds(shot_payload, raw_shot_nodes, shot_meta, brush_constants, gameplay)
+                packed_roots, exit_guard_off = _e1m1_map_mover_roots(
+                    shot_payload, shot_meta, shot, shot_constants["PLAYABLE_WALK_HULL_ROOT"],
+                )
+                shot = _unchain_e1m1_shot_movers(
+                    shot, packed_roots, exit_guard_off, shot_constants["PLAYABLE_WALK_HULL_PLANES"],
+                )
+                outputs["PlayableShotHull.bin"] = shot
+                outputs["PlayableShotMoverBoxes.bin"] = _e1m1_shot_mover_boxes(
+                    raw_shot_nodes, bound_planes, shot_meta["modelRanges"][1:], packed_roots,
+                )
+                constants["PLAYABLE_E1M1_SHOT_STATIC_FIRST"] = 1
+                constants["PLAYABLE_E1M1_SHOT_MOVER_BOXES_OFF"] = _E1M1_SHOT_MOVER_BOXES_OFF
             constants["PLAYABLE_SHOT_MOVING_RANK_BYTES"] = len(rows)
             constants["PLAYABLE_SHOT_OBLIQUE_DIRECTORY_BYTES"] = directory_size
             constants["PLAYABLE_SHOT_OBLIQUE_BYTES"] = len(bounds)
             if secret_doors:
-                support, support_constants = build_e1m1_footing(data, shot_payload, shot_meta)
+                support, support_constants = build_e1m1_footing(data, shot_payload, shot_meta, submit_coarse=submit_coarse)
                 outputs["PlayableShotSupport.bin"] = support
                 constants.update(support_constants)
         if shot_constants.pop("PLAYABLE_WALK_HULL_OBLIQUE_BOUND", 0):
@@ -966,13 +1525,14 @@ def _derive_inline_walk_hull_outputs(data):
     outputs["PlayableWalkHull.i"] = header
     if e1m2_movers:
         sizes = {}
+        hulls = {4: (payload, meta), 3: (shot_payload, shot_meta)}
         for name, fraction in (("Walk", 4), ("Shot", 3)):
-            source = data / f"QuakeBSP{name}Hull.bin"
-            source_meta = json.loads(source.with_suffix(".json").read_bytes())
-            table, first, size = _e1m2_mover_plane_table(source.read_bytes(), source_meta, gameplay, fraction)
+            table, first, size = _e1m2_mover_plane_table(*hulls[fraction], gameplay, fraction)
             outputs[f"PlayableE1M2Mover{name}.bin"] = table
+            sizes[f"QC_E1M2_Q{fraction}_TABLE_BYTES"] = len(table)
             sizes[f"QC_E1M2_Q{fraction}_FIRST"] = first
             sizes[f"QC_E1M2_Q{fraction}_BYTES"] = size
+        outputs["PlayableE1M2Tail.bin"] = build_e1m2_tail(hulls, exit_machinery["movers"])
         outputs["PlayableE1M2MoverPlanes.i"] = "".join(
             f"{name} = {value}\n" for name, value in sizes.items()).encode("ascii")
     return outputs

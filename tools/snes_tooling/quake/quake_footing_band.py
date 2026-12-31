@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 
 from snes_tooling.quake.quake_capture_cache import CaptureCache, code_identity
 from snes_tooling.quake.quake_playable_footing import CELL, _load_footing_proof, _roster_cells, _support_trace_budget
-from snes_tooling.quake.quake_playable_relocation import integer_definitions
+from snes_tooling.quake.quake_include_scalars import integer_definitions
 from snes_tooling.shared.host_resources import physical_core_count
 from snes_tooling.workspace import Workspace, primary_checkout
 

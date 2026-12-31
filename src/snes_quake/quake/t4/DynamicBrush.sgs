@@ -72,8 +72,13 @@ T4BrushArbiterPrepareLightmap:
 
 .segment "GSU_T4_BRUSH_ROW_PATCH"
 T4BrushArbiterStageRow:
-        jal     BrushArbiterStageCurrentRow
+.ifdef PLAYABLE_BRUSH_STAGE_ROM_BANK
+        ibt     R10, #BSP_VIEW_WIDTH - 1
+        ibt     R11, #PLAYABLE_BRUSH_STAGE_ROM_BANK
+        iwt     R0, #.loword(T4BrushStageRowROM)
+        ljmp    R11
         nop
+T4BrushStageContestedRet:
         sm      (BRUSH_ARB_ROW_STAGE_MODE), R0
         dec     R0
         beq     BrushArbiterSelectGeneralRow
@@ -81,6 +86,16 @@ T4BrushArbiterStageRow:
         iwt     R0, #BrushArbiterDrawDisjointSpan
         sm      (BRUSH_ARBITER_DRAW_ROUTINE), R0
         GSU_ABSOLUTE_GOTO BrushArbiterLoadStagedCandidate
+.else
+        jal     BrushArbiterStageCurrentRow
+        sm      (BRUSH_ARB_ROW_STAGE_MODE), R0
+        dec     R0
+        beq     BrushArbiterSelectGeneralRow
+        nop
+        iwt     R0, #BrushArbiterDrawDisjointSpan
+        sm      (BRUSH_ARBITER_DRAW_ROUTINE), R0
+        GSU_ABSOLUTE_GOTO BrushArbiterLoadStagedCandidate
+.endif
   .repeat GSU_T4_BRUSH_ROW_CAPACITY - (* - T4BrushArbiterStageRow)
         nop
   .endrepeat
@@ -104,15 +119,21 @@ T4BrushArbiterMaterialLightmap:
 
 .segment "GSU_T4_BRUSH_FORWARD_PATCH"
 T4BrushArbiterForwardIntersect:
+.ifdef PLAYABLE_T4_CACHED_BRUSH_ARB
+        GSU_ABSOLUTE_GOTO T4BrushForwardIntersectCached
+.else
         iwt     R13, #GSU_TEXTURE_EDGE_DIVIDE_CACHE_OFFSET
         jal     TextureIntersectActiveEdgeShaded
-        ; The shaded edge already returns these attributes in registers.
+        ; Hoist CONVEX_REVERSE_PTR before the four sm stores to eliminate the
+        ; sm->lm stall and skip BrushArbiterForwardAttributesReady's uncached load.
+        lm      R10, (CONVEX_REVERSE_PTR)
         sm      (CONVEX_MIN_X), R0
         sm      (TEXTURE_LEFT_S), R8
         sm      (TEXTURE_LEFT_T), R9
         sm      (TEXTURE_LEFT_SHADE), R12
-        bra     BrushArbiterForwardAttributesReady
+        bra     BrushArbiterReverseAdvance
         nop
+.endif
   .repeat GSU_T4_BRUSH_FORWARD_CAPACITY - (* - T4BrushArbiterForwardIntersect)
         nop
   .endrepeat

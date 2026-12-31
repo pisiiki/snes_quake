@@ -117,7 +117,7 @@ class GruntReference(PickupReference):
     def spawn_grunt(self, slot, number, entity):
         origin = tuple(map(float, entity["origin"].split()))
         spawn = {key: value for key, value in entity.items()
-                 if key != "target" or self.path_corners}
+                 if key != "target" or any(corner["targetname"] == value for corner in self.path_corners)}
         self.add(slot, {**spawn, "origin": origin})
         self.event(slot, entity["classname"])
         old = self.t

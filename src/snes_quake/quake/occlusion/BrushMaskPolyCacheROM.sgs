@@ -1,0 +1,495 @@
+; Per-frame projected dynamic-brush occlusion polygon cache (Bank $6F, E1M2 X2).
+; Eliminates repeated per-alias BrushLoadCurrentFragmentLinked + BrushBuildDepthView
+; + BrushClipPreparedPolygon + TextureShadeProjectLoopCache across the alias suffix.
+;
+; Compact cached record in retired GSU_BRUSH_MATERIAL_POOL (RAMB=1, 4-byte aligned):
+;   +0:  min_z (u16, 0..$7FFF)
+;   +2:  (max_x << 8) | min_x  (exact pixel bounds in 0..127)
+;   +4:  (max_y << 8) | min_y  (exact pixel bounds in 0..95)
+;   +6:  max_z (u16, 0..$7FFF)
+;   +8:  count (u16, 3..28)
+;   +10: top_ptr (u16, CONVEX_FORWARD_PTR inside TEXTURE_SCREEN)
+;   +12: count * (x_Q7, y_Q7, depth_Q6) = count * 6 bytes (padded to 4B)
+;
+; Directory BRUSH_MASK_POLY_DIR[L] (u8 per brush link, retired projection-cache tail):
+;   $00     = uncached (first encounter this frame)
+;   $01     = permanently off-screen horizontally (0 arena bytes)
+;   $02..$FF = BRUSH_MASK_POLY_ARENA + (slot - 2) * 4
+
+.ifdef PLAYABLE_BRUSH_MASK_POLY_CACHE
+
+; Entry from ROM2 BrushMaskLink with OCCLUSION_MASK_LINK = 0, RAMB = 1.
+BrushMaskScanEntryROM:
+        lm      R0, (OCCLUSION_MASK_DEPTH)
+        moves   R0, R0
+        bpl     BrushMaskScanZeroROM
+        nop
+        ; Negative alias depth (< 0.01%): route to original Bank-$70 scanner.
+        lm      R0, (OCCLUSION_MASK_SCALE_X3)
+        moves   R0, R0
+        bne     @NegX3
+        nop
+        iwt     R0, #.loword(BrushMaskFinish)
+        iwt     R8, #.loword(BrushMaskRunAllLinks)
+        bra     @NegGo
+        nop
+@NegX3:
+        iwt     R0, #.loword(F3_BrushMaskFinish)
+        iwt     R8, #.loword(F3_BrushMaskRunAllLinks)
+@NegGo:
+        sm      (OCCLUSION_MASK_ROM_RETURN), R0
+        ibt     R5, #0
+        ibt     R9, #$70
+        from    R8
+        ljmp    R9
+        nop
+
+BrushMaskScanNextROM:
+        lm      R5, (OCCLUSION_MASK_LINK)
+        bra     BrushMaskScanWindowStart
+        inc     R5
+
+BrushMaskScanZeroROM:
+        ibt     R5, #0
+
+.align 16, $01
+BrushMaskScanWindowStart:
+        cache
+        lm      R0, (BRUSH_LINK_COUNT)
+        to      R12
+        sub     R5
+        beq     @GoDone
+        nop
+        bmi     @GoDone
+        nop
+        iwt     R8, #BRUSH_MASK_POLY_DIR
+        with    R8
+        add     R5                      ; R8 = &BRUSH_MASK_POLY_DIR[R5]
+        from    R5
+        add     R5
+        add     R0
+        iwt     R7, #BRUSH_LINKS
+        with    R7
+        add     R0                      ; R7 = &BRUSH_LINKS[R5]
+        lm      R2, (OCCLUSION_MASK_RECT_LAST_X)
+        lm      R3, (OCCLUSION_MASK_RECT_FIRST_X)
+        lm      R4, (OCCLUSION_MASK_RECT_LAST_Y)
+        lm      R6, (OCCLUSION_MASK_FIRST_Y)
+        lm      R11, (OCCLUSION_MASK_DEPTH)
+        with    R3
+        swap
+        with    R6
+        swap
+        iwt     R13, #.loword(@ScanLoop)
+@ScanLoop:
+        movew   R1, (R7)
+        from    R1
+        add     R1
+        bmi     @SkipLink               ; tag 01 (behind/empty) or 11 (backfacing)
+        nop
+        moveb   R0, (R8)                ; 0=miss, 1=offscreen X, 2..255=arena slot
+        dec     R0
+        bmi     @CacheMiss
+        nop
+        beq     @SkipLink
+        add     R0                      ; (slot-1)*2 (harmless if taken to @SkipLink)
+        add     R0                      ; (slot-1)*4 = 4..1016
+        iwt     R10, #(BRUSH_MASK_POLY_ARENA - 4)
+        with    R10
+        add     R0                      ; R10 = BRUSH_MASK_POLY_ARENA + (slot-2)*4
+        movew   R9, (R10)               ; +0: min_z
+        from    R11
+        cmp     R9                      ; OCCLUSION_MASK_DEPTH < min_z?
+        bcc     @MarkBehind
+        inc     R10                     ; +1
+        inc     R10                     ; +2: (max_x << 8) | min_x
+        ldw     (R10)
+        cmp     R3
+        bcc     @SkipLink
+        lob
+        from    R2
+        sub     R0
+        bmi     @SkipLink
+        inc     R10                     ; +3
+        inc     R10                     ; +4: (max_y << 8) | min_y
+        ldw     (R10)
+        cmp     R6
+        bcc     @SkipLink
+        lob
+        from    R4
+        sub     R0
+        bpl     @CacheHitRaster
+        nop
+@SkipLink:
+        with    R7
+        add     #4
+        inc     R8
+        loop
+        inc     R5
+@GoDone:
+        GSU_ABSOLUTE_GOTO .loword(BrushMaskScanDoneROM)
+
+@MarkBehind:
+.if !(.defined(PLAYABLE_RESIDENT_WORLD) && !BSP_ALIAS_LIVE_POSES)
+        ; Cached links always have tag 10; subtracting $4000 converts 10 -> 01.
+        iwt     R0, #BRUSH_LINK_BACKFACING_TAG
+        from    R1
+        sub     R0
+        movew   (R7), R0
+.endif
+        bra     @SkipLink
+        nop
+
+@CacheMiss:
+        ; Preserve R1 = BRUSH_LINKS[L].word0 and R7 = &BRUSH_LINKS[L] for BrushMaskLoadFacing/X3.
+        sm      (OCCLUSION_MASK_LINK), R5
+        sm      (BRUSH_CURRENT_LINK), R5
+        GSU_ABSOLUTE_GOTO .loword(BrushMaskCacheMissCold)
+
+@CacheHitRaster:
+        ; R5=link, R10=&rec+4, R9=min_z, R11=OCCLUSION_MASK_DEPTH>=0,
+        ; R4=RECT_LAST_Y, R6=FIRST_Y<<8. (R0 was clobbered by RECT_LAST_Y - min_y.)
+        sm      (OCCLUSION_MASK_LINK), R5
+        ldw     (R10)                   ; R0 = (max_y << 8) | min_y
+        move    R2, R0
+        to      R1
+        lob                             ; R1 = poly min_y
+        from    R6
+        hib                             ; R0 = OCCLUSION_MASK_FIRST_Y
+        cmp     R1
+        bcc     @FirstYOk
+        nop
+        move    R1, R0
+@FirstYOk:
+        from    R2
+        hib                             ; R0 = poly max_y
+        cmp     R4
+        bcc     @LastYOk
+        nop
+        move    R0, R4
+@LastYOk:
+        sm      (OCCLUSION_MASK_Y), R1
+        sm      (OCCLUSION_MASK_LAST_Y), R0
+        inc     R10
+        inc     R10                     ; +6: max_z
+        movew   R6, (R10)
+        inc     R10
+        inc     R10                     ; +8: count
+        movew   R12, (R10)
+        inc     R10
+        inc     R10                     ; +10: top_ptr
+        movew   R1, (R10)
+        inc     R10
+        inc     R10                     ; +12: vertices
+        sm      (CONVEX_SCREEN_COUNT), R12
+        sm      (CONVEX_FORWARD_PTR), R1
+        sm      (CONVEX_REVERSE_PTR), R1
+        iwt     R8, #TEXTURE_SCREEN
+        sm      (TEXTURE_EDGE_WALK_SCREEN_START), R8
+        sub     R0
+        sm      (BRUSH_ARB_CANDIDATE_CURSOR), R0
+        lm      R0, (OCCLUSION_MASK_BAIL_RETURN)
+        sm      (ALIAS_VIS_RASTER_RETURN), R0
+        iwt     R13, #.loword(@UnpackLoop)
+@UnpackLoop:
+        movew   R0, (R10)               ; x_Q7
+        movew   (R8), R0
+        inc     R10
+        inc     R10
+        inc     R8
+        inc     R8
+        movew   R0, (R10)               ; y_Q7
+        movew   (R8), R0
+        inc     R10
+        inc     R10
+        with    R8
+        add     #6                      ; skip unused S/T (+4/+6) -> +8 (depth)
+        movew   R0, (R10)               ; depth_Q6
+        movew   (R8), R0
+        inc     R10
+        inc     R10
+        inc     R8
+        loop
+        inc     R8
+        sm      (CONVEX_SCREEN_END_PTR), R8
+BrushMaskPolyDispatchROM:
+        move    R0, #BSP_GSU_ROM2_BANK
+        romb
+        from    R11
+        sub     R6
+        bcs     @HitAllInFront
+        nop
+        iwt     R0, #OCCLUSION_MASK_SCREEN
+        sm      (BRUSH_ARB_CANDIDATE_CURSOR), R0
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskStraddleEntryROM)
+@HitAllInFront:
+        move    R2, R9
+        move    R4, R6
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskInFrontSetupCold)
+BrushMaskScanWindowEnd:
+.assert BrushMaskScanWindowEnd - BrushMaskScanWindowStart <= 512, error, "BrushMaskScanWindow exceeds 512-byte cache window"
+.assert (^BrushMaskScanWindowStart & $7F) = ALIAS_MASK_INFRONT_BANK, lderror, "BrushMaskScanWindow escaped brush stage GSU ROM bank"
+
+BrushMaskCacheMissCold:
+        lm      R0, (OCCLUSION_MASK_SCALE_X3)
+        moves   R0, R0
+        bne     @MissX3
+        nop
+        iwt     R8, #.loword(BrushMaskCacheMissRAM)
+        bra     @MissGo
+        nop
+@MissX3:
+        iwt     R8, #.loword(F3_BrushMaskCacheMissRAM)
+@MissGo:
+        ibt     R9, #$70
+        from    R8
+        ljmp    R9
+        nop
+
+BrushMaskScanDoneROM:
+        ibt     R9, #BSP_GSU_ROM2_BANK
+        lm      R0, (OCCLUSION_MASK_SCALE_X3)
+        moves   R0, R0
+        bne     @DoneX3
+        nop
+        iwt     R8, #.loword(BrushMaskFinish)
+        from    R8
+        ljmp    R9
+        nop
+@DoneX3:
+        iwt     R8, #.loword(F3_BrushMaskFinish)
+        from    R8
+        ljmp    R9
+        nop
+
+; ---------------------------------------------------------------------------
+; Cache miss store + XY/Z classify + direct Bank-$6F raster dispatch.
+; Entered via LJMP from BrushMaskAcceptHookRAM when OCCLUSION_MASK_DEPTH >= 0.
+; ---------------------------------------------------------------------------
+.align 16, $01
+BrushMaskStoreWindowStart:
+BrushMaskCacheStoreAndDispatchROM:
+        cache
+        iwt     R3, #32767              ; min_x_Q7
+        iwt     R4, #-32768             ; max_x_Q7
+        iwt     R5, #$7FFF              ; min_z
+        ibt     R6, #0                  ; max_z
+        ibt     R7, #0                  ; or_z
+        iwt     R9, #TEXTURE_SCREEN
+        lm      R12, (CONVEX_SCREEN_COUNT)
+        iwt     R13, #.loword(@ScanVert)
+@ScanVert:
+        movew   R0, (R9)
+        cmp     R3
+        MASK_SIGNED_BRANCH $06, @MinXOk
+        nop
+        move    R3, R0
+@MinXOk:
+        cmp     R4
+        MASK_SIGNED_BRANCH $07, @MaxXOk
+        nop
+        move    R4, R0
+@MaxXOk:
+        with    R9
+        add     #8
+        movew   R0, (R9)
+        to      R7
+        or      R7
+        cmp     R5
+        bcs     @MinZOk
+        nop
+        move    R5, R0
+@MinZOk:
+        cmp     R6
+        bcc     @MaxZOk
+        nop
+        move    R6, R0
+@MaxZOk:
+        inc     R9
+        loop
+        inc     R9
+        ; Exact Q7 -> pixel X bounds (matching WorldMaskClassifyAndDispatchROM).
+        moves   R3, R3
+        bpl     @MinNonNeg
+        nop
+        ibt     R3, #0
+        bra     @LeftReady
+        nop
+@MinNonNeg:
+        from    R3
+        add     R3
+        to      R3
+        hib
+        ibt     R0, #BSP_VIEW_WIDTH - 1
+        cmp     R3
+        bcs     @LeftReady
+        nop
+        GSU_ABSOLUTE_GOTO .loword(BrushMaskStoreOffscreenX)
+@LeftReady:
+        moves   R4, R4
+        bpl     @MaxNonNeg
+        nop
+        GSU_ABSOLUTE_GOTO .loword(BrushMaskStoreMaxNegCold)
+@MaxNonNeg:
+        from    R4
+        add     R4
+        to      R4
+        hib
+        inc     R4
+        ibt     R0, #BSP_VIEW_WIDTH - 1
+        cmp     R4
+        bcs     BrushMaskStoreRightReady
+        nop
+        move    R4, R0
+BrushMaskStoreRightReady:
+        moves   R4, R4
+        bpl     @MaxXInBounds
+        nop
+        GSU_ABSOLUTE_GOTO .loword(BrushMaskStoreOffscreenX)
+@MaxXInBounds:
+        ; Store compact polygon record if all depths >= 0 and arena has space.
+        moves   R7, R7
+        bmi     @StoreDone
+        nop
+        lm      R12, (CONVEX_SCREEN_COUNT)
+        from    R12
+        add     R12                     ; 2*count
+        move    R1, R0
+        add     R0                      ; 4*count
+        add     R1                      ; 6*count
+        add     #14                     ; round 12 + 6*count up to multiple of 4
+        iwt     R1, #$FFFC
+        and     R1
+        lm      R10, (BRUSH_MASK_POLY_CURSOR)
+        add     R10                     ; R0 = new byte offset (4-byte aligned)
+        iwt     R1, #BRUSH_MASK_POLY_BYTES
+        from    R1
+        cmp     R0                      ; BRUSH_MASK_POLY_BYTES < new offset?
+        bcc     @StoreDone
+        nop
+        sm      (BRUSH_MASK_POLY_CURSOR), R0
+        from    R10
+        lsr
+        lsr
+        add     #2                      ; slot byte = 2..255
+        lm      R8, (OCCLUSION_MASK_LINK)
+        iwt     R1, #BRUSH_MASK_POLY_DIR
+        with    R8
+        add     R1
+        moveb   (R8), R0                ; BRUSH_MASK_POLY_DIR[L] = slot byte
+        iwt     R1, #BRUSH_MASK_POLY_ARENA
+        with    R10
+        add     R1                      ; R10 = BRUSH_MASK_POLY_ARENA + old_off
+        movew   (R10), R5               ; +0: min_z
+        inc     R10
+        inc     R10
+        moveb   (R10), R3               ; +2: min_x
+        inc     R10
+        moveb   (R10), R4               ; +3: max_x
+        inc     R10
+        lm      R1, (CONVEX_RASTER_Y)
+        lm      R2, (CONVEX_TOP_PTR)
+        moveb   (R10), R1               ; +4: min_y
+        inc     R10
+        moveb   (R10), R2               ; +5: max_y
+        inc     R10
+        movew   (R10), R6               ; +6: max_z
+        inc     R10
+        inc     R10
+        movew   (R10), R12              ; +8: count
+        inc     R10
+        inc     R10
+        lm      R0, (CONVEX_FORWARD_PTR)
+        movew   (R10), R0               ; +10: top_ptr
+        inc     R10
+        inc     R10
+        iwt     R9, #TEXTURE_SCREEN
+        iwt     R13, #.loword(@PackLoop)
+@PackLoop:
+        movew   R0, (R9)                ; x_Q7
+        movew   (R10), R0
+        inc     R9
+        inc     R9
+        inc     R10
+        inc     R10
+        movew   R0, (R9)                ; y_Q7
+        movew   (R10), R0
+        with    R9
+        add     #6                      ; +2 -> +8 (depth)
+        inc     R10
+        inc     R10
+        movew   R0, (R9)                ; depth_Q6
+        movew   (R10), R0
+        inc     R9
+        inc     R9
+        inc     R10
+        loop
+        inc     R10
+@StoreDone:
+        ; Check XY overlap against current alias rect before rasterizing.
+        lm      R0, (OCCLUSION_MASK_RECT_FIRST_X)
+        from    R4
+        cmp     R0
+        bcc     BrushMaskStoreDisjoint
+        nop
+        lm      R0, (OCCLUSION_MASK_RECT_LAST_X)
+        cmp     R3
+        bcc     BrushMaskStoreDisjoint
+        nop
+        lm      R1, (CONVEX_RASTER_Y)
+        lm      R2, (CONVEX_TOP_PTR)
+        lm      R0, (OCCLUSION_MASK_FIRST_Y)
+        cmp     R1
+        bcc     @StoreFirstYOk
+        nop
+        move    R1, R0
+@StoreFirstYOk:
+        lm      R0, (OCCLUSION_MASK_RECT_LAST_Y)
+        cmp     R2
+        bcs     @StoreLastYOk
+        nop
+        move    R2, R0
+@StoreLastYOk:
+        from    R2
+        sub     R1
+        bmi     BrushMaskStoreDisjoint
+        nop
+        sm      (OCCLUSION_MASK_Y), R1
+        sm      (OCCLUSION_MASK_LAST_Y), R2
+        iwt     R0, #TEXTURE_SCREEN
+        sm      (TEXTURE_EDGE_WALK_SCREEN_START), R0
+        sub     R0
+        sm      (BRUSH_ARB_CANDIDATE_CURSOR), R0
+        lm      R0, (OCCLUSION_MASK_BAIL_RETURN)
+        sm      (ALIAS_VIS_RASTER_RETURN), R0
+        moves   R7, R7
+        bmi     BrushMaskStoreGoBail
+        nop
+        lm      R11, (OCCLUSION_MASK_DEPTH)
+        move    R9, R5
+        GSU_ABSOLUTE_GOTO .loword(BrushMaskPolyDispatchROM)
+BrushMaskStoreOffscreenX:
+        lm      R8, (OCCLUSION_MASK_LINK)
+        iwt     R1, #BRUSH_MASK_POLY_DIR
+        with    R8
+        add     R1
+        ibt     R0, #1
+        moveb   (R8), R0
+BrushMaskStoreDisjoint:
+        GSU_ABSOLUTE_GOTO .loword(BrushMaskScanNextROM)
+BrushMaskStoreGoBail:
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskInFrontBailCold)
+BrushMaskStoreWindowEnd:
+.assert BrushMaskStoreWindowEnd - BrushMaskStoreWindowStart <= 512, error, "BrushMaskStoreWindow exceeds 512-byte cache window"
+.assert (^BrushMaskStoreWindowStart & $7F) = ALIAS_MASK_INFRONT_BANK, lderror, "BrushMaskStoreWindow escaped brush stage GSU ROM bank"
+
+BrushMaskStoreMaxNegCold:
+        move    R0, R4
+        .repeat 7
+        asr
+        .endrepeat
+        to      R4
+        add     #1
+        GSU_ABSOLUTE_GOTO .loword(BrushMaskStoreRightReady)
+
+.endif

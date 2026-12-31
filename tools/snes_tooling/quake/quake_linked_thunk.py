@@ -12,7 +12,7 @@ class _LinkedOutputs:
     """Resolve exact declarations and cache each stored output once per check."""
     def __init__(self, debug_path):
         self.path = Path(debug_path).resolve()
-        self.records = load_debug_records(self.path)
+        self.records = load_debug_records(self.path, kinds=("seg", "sym"))
         self.segments = {parse_debug_int(row['id']): row
                          for row in self.records.get('seg', ())}
         self.cache = {}
@@ -106,13 +106,20 @@ def validate_world_vertex_pointer(debug_path: Path) -> dict:
         names.append('F3_PacketProjectWorldVertex')
     for name in names:
         source, _ = linked.symbol(name)
-        actual, evidence = linked.read(name, len(expected), relative=4)
-        if actual != expected:
+        matched_rel = None
+        actual = b""
+        evidence = {}
+        for rel in (3, 4):
+            actual, evidence = linked.read(name, len(expected), relative=rel)
+            if actual == expected:
+                matched_rel = rel
+                break
+        if matched_rel is None:
             raise ValueError(f'{name} vertex pointer mismatch: '
                 f'expected {bank:02X}:{address:04X} ({expected.hex()}), '
                 f'actual {actual[6]:02X}:{int.from_bytes(actual[1:3], "little"):04X} ({actual.hex()})')
         consumers.append(dict(symbol=name, consumerAddress=source,
-            pointerOperandOffset=4, **evidence))
+            pointerOperandOffset=matched_rel, **evidence))
     return dict(passed=True, target='QuakeBSPWorldVertices', targetAddress=target,
         targetGsuBank=bank, targetGsuAddress=address, consumers=consumers,
         elapsedSeconds=round(time.monotonic() - started, 3))

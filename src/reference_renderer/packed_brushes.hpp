@@ -149,6 +149,9 @@ struct PackedBrushAssets
     std::vector<PackedBrushBucket> buckets;
     std::vector<PackedBrushFragment> fragments;
     std::vector<PackedBrushFace> faces;
+    std::map<std::size_t, std::string> texture_names;
+    std::multimap<std::string, MipTexture> preview_sources;
+    void bind_previews(std::span<const MipTexture> textures);
     std::map<std::uint16_t, SourceFace> switched_light_sources;
     std::vector<PackedPlane> face_planes;
     std::vector<PackedVertex> vertices;
@@ -161,7 +164,8 @@ struct PackedBrushAssets
     std::vector<std::uint16_t> active_geometry_by_slot;
 };
 
-PackedBrushAssets load_packed_brush_assets(const fs::path& data_dir);
+PackedBrushAssets load_packed_brush_assets(const fs::path& data_dir, const BspData* bsp = nullptr,
+                                            std::span<const std::uint8_t> pak = {});
 
 std::uint16_t packed_brush_visual_state_at_pose(const PackedBrushAssets& assets, std::size_t pose);
 PackedBrushInlineVariant
@@ -221,6 +225,12 @@ struct PackedBrushOrderingAnalysis
 PackedBrushOrderingAnalysis
 packed_brush_ordering_analysis(const PackedTextureRaster& raster, const PackedBrushGroupBounds& bounds);
 
+struct LiveBrushAnimation
+{
+    double seconds{};
+    std::span<const std::uint8_t> pressed_buttons;
+};
+
 PackedTextureRaster render_packed_brush_pipeline(
     SourceWorld world,
     const PacketSelection& packet,
@@ -231,12 +241,13 @@ PackedTextureRaster render_packed_brush_pipeline(
     TextureRasterMode mode = TextureRasterMode::projective_block8,
     double surface_time = 0.0,
     bool external_bsp_enabled = true,
-    std::optional<std::size_t> fly_source_pose = std::nullopt,
-    bool fly_static_brushes = true,
+    std::optional<std::size_t> camera_source_pose = std::nullopt,
+    bool include_static_brushes = true,
     std::optional<std::span<const std::uint16_t>> live_external_entities = std::nullopt,
     std::span<const PackedBrushInlineVariant> live_inline_variants = {},
     std::span<const std::uint8_t> authored_visibility = {},
-    std::span<const std::uint8_t> face_colors = {}
+    std::span<const std::uint8_t> face_colors = {},
+    const LiveBrushAnimation* animation = nullptr
 );
 
 PackedTextureRaster render_direct_qbsf_brush_authority(

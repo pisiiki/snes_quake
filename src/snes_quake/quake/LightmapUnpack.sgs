@@ -1,13 +1,30 @@
+; Given A in R0, fetch B, store the first two samples and retain B in R1.
+; The low six bits of A and bits 6..11 of AB become adjacent bytes.
+.macro BSP_UNPACK_LIGHTMAP_PAIR
+        to      R3
+        and     R6
+        getbh
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        to      R1
+        hib
+        add     R0
+        add     R0
+        and     R2
+        or      R3
+        add     R5
+        stw     (R10)
+        inc     R10
+.endmacro
+
 ; Expand a group-aligned six-bit face grid into its established one-byte
 ; $c0..$ff cache representation. R12, R10, and R14 are count, destination, and
 ; packed source. The steady-state loop handles four samples per count branch;
 ; its tail handles the final one through three samples.
 .macro BSP_UNPACK_LIGHTMAP_SAMPLES
-        .local Group, Tail, Done
-        move    R4, #4
+        .local Group, Tail, Last, Done
+        iwt     R2, #$3F00
         iwt     R5, #$C0C0
-        iwt     R6, #$003F
-        iwt     R11, #$0010
+        ibt     R6, #$3F
         from    R12
         to      R7
         and     #3
@@ -18,42 +35,24 @@
         beq     Tail
         nop
 Group:
-        BSP_ROM_LOAD_BYTE R1
+        getb
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        BSP_UNPACK_LIGHTMAP_PAIR
+        inc     R10
+        ; In BC the next samples start at bits 4 and 10.
         from    R1
-        umult   R4
+        getbh
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        lsr
+        lsr
         to      R3
-        hib
-        BSP_ROM_LOAD_BYTE R2
-        from    R2
-        and     #$0F
-        umult   R4
-        or      R3
-        to      R3
-        swap
-        from    R1
+        and     R2
+        lsr
+        lsr
         and     R6
         or      R3
         add     R5
-        movew   (R10), R0
-        inc     R10
-        inc     R10
-        BSP_ROM_LOAD_BYTE R1
-        from    R2
-        umult   R11
-        to      R3
-        hib
-        from    R1
-        and     #3
-        umult   R11
-        to      R2
-        or      R3
-        from    R1
-        lsr
-        lsr
-        swap
-        or      R2
-        add     R5
-        movew   (R10), R0
+        stw     (R10)
         inc     R10
         dec     R12
         bne     Group
@@ -62,37 +61,24 @@ Tail:
         moves   R7, R7
         beq     Done
         nop
-        BSP_ROM_LOAD_BYTE R1
+        getb
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        dec     R7
+        beq     Last
+        nop
+        BSP_UNPACK_LIGHTMAP_PAIR
+        dec     R7
+        beq     Done
+        inc     R10
         from    R1
+        getbh
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        lsr
+        lsr
+        lsr
+        lsr
+Last:
         and     R6
-        add     R5
-        moveb   (R10), R0
-        dec     R7
-        beq     Done
-        inc     R10
-        BSP_ROM_LOAD_BYTE R2
-        from    R1
-        umult   R4
-        to      R3
-        hib
-        from    R2
-        and     #$0F
-        umult   R4
-        or      R3
-        add     R5
-        moveb   (R10), R0
-        dec     R7
-        beq     Done
-        inc     R10
-        from    R2
-        umult   R11
-        to      R3
-        hib
-        BSP_ROM_LOAD_BYTE R1
-        from    R1
-        and     #3
-        umult   R11
-        or      R3
         add     R5
         moveb   (R10), R0
 Done:

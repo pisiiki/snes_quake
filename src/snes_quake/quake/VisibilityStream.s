@@ -179,8 +179,10 @@ VisibilityStreamJoinSelector:
   .else
         lda     overlap_selector_active
         beq     @PlainWait
-        lda     render_coverage_mode
-        ora     runtime_menu_open
+        lda     runtime_menu_open
+.if RENDERER_TELEMETRY
+        ora     render_coverage_mode
+.endif
         bne     @PlainWait
         lda     render_camera+10
         dec
@@ -230,7 +232,9 @@ VisibilityStreamJoinSelector:
         beq     :+
         jmp     @PlainWait
 :
+  .ifdef PLAYABLE_FX3_PLANE_DISTANCE
         jsl     FinishCooperativeCollision
+  .endif
         bra     @Done
 .endif
 
@@ -240,8 +244,10 @@ VisibilityStreamJoinSelector:
 VisibilityStreamCanOverlapX3:
         lda     overlap_selector_active
         beq     @Unsafe
-        lda     render_coverage_mode
-        ora     runtime_menu_open
+        lda     runtime_menu_open
+.if RENDERER_TELEMETRY
+        ora     render_coverage_mode
+.endif
         bne     @Unsafe
         lda     render_camera+10
         dec
@@ -292,8 +298,10 @@ X2SelectorCanOverlap:
         bne     @Unsafe
         jsr     PrelaunchedRenderCurrent
         bcc     @Unsafe
-        lda     render_coverage_mode
-        ora     qc_sample_actions
+        lda     qc_sample_actions
+.if RENDERER_TELEMETRY
+        ora     render_coverage_mode
+.endif
         ora     qc_sample_weapon
         ora     deferred_live_input_tick
         ora     f:quakec_fault
@@ -352,7 +360,7 @@ VisibilityStreamFill:
   .endif
         .assert VISIBILITY_STREAM_SHIFT = 11, error, "Unexpected sparse row stride"
         .assert VISIBILITY_STREAM_ROW_COUNT * 2 <= $2000, error, "Sparse row index overflow"
-        .assert (VISIBILITY_STREAM_ROW_BYTES .mod 4) = 1, error, "Unexpected visibility tail"
+        .assert (VISIBILITY_STREAM_ROW_BYTES .mod 4) <= 1, error, "Unexpected visibility tail"
         ; Row << 11 is a three-bit shift into the middle word. The upper
         ; bound above also guarantees clear carry for the base addition.
         asl
@@ -400,7 +408,9 @@ VisibilityStreamFill:
         cpx     #4
         bne     @Metadata
         lda     z:$01
+.if (VISIBILITY_STREAM_ROW_BYTES .mod 4) = 1
         sta     f:GSU_WORLD_VISIBILITY+VISIBILITY_STREAM_ROW_BYTES-1
+.endif
         adc     z:$01
         bne     @SparseBad
         xba                             ; zero high byte before TAY and TAX
@@ -524,7 +534,11 @@ VisibilityStreamBadPair:
 
 .if .defined(PLAYABLE_E1M1_PREFETCH_GAMEPLAY_CODE) && .defined(PLAYABLE_MAP_ID)
 .pushseg
+.ifdef PLAYABLE_E1M1_WALK_RESUME_BYTES
 .segment "BSP_CPU_WALK_RESUME"
+.else
+.segment "BSP_CPU_WALK_RUN"
+.endif
 ; Let the painter service the due step and retain any pending live tap.
 ; The frame pipeline services the step if it discards the command.
 ServiceOrDeferSelectorGameplay:
@@ -537,7 +551,9 @@ ServiceOrDeferSelectorGameplay:
         lda     video_active
         beq     @Service
         lda     deferred_gameplay_tick
+.if RENDERER_TELEMETRY
         ora     render_coverage_mode
+.endif
         ora     runtime_menu_open
         ora     runtime_menu_release_gate
         ora     quake_restart_pending

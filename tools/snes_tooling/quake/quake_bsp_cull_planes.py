@@ -15,7 +15,7 @@ from typing import Sequence
 from snes_tooling.quake.quake_bsp_assets import quantized_face_plane
 
 
-WORLD_CULL_POLICY = "exact-q2-planar-lp-raster-margin-v2"
+WORLD_CULL_POLICY = "exact-q2-planar-lp-raster-margin-v3"
 CAMERA_Q2_DOMAIN = (-512, 511)
 Point = tuple[int, int, int]
 
@@ -36,17 +36,21 @@ def _cross(a, b):
 
 def raster_front_margin(polygon: Sequence[Point], normal: Point) -> int:
     """Widen the front half-space for narrow planar connector contours."""
+    margin = 0
     for first, last in zip(polygon, (*polygon[1:], polygon[0]), strict=True):
         side = _cross(normal, _sub(last, first))
         if not any(side):
             continue
         offsets = [_dot(side, point) for point in polygon]
         span = max(offsets) - min(offsets)
-        if span * span <= 4 * _dot(side, side):
-            # At most two Q2 units across this in-plane direction. Keep a
-            # one-Q2 coordinate band around the edge-on facing boundary.
-            return sum(map(abs, normal))
-    return 0
+        length_squared = _dot(side, side)
+        if span * span <= length_squared:
+            # At one lattice step, rounding the two projected boundaries can
+            # reverse their order even three camera steps behind the plane.
+            return 3 * sum(map(abs, normal))
+        if span * span <= 4 * length_squared:
+            margin = sum(map(abs, normal))
+    return margin
 
 
 def _front_support(normal: Point, distance: int, objective: Point) -> Fraction:

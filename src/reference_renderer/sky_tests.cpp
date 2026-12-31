@@ -71,6 +71,24 @@ bool run_quake_sky_motion_self_test()
     const auto phase0 = static_cast<std::int32_t>(clock0.projected_phase * 65536.0F);
     const auto phase1 = static_cast<std::int32_t>(clock1.projected_phase * 65536.0F);
 
+    // Sample one second later. The background moved 8 original texels,
+    // the foreground 16. The mask wraps separately from the background.
+    auto levels = std::make_shared<MipTexture::LowerLevels>();
+    auto sky = make_quake_sky_self_test_texture(37);
+    sky.lower_levels = levels;
+    for (unsigned level = 1; level <= 3; ++level)
+    {
+        const int stride = kQuakeSkySourceWidth >> level;
+        auto& pixels = levels->at(level - 1);
+        pixels.resize(stride * (kQuakeSkySourceHeight >> level));
+        pixels[row_major_index((128 + 8) >> level, 8 >> level, stride)] = 121;
+        pixels[row_major_index(0, 0, stride)] = 93;
+        const auto tile = make_quake_sky_tile(sky, clock1, level);
+        if (quake_sky_sample(tile, phase1, phase1) != 121 ||
+            quake_sky_sample(tile, 120 << 16, 120 << 16) != 93)
+            return false;
+    }
+
     return clock1.projected_phase == 8.0F && clock1.composite_shift == 8 &&
            quake_sky_sample(background0, phase0, phase0) == 129 &&
            quake_sky_sample(background1, phase1, phase1) == 137 && quake_sky_sample(foreground0, phase0, phase0) == 1 &&
@@ -218,7 +236,7 @@ SourceWorld make_quake_sky_presentation_self_test_world()
 namespace {
 bool run_quake_sky_presentation_self_test()
 {
-    const auto world = make_quake_sky_presentation_self_test_world();
+    auto world = make_quake_sky_presentation_self_test_world();
     std::vector<std::uint8_t> base_a(kLogicalPixels, 17);
     std::vector<std::uint8_t> base_b(kLogicalPixels, 203);
     std::vector<std::uint8_t> base_c(kLogicalPixels, 44);
@@ -251,6 +269,20 @@ bool run_quake_sky_presentation_self_test()
             return false;
         }
     }
+    auto levels = std::make_shared<MipTexture::LowerLevels>();
+    levels->at(2).assign(32 * 16, 55);
+    world.textures.front().lower_levels = levels;
+    std::vector<std::int8_t> displayed(kLogicalPixels);
+    displayed[pixel(9, y)] = 3;
+    displayed[pixel(10, y)] = -1;
+    const auto source = render_quake_sky_presentation(base_a, faces, entities, world, view, 0, "source", displayed);
+    world.packed_textures = world.textures;
+    world.face_texture_ids = {0};
+    const auto packed = render_quake_sky_presentation(base_a, faces, entities, world, view, 0, "packed", displayed, 0);
+    if (source.indices != packed.indices || source.indices[pixel(8, y)] != 91 ||
+        source.indices[pixel(9, y)] != 55 || source.indices[pixel(10, y)] != 17 ||
+        source.inspection.at("skyPixels") != 2 || source.inspection.at("skySpans") != 2)
+        return false;
     return rendered_a.indices[pixel(7, y)] == 17 && rendered_b.indices[pixel(7, y)] == 203 &&
            rendered_c.indices[pixel(7, y)] == 44 && rendered_a.inspection.at("skyPixels").get<int>() == 3 &&
            rendered_a.inspection.at("skySpans").get<int>() == 1 &&

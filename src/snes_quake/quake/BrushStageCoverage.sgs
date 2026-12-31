@@ -1,0 +1,220 @@
+.segment "GSU_SKY_ROM_CODE"
+; Generalized N-span exact occlusion culling and disjoint promotion for
+; sorted technique-4 (Full) and technique-3 (Flat) contested brush rows,
+; shared by E1M2 X2 and X3 inside BSP_GSU_ROM2_BANK.
+;
+; Entry: R5 = loword(BrushArbiterStagePublishCursor) in bank $70.
+; Spans at GSU_BRUSH_ROW_STAGE_OFFSET are sorted by non-decreasing max(dL, dR)
+; with stable metadata order. For each span B = span[i] (i >= 1), test every
+; surviving earlier span A = span[j] (j < i):
+;   - If A and B are X-disjoint, skip.
+;   - Otherwise mark B as overlapping a surviving earlier span, and test if A
+;     horizontally covers B (A.x0 <= B.x0 && B.x1 <= A.x1) and provably beats B
+;     at every pixel x in [B.x0, B.x1] under exact Q12 projective depth math:
+;       1. strict:       max(A.dL, A.dR) < min(B.dL, B.dR)
+;       2. tie_meta:     max(A.dL, A.dR) == min(B.dL, B.dR) && A.meta < B.meta
+;       3. strict_right: A.dL < A.dR == min(B.dL, B.dR), A.CONVEX_MAX_X >= 0,
+;                        0 < (A.CONVEX_MAX_X - A.CONVEX_MIN_X) <= 32767, and
+;                        (B.x1 * 128 + 64) < A.CONVEX_MAX_X
+;   - If A occludes B, clear bit 15 (BRUSH_ARB_STAGE_VALID) in B.PACKED_X so
+;     BrushArbiterLoadStagedCandidate and FlatBrushDisjointRowLoop skip B
+;     without compaction, and discard B's overlap flag.
+;   - If B survives, OR its overlap flag into R12 (row_contested).
+; Returns R1 = 2 (uncontested) iff surviving spans are pairwise X-disjoint,
+; else R1 = 1 (contested, still skipping all culled spans).
+BrushStageCoveredROM:
+        cache
+        ; Accept Full (mode=1, composed=1) and Flat (mode=3, composed=0):
+        ; both satisfy mode + 2*composed == 3 -> R12 = 0 (also initializes
+        ; row_contested). Invalid modes fall through to @Done with R12 != 0.
+        lm      R0, (GSU_TEXTURE_COMPOSED_ALLOWED_OFFSET)
+        add     R0
+        lm      R1, (TEXTURE_RENDER_MODE)
+        add     R1
+        to      R12
+        sub     #3
+        beq     @ModeOk
+        nop
+@Done:
+        move    R1, #2
+        moves   R12, R12
+        beq     @Publish
+        nop
+        move    R1, #1
+@Publish:
+        lm      R0, (BRUSH_ARB_STAGE_COUNT)
+        ibt     R12, #$70
+        from    R5
+        ljmp    R12
+        nop
+
+@ModeOk:
+        lm      R0, (BRUSH_ARB_STAGE_COUNT)
+        ; R11 = end_ptr = GSU_BRUSH_ROW_STAGE_OFFSET + 20 * N.
+        ibt     R6, #GSU_BRUSH_ROW_STAGE_RECORD_BYTES
+        umult   R6
+        iwt     R11, #GSU_BRUSH_ROW_STAGE_OFFSET
+        with    R11
+        add     R0
+        iwt     R9, #GSU_BRUSH_ROW_STAGE_OFFSET + GSU_BRUSH_ROW_STAGE_RECORD_BYTES
+
+@LoopB:
+        from    R9
+        sub     R11
+        bcs     @Done
+        nop
+        ; Decode B.x0 -> R7, B.x1 -> R8 (clear bit 7 via (b<<1)&$FF>>1).
+        from    R9
+        to      R4
+        add     #BRUSH_ARB_STAGE_PACKED_X
+        ldw     (R4)
+        to      R7
+        lob
+        hib
+        add     R0
+        lob
+        to      R8
+        lsr
+        ; Load B.dL -> R6, B.dR -> R0 (offsets +16, +18 via R4+14, +2).
+        with    R4
+        add     #14
+        to      R6
+        ldw     (R4)
+        inc     R4
+        inc     R4
+        ldw     (R4)
+        ; If either B depth is negative, force R0 = 0 so min_unsigned becomes 0
+        ; (never culled, while still tracking exact X-overlap against surviving A).
+        to      R1
+        or      R6
+        bpl     @BPos
+        nop
+        sub     R0
+@BPos:
+        cmp     R6
+        bcs     @BMinReady
+        nop
+        move    R6, R0
+@BMinReady:
+        ibt     R13, #0
+        iwt     R10, #GSU_BRUSH_ROW_STAGE_OFFSET
+
+@LoopA:
+        from    R10
+        to      R4
+        add     #BRUSH_ARB_STAGE_PACKED_X
+        ldw     (R4)
+        to      R1
+        lob
+        moves   R0, R0
+        bpl     @NextA
+        hib
+        ; Decode A.x0 -> R1 (done above), A.x1 -> R0 (clear bit 7).
+        add     R0
+        lob
+        lsr
+        ; Disjoint if A.x1 < B.x0 (R7) or B.x1 (R8) < A.x0 (R1).
+        cmp     R7
+        bcc     @NextA
+        nop
+        from    R8
+        cmp     R1
+        bcc     @NextA
+        nop
+        ; Surviving A X-overlaps B. Coverage requires A.x1 >= B.x1 and B.x0 >= A.x0.
+        sub     R8
+        bcc     @NextA
+        inc     R13
+        from    R7
+        sub     R1
+        bcc     @NextA
+        nop
+        ; Load A.dL -> R2, A.dR -> R3 (offsets +16, +18 via R4+14, +2).
+        with    R4
+        add     #14
+        ldw     (R4)
+        moves   R2, R0
+        beq     @NextA
+        inc     R4
+        inc     R4
+        ldw     (R4)
+        moves   R3, R0
+        beq     @NextA
+        nop
+        ; R0 = amax = max_unsigned(A.dL, A.dR); R0 currently holds A.dR.
+        cmp     R2
+        bcs     @AMaxReady
+        nop
+        move    R0, R2
+@AMaxReady:
+        ; Compare bmin (R6 in [0, 32767]) vs amax (R0 unsigned).
+        ; Rejects A.dL < 0 or A.dR < 0 because amax >= $8000 > R6.
+        from    R6
+        sub     R0
+        bcc     @NextA
+        nop
+        bne     @CullB
+        ldw     (R10)
+        ; Rule 2: amax == bmin and A.meta < B.meta (unsigned). R0 already holds A.meta.
+        to      R1
+        ldw     (R9)
+        sub     R1
+        bcc     @CullB
+        nop
+        ; Rule 3 (out-of-line so @LoopA stays compact): A.dL < A.dR strict right edge.
+        from    R2
+        sub     R3
+        bcc     @Rule3
+        nop
+@NextA:
+        ibt     R1, #GSU_BRUSH_ROW_STAGE_RECORD_BYTES
+        with    R10
+        add     R1
+        from    R10
+        sub     R9
+        bcc     @LoopA
+        nop
+        ; B survived: fold its overlap flag into row_contested.
+        with    R12
+        or      R13
+@AdvanceB:
+        ibt     R1, #GSU_BRUSH_ROW_STAGE_RECORD_BYTES
+        with    R9
+        add     R1
+        GSU_ABSOLUTE_GOTO .loword(@LoopB)
+
+@Rule3:
+        ; A.dL < A.dR == bmin. Prove depth(A, x) <= A.dR - 1 for all x <= B.x1.
+        ; R4 is already R10 + 18 (&A.dR), so MIN_X (+4) is R4 - 14.
+        with    R4
+        sub     #14
+        to      R2
+        ldw     (R4)
+        inc     R4
+        inc     R4
+        ldw     (R4)
+        moves   R1, R0
+        bmi     @NextA
+        sub     R2
+        bmi     @NextA
+        nop
+        beq     @NextA
+        nop
+        from    R8
+        swap
+        lsr
+        ibt     R2, #64
+        add     R2
+        sub     R1
+        bcs     @NextA
+        nop
+@CullB:
+        ; Clear BRUSH_ARB_STAGE_VALID (bit 15) in B.PACKED_X = (B.x1 << 8) | B.x0.
+        from    R9
+        to      R4
+        add     #BRUSH_ARB_STAGE_PACKED_X
+        from    R8
+        swap
+        or      R7
+        bra     @AdvanceB
+        stw     (R4)

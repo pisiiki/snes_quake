@@ -1,12 +1,13 @@
 ; CPU-side renderer selection and phase-overlay lifetime management.
 
 .ifdef PLAYABLE_MAP_ID
-  .if ((PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M3_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M4_MAP_ID)) && BSP_QUAKEC_GAMEPLAY && ((BSP_RENDER_SCALE = 2) || ((BSP_RENDER_SCALE = 3) && (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID)))
+  .if ((PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M3_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M4_MAP_ID)) && BSP_QUAKEC_GAMEPLAY && ((BSP_RENDER_SCALE = 2) || ((BSP_RENDER_SCALE = 3) && ((PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID))))
 PLAYABLE_LIGHTMAPPED_T4 = 1
   .endif
 .endif
 .if .defined(PLAYABLE_E1M1_FINAL_TOKEN_HOLD) && (BSP_RENDER_SCALE = 2)
 .import BrushRenderMixedReturned:far
+.import SkyOwnerReturn:far
 .endif
 
 RenderStartRenderer:
@@ -24,50 +25,51 @@ SelectorStageRendererBegin:
         cmp     #X3_PAINTER_PRELAUNCHED
         beq     :+
   .endif
+  .if !(.defined(PLAYABLE_MAP_ID) && BSP_QUAKEC_GAMEPLAY && (BSP_RENDER_SCALE = 2))
         ldy     #BSP_VIEW_STAGE_BYTES-3
+  .endif
         jsr     QuakeCClearCollectedHealthPixels
   .if .defined(X3_SELECTOR_YIELD_ARMED) && BSP_RENDER_SCALE = 3
 :
   .endif
 .endif
         inc     gsu_job_counter
+.if RENDERER_TELEMETRY
         lda     render_coverage_mode
         beq     RenderProductionRenderer
         dec                             ; Diagnostic modes 1/2 select phases 0/1.
         sta     FX3_R0
         ldx     #.loword(GSU_CoverageCode)
         jmp     RenderRendererReady
+.endif
 RenderProductionRenderer:
-.include "fly_full/Dispatch.s"
+.if (BSP_START_LARGE_PACKET && BSP_QUAKEC_GAMEPLAY && ((BSP_RENDER_SCALE = 2) || (BSP_RENDER_SCALE = 3))) || .defined(PLAYABLE_LIGHTMAPPED_T4)
+RenderSpecializedLightmap:
         lda     render_camera+10
         and     #$00FF
         cmp     #BSP_TECHNIQUE_TEXTURED_LIGHTMAP
         bne     @GeneralTextureCode
         lda     technique4_specialized_path
         beq     @GeneralTextureCode
-.if !((BSP_START_LARGE_PACKET && BSP_QUAKEC_GAMEPLAY && ((BSP_RENDER_SCALE = 2) || (BSP_RENDER_SCALE = 3))) || .defined(PLAYABLE_LIGHTMAPPED_T4))
-        ; Other free-flight configurations retain the general renderer.
-        lda     render_demo_pose
-        cmp     #$FFFF
-        beq     @GeneralTextureCode
-.endif
         jsr     EnsureTechnique4RendererCode
 .if BSP_RENDER_SCALE = 2
-  .ifdef PLAYABLE_WEAPON_OBJ
-        lda     #.loword(WeaponCullCoveredFace)
-  .elseif .defined(PLAYABLE_LIGHTMAPPED_T4)
+  .if .defined(PLAYABLE_LIGHTMAPPED_T4) && !.defined(PLAYABLE_WEAPON_OBJ)
         lda     #.loword(WorldLightmapRasterTarget)
   .else
-        ; Demo draws may omit pixels covered by the weapon that this job
-        ; actually stages. Fly keeps the complete world before composition.
+        ; Choose one raster call for this job while FX3 is stopped. The
+        ; published OBJ mask stays frozen for the whole world pass.
+    .ifdef PLAYABLE_WEAPON_OBJ
+        lda     f:GSU_DATA_BASE+WEAPON_OBJ_CORE_FLAG
+    .else
         lda     render_weapon_frame
         and     #$00FF
-        beq     @DemoWorldUnmasked
+    .endif
+        beq     @WorldUnmasked
         lda     #.loword(WeaponCullCoveredFace)
-        bra     @SetDemoRasterCall
-@DemoWorldUnmasked:
+        bra     @SetRasterCall
+@WorldUnmasked:
         lda     #.loword(WorldLightmapRasterTarget)
-@SetDemoRasterCall:
+@SetRasterCall:
   .endif
         sta     f:WorldLightmapRasterCall+2
 .endif
@@ -84,6 +86,7 @@ RenderProductionRenderer:
         ldx     #.loword(GSU_T4_TextureLightmapCode)
         jmp     RenderTextureRenderer
 @GeneralTextureCode:
+.endif
 .if .defined(PLAYABLE_FLAT_BRUSH_CODE) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_FLAT_X3_CODE))
         lda     render_camera+10
   .if BSP_RENDER_SCALE = 3
@@ -142,11 +145,13 @@ MsuCacheUpdateDone:
  .if .defined(PLAYABLE_SPRITE_STREAM) .or .defined(PLAYABLE_WORLD_COORDINATE_STREAM)
         jsr     SpriteStreamPrepareRenderer
  .endif
-.if .defined(PLAYABLE_RESIDENT_WORLD) && (BSP_RENDER_SCALE = 2)
-        jsr     PrepareResidentWorldCommand
+.if .defined(PLAYABLE_RESIDENT_WORLD) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_RESIDENT_WORLD_X3))
+        jsl     PrepareResidentWorldCommand
 .endif
         RW_forced a8i16
-.if .defined(PLAYABLE_MAP_ID) && BSP_QUAKEC_GAMEPLAY && (BSP_RENDER_SCALE = 3)
+.if .defined(PLAYABLE_MAP_ID) && BSP_QUAKEC_GAMEPLAY && (BSP_RENDER_SCALE = 2)
+        jsr     ArmGsuClearOutputX2
+.elseif .defined(PLAYABLE_MAP_ID) && BSP_QUAKEC_GAMEPLAY && (BSP_RENDER_SCALE = 3) && !(.defined(PLAYABLE_RESIDENT_WORLD) && .defined(PLAYABLE_RESIDENT_WORLD_X3))
         ; Stream resumes enter their saved GSU PC without clearing a partially drawn world.
         ; Flat and Full draws can both leave pixels outside the admitted faces.
         lda     render_camera+10
@@ -179,7 +184,7 @@ RenderTextureJoin:
 .endif
         stz     FX3_SCMR
         RW_forced a16i16
-.if .defined(PLAYABLE_RESIDENT_WORLD) && (BSP_RENDER_SCALE = 2)
+.if .defined(PLAYABLE_RESIDENT_WORLD) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_RESIDENT_WORLD_X3))
         jsl     FinishResidentWorldCommand
 .endif
         inc     render_counter
@@ -188,8 +193,14 @@ RenderTextureJoin:
 .endif
         rts
 
-.if .defined(PLAYABLE_RESIDENT_WORLD) && (BSP_RENDER_SCALE = 2)
+.if .defined(PLAYABLE_RESIDENT_WORLD) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_RESIDENT_WORLD_X3))
 .include "quake/BrushResidentWorld.s"
+.endif
+
+.ifdef PLAYABLE_MAP_ID
+  .if PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID
+R6_TAIL_HOLD = 1
+  .endif
 .endif
 
 .if BSP_QUAKEC_GAMEPLAY && (BSP_RENDER_SCALE = 2)
@@ -201,7 +212,10 @@ QuakeCJoinRenderer:
 @Wait:
         ldx     FX3_R15
         beq     @Done
-.ifdef QC_QUEUED_INPUT
+.ifdef PLAYABLE_WORLD_STREAM_PREFETCH
+        jsl     WorldStreamPrefetchWait
+        bcs     @Done
+.elseif .defined(QC_QUEUED_INPUT)
         ; Avoid entering the long-call wrapper on idle polls. The wrapper
         ; still rechecks R15 and the admitted tick before it starts a step.
         lda     f:QC_INPUT_TICK
@@ -212,30 +226,63 @@ QuakeCJoinRenderer:
         lda     render_camera+10
         bit     #$0100
         beq     :+
-        lda     f:GSU_DATA_BASE+GSU_BRUSH_RASTER_RETURN_OFFSET
-        cmp     #.loword(BrushRenderMixedReturned)
+        jsl     CheckBrushRenderMixedReturn
         bne     :+
         lda     f:GSU_DATA_BASE+GSU_BRUSH_TOKEN_COUNT_OFFSET
         beq     :+
+.ifdef R6_TAIL_HOLD
+        sec
+        sbc     f:GSU_DATA_BASE+GSU_BRUSH_TOKEN_CURSOR_OFFSET
+        cmp     #25
+        bcs     :+
+.else
         dec
         cmp     f:GSU_DATA_BASE+GSU_BRUSH_TOKEN_CURSOR_OFFSET
         bne     :+
+.endif
         jsr     WaitForFinalMixedPainter
         bcs     @Done
 :
 .endif
         jsl     QuakeCServiceFX3
         bra     @Wait
+.ifdef PLAYABLE_E1M1_FINAL_TOKEN_HOLD
+        ; Keep CODE symbols after QuakeCJoinRenderer (BSPVBlank, UploadPresentDirect)
+        ; pinned at identical addresses for checkpoint replay compatibility.
+        .res    3, $EA
+.endif
 @Done:
+.ifdef PLAYABLE_WORLD_STREAM_PREFETCH
+        jsl     WorldStreamPrefetchOnStop
+.endif
         ply
         pla
         plp
         rts
 
 .ifdef PLAYABLE_E1M1_FINAL_TOKEN_HOLD
+.pushseg
+.segment "BSP_CPU_WALK_RUN"
+; Returns Z=1 when BrushRenderMixedTokens owns the current GSU pass,
+; including while SkyRenderer hooks BRUSH_RASTER_RETURN to SkyOwnerReturn.
+CheckBrushRenderMixedReturn:
+        RW_assume a16i16
+        lda     f:GSU_DATA_BASE+GSU_BRUSH_RASTER_RETURN_OFFSET
+        cmp     #.loword(BrushRenderMixedReturned)
+        beq     @Yes
+        cmp     #.loword(SkyOwnerReturn)
+        bne     @No
+        lda     f:GSU_DATA_BASE+GSU_SKY_BRUSH_RETURN_OFFSET
+        cmp     #.loword(BrushRenderMixedReturned)
+@Yes:
+@No:
+        rtl
+.popseg
 .macro FINAL_MIXED_PENDING
-        lda     f:render_coverage_mode
-        ora     f:runtime_menu_open
+        lda     f:runtime_menu_open
+.if RENDERER_TELEMETRY
+        ora     f:render_coverage_mode
+.endif
         ora     f:runtime_menu_release_gate
         ora     f:playable_switch_pending
         ora     f:quake_restart_pending
@@ -256,6 +303,9 @@ QuakeCJoinRenderer:
 ; A STOP still returns to the ordinary join, including internal refills.
 WaitForFinalMixedPainter:
         RW_assume a16i16
+.ifdef R6_TAIL_HOLD
+        tax
+.endif
         lda     f:render_camera+10
         dec
         and     #$00FE
@@ -271,12 +321,25 @@ WaitForFinalMixedPainter:
         cmp     #BSP_TECHNIQUE_TEXTURED_LIGHTMAP
         bne     @FlatScale
         lda     f:active_render_scale
+.ifdef R6_TAIL_HOLD
+        cmp     #2
+        beq     @FullX2
+        dex
+        bne     @Service
+        cmp     #3
+        beq     @CheckSlot
+        bra     @ShortWait
+@FlatScale:
+        dex
+        bne     @Service
+.else
         cmp     #3
         beq     @CheckSlot
         cmp     #2
         bne     @ShortWait
         jmp     @FullX2
 @FlatScale:
+.endif
         lda     f:active_render_scale
         cmp     #2
         bne     @ShortWait
@@ -312,6 +375,82 @@ WaitForFinalMixedPainter:
         rts
 
 @FullX2:
+.ifdef R6_TAIL_HOLD
+        lda     #0
+        FINAL_MIXED_OR_PENDING_SLOT
+        bne     @ShortWait
+        lda     f:final_mixed_wait_used
+        bne     @FullX2CheckDeadline
+        ; First hold in this painter launch: bound total tail wait to 2 VBlanks
+        ; across any trailing coordinate/lightmap refills.
+        tya
+        clc
+        adc     #2
+        bne     :+
+        inc
+:       sta     f:final_mixed_wait_used
+        bra     @FullX2HaveDeadline
+@FullX2CheckDeadline:
+        sec
+        sbc     f:video_tick
+        beq     @ShortWait
+        bmi     @ShortWait
+        cmp     #4
+        bcs     @ShortWait
+        lda     f:final_mixed_wait_used
+@FullX2HaveDeadline:
+        tax                             ; Save first forbidden video epoch.
+        lda     f:camera_input_buttons
+        pha
+        txa
+        pha                             ; First forbidden video epoch.
+        tya
+        ldy     #3072
+@FullX2Poll:
+        ldx     FX3_R15
+        beq     @FullX2Stopped
+        cmp     f:video_tick
+        bne     @FullX2VBlank
+        dey
+        bne     @FullX2Poll
+@FullX2Abort:
+        pla
+        pla
+        clc
+        rts
+@FullX2Stopped:
+        pla
+        pla
+        sec
+        rts
+
+@FullX2VBlank:
+        ; A missed or forbidden epoch leaves the hold. Keep the launch's input
+        ; sample on the stack so allowed epochs compare against it.
+        inc
+        cmp     f:video_tick
+        bne     @FullX2Abort
+        cmp     1,s
+        beq     @FullX2Abort
+        pha
+        lda     f:camera_input_buttons
+        cmp     5,s
+        bne     @FullX2DropEpoch
+        FINAL_MIXED_PENDING
+        FINAL_MIXED_OR_PENDING_SLOT
+        bne     @FullX2DropEpoch
+        pla
+        cmp     f:video_tick
+        bne     @FullX2Abort
+        dey
+        bne     :+
+        jmp     @FullX2Abort
+:       jmp     @FullX2Poll
+@FullX2DropEpoch:
+        pla
+        jmp     @FullX2Abort
+        .res    8, $ea                  ; Retain EnsureBrushCode ROM0 layout across maps.
+.else
         lda     f:final_mixed_wait_used
         FINAL_MIXED_OR_PENDING_SLOT
         bne     @ShortWait
@@ -394,6 +533,7 @@ WaitForFinalMixedPainter:
 @FullX2DropEpoch:
         pla
         jmp     @FullX2Abort
+.endif
 
 .delmacro FINAL_MIXED_OR_PENDING_SLOT
 .delmacro FINAL_MIXED_PENDING
@@ -424,11 +564,10 @@ EnsureBrushCode:
 @Ready:
         rts
 
-; Fly tracing is not part of the ordered/demo boot image. Install it only at
-; the user-visible mode transition, before any fly render can start.
-EnsureFlyAliasCode:
+; Install the visibility code for the selected viewport before the first job.
+EnsureAliasCode:
         RW_assume a16i16
-        BSP_STATIC_COPY __GSU_ALIAS_FLY_CODE_RUN__, BSP_CPU_CODE_ADDRESS(__GSU_ALIAS_FLY_CODE_LOAD__), __GSU_ALIAS_FLY_CODE_SIZE__
+        BSP_STATIC_COPY __GSU_ALIAS_VISIBILITY_CODE_RUN__, BSP_CPU_CODE_ADDRESS(__GSU_ALIAS_VISIBILITY_CODE_LOAD__), __GSU_ALIAS_VISIBILITY_CODE_SIZE__
         rts
 
 EnsureTechnique4RendererCode:
@@ -438,18 +577,9 @@ EnsureTechnique4RendererCode:
 .if .defined(PLAYABLE_FLAT_BRUSH_CODE) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_FLAT_X3_CODE))
         cmp     #$0001
         beq     @Ready
-        cmp     #$0002
-        beq     @BrushPVS
         jsr     RestoreFlatBrushCode
         bra     @Install
-@BrushPVS:
-.else
-        cmp     #$0002
-        bne     @Ready
 .endif
-        jsr     RestoreBrushPVSCode
-        lda     #$0001
-        sta     texture_renderer_code_variant
 @Ready:
         rts
 @Install:
@@ -462,7 +592,7 @@ EnsureTechnique4RendererCode:
         sta     f:TextureShadeProjectUpCall+2
         BSP_STATIC_COPY __GSU_T4_REPLAY_BOUNDS_CODE_RUN__, BSP_CPU_CODE_ADDRESS(__GSU_T4_REPLAY_BOUNDS_CODE_LOAD__), __GSU_T4_REPLAY_BOUNDS_CODE_SIZE__
 .if .defined(PLAYABLE_MAP_ID) && (BSP_RENDER_SCALE = 3)
-  .if (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID)
+  .if (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID)
         lda     #.loword(T4TextureCopyX3ShadedContour)
         sta     f:TextureCopyX3ShadedContourCall+1
         lda     #.loword(T4TextureSkyRowsCompleted)
@@ -535,7 +665,6 @@ EnsureGeneralTextureRendererCode:
         beq     @Restore
         rts
 @Restore:
-        jsr     RestoreBrushPVSCode
 .ifdef PLAYABLE_E1M1_SHADED_PROJECTOR
         lda     #.loword(T4ConvexProjectComponentCached)
 .else
@@ -555,7 +684,7 @@ EnsureGeneralTextureRendererCode:
         BSP_STATIC_COPY __GSU_T4_REPLAY_BOUNDS_MATH_CODE_RUN__, BSP_CPU_CODE_ADDRESS(__GSU_AUX_CODE_LOAD__)+(__GSU_T4_REPLAY_BOUNDS_MATH_CODE_RUN__-__GSU_AUX_CODE_RUN__), __GSU_T4_REPLAY_BOUNDS_MATH_CODE_SIZE__
         BSP_STATIC_COPY __GSU_T4_REPLAY_BOUNDS_CODE_RUN__, BSP_CPU_CODE_ADDRESS(__GSUCODE_LOAD__)+(__GSU_T4_REPLAY_BOUNDS_CODE_RUN__-__GSUCODE_RUN__), __GSU_T4_REPLAY_BOUNDS_CODE_SIZE__
 .if .defined(PLAYABLE_MAP_ID) && (BSP_RENDER_SCALE = 3)
-  .if (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID)
+  .if (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID)
         lda     #.loword(TextureCopyX3ShadedContour)
         sta     f:TextureCopyX3ShadedContourCall+1
         lda     #.loword(X3TextureSkyRowsCompleted)
@@ -594,10 +723,10 @@ EnsureGeneralTextureRendererCode:
         stz     texture_renderer_code_variant
         rts
 
-.include "fly_full/BrushPVS.s"
 .if .defined(PLAYABLE_FLAT_BRUSH_CODE) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_FLAT_X3_CODE))
 .include "FlatBrushCode.s"
 .endif
+.if RENDERER_TELEMETRY
 RenderFlatRenderer:
         RW_forced a8i16
         lda     #GSU_LOGICAL_SCBR
@@ -605,7 +734,7 @@ RenderFlatRenderer:
         RW_forced a16i16
         ldx     #.loword(GSU_Code)
 RenderRendererReady:
-.if .defined(PLAYABLE_RESIDENT_WORLD) && (BSP_RENDER_SCALE = 2)
+.if .defined(PLAYABLE_RESIDENT_WORLD) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_RESIDENT_WORLD_X3))
         lda     #0
         sta     f:GSU_DATA_BASE+GSU_RESIDENT_WORLD_STATUS
 .endif
@@ -624,3 +753,4 @@ RenderRendererReady:
         RW_forced a16i16
         inc     render_counter
         rts
+.endif

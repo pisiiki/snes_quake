@@ -70,15 +70,17 @@ SnapshotRenderedFrameForStage:
         sta     staging_camera+12
         lda     render_camera+14
         sta     staging_camera+14
+.if RENDERER_TELEMETRY
         lda     render_camera_q8+0
         sta     staging_camera_q8+0
         lda     render_camera_q8+2
         sta     staging_camera_q8+2
         lda     render_camera_q8+4
         sta     staging_camera_q8+4
+.endif
         lda     render_brush_visual_state
         sta     staging_brush_visual_state
-.ifdef PLAYABLE_SWITCHED_LIGHTS
+.if RENDERER_TELEMETRY && .defined(PLAYABLE_SWITCHED_LIGHTS)
         lda     switched_render_mask
         sta     switched_staging_mask
 .endif
@@ -92,7 +94,7 @@ SnapshotRenderedFrameForStage:
   .ifdef QC_EXIT_MOVER_COUNT
         lda     render_exit_pose_word
         sta     staging_exit_pose_word
-    .ifdef QC_SECRET_DOOR_COUNT
+    .if RENDERER_TELEMETRY && .defined(QC_SECRET_DOOR_COUNT)
         lda     render_secret_revision
         sta     staging_secret_revision
     .endif
@@ -102,10 +104,10 @@ SnapshotRenderedFrameForStage:
     .endif
   .endif
 .endif
+.if RENDERER_TELEMETRY
         lda     render_coverage_mode
         sta     staging_coverage_mode
-        lda     render_demo_pose
-        sta     staging_demo_pose
+.endif
 .if (BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_WEAPON_OBJ)
   .if BSP_RENDER_SCALE = 3
         ; X3 keeps the whole world. Do not reuse the last X2 mask decision.
@@ -119,8 +121,6 @@ SnapshotRenderedFrameForStage:
         lda     render_weapon_frame
         sta     staging_weapon_frame
 .endif
-        lda     render_demo_due_tick
-        sta     staging_demo_due_tick
         lda     render_demo_epoch
         sta     staging_demo_epoch
         lda     render_sky_phase_q16+0
@@ -143,6 +143,10 @@ SnapshotRenderedFrameForStage:
 .segment "BSP_CPU_WALK_RUN"
 .endif
 WaitForSafeStagingFrame:
+.if .defined(PLAYABLE_MAP_ID) && ((BSP_RENDER_SCALE = 2) || .defined(BSP_X3_SPARSE_ROW_BYTES))
+        ldy     #0                      ; Bytes staged before the next NMI.
+.endif
+@Sample:
         RW_forced a8i16
         lda     STAT78                  ; Reset OPVCT's low/high read toggle.
         lda     SLHV                    ; Latch and consume the full V counter.
@@ -169,7 +173,63 @@ WaitForSafeStagingFrame:
 @CheckVBlankSafe:
         cmp     #228
         bcs     @Safe
-        bra     WaitForSafeStagingFrame
+.if (BSP_RENDER_SCALE = 2) || .defined(BSP_X3_SPARSE_ROW_BYTES)
+.if BSP_RENDER_SCALE = 3
+        ldx     staging_death_view
+        bne     @Sample
+.endif
+        ; The producer slot remains private until FrameReadyPublished.
+        ; Copy one prefix while the selector runs, then keep polling with
+        ; NMI enabled. At 160 bytes per line DMA uses 1280 of 1364 clocks.
+        ; Stop budgeting at line 212, leaving 13 lines for setup and jitter.
+        cpy     #0
+        bne     @Sample
+        cmp     #212
+        bcs     @Sample
+        eor     #$FFFF
+        clc
+        adc     #213
+.if BSP_RENDER_SCALE = 3
+        ; A is the number of whole scanlines to the conservative cutoff.
+        ; Spend five per visible row (704 DMA bytes) and keep two extra
+        ; lines for setup and refresh. Never publish or fill the last row
+        ; until the normal staging path resumes after the gate.
+        .assert BSP_X3_SPARSE_ROW_BYTES <= 704, error, "X3 prefix DMA budget exceeded"
+        .assert BSP_VIEW_STAGE_BYTES = 9 * BSP_X3_DMA_ROW_STRIDE, error, "Unexpected X3 tail"
+        sec
+        sbc     #2
+        bcc     @Sample
+@PrefixRow:
+        sec
+        sbc     #5
+        bcc     @Sample
+        pha
+        tya
+        ldx     #BSP_X3_SPARSE_ROW_BYTES
+        jsr     CopyStageRange
+        tya
+        clc
+        adc     #BSP_X3_DMA_ROW_STRIDE
+        tay
+        pla
+        cpy     #BSP_VIEW_STAGE_BYTES-BSP_X3_DMA_ROW_STRIDE
+        bcc     @PrefixRow
+.else
+        ; The next latch overwrites staging_scanline. Y owns the resume cursor.
+        xba
+        lsr
+        sta     staging_scanline
+        lsr
+        lsr
+        clc
+        adc     staging_scanline        ; (212 - line) * (128 + 32)
+        tay
+        tax
+        lda     #0
+        jsr     CopyStageRange
+.endif
+.endif
+        bra     @Sample
 .else
         lda     staging_camera+10
         and     #$00FF
@@ -206,9 +266,59 @@ WaitForSafeStagingFrame:
         lda     HVBJOY
         bmi     @WaitForActive
 @Safe:
+.if .defined(PLAYABLE_MAP_ID) && ((BSP_RENDER_SCALE = 2) || .defined(BSP_X3_SPARSE_ROW_BYTES))
+        ; Once the gate passes this word holds the private slot cursor.
+        sty     staging_scanline
+.endif
         RW_forced a8i16
 .ifdef PLAYABLE_MAP_ID
         rtl
+.if BSP_RENDER_SCALE = 2
+; The final transfer still runs inside the existing publication fence.
+; Boot uses the same path with a zero cursor. Reload every DMA register
+; after the wait since the intervening VBlank may have used the WRAM port.
+CopyX2StageTail:
+        RW_assume a16i16
+        lda     #BSP_VIEW_STAGE_BYTES
+        sec
+        sbc     staging_scanline
+        tax
+        lda     staging_scanline
+        jsr     CopyStageRange
+        rtl
+
+; A = byte offset in the frozen page, X = length. Preserve Y across DMA.
+CopyStageRange:
+        RW_assume a16i16
+        stx     DAS6L
+        pha
+        ldx     producer_slot
+        clc
+        beq     :+
+        adc     #.loword(StagedFrame1)
+        bra     :++
+:       adc     #.loword(StagedFrame0)
+:       sta     WMADDL
+        pla
+        ldx     staging_death_view
+        clc
+        beq     :+
+        adc     #.loword(DeathViewPlanarOutput)
+        bra     :++
+:       adc     #.loword(GSU_OUTPUT)
+:       sta     A1T6L
+        RW      a8
+        stz     WMADDH
+        lda     #^GSU_OUTPUT
+        sta     A1B6
+        stz     DMAP6
+        lda     #$80
+        sta     BBAD6
+        lda     #%01000000
+        sta     MDMAEN
+        RW      a16
+        rts
+.endif
 .popseg
 .else
         rts
@@ -232,8 +342,10 @@ TryStartOverlappedSelector:
 @StageSelector:
 .endif
         jsr     StageCommand
+.if RENDERER_TELEMETRY
         lda     coverage_debug
         sta     render_coverage_mode
+.endif
 .if BSP_RENDER_SCALE = 2 && !BSP_QUAKEC_GAMEPLAY
         jsr     SelectRenderWeapon
 .endif
@@ -242,6 +354,9 @@ TryStartOverlappedSelector:
         ; StageCommand already froze this frame, and the guarded packet
         ; matches it. Reuse the same epoch/menu checks as a newly completed
         ; selector. The X2 early return above has no frozen command.
+.ifdef SELECTOR_ROSTER
+        jsl     GruntStageRoster
+.endif
         inc     prefetched_selector_valid
 .endif
         rts
@@ -256,7 +371,7 @@ SelectorStageOverlapBegin:
         lda     #0
         sta     f:GSU_DATA_BASE+GSU_TELEMETRY_MAGIC
 .endif
-.if .defined(PLAYABLE_RESIDENT_WORLD) && (BSP_RENDER_SCALE = 2)
+.if .defined(PLAYABLE_RESIDENT_WORLD) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_RESIDENT_WORLD_X3))
         lda     #0
         sta     f:GSU_DATA_BASE+GSU_RESIDENT_WORLD_STATUS
 .endif
@@ -269,7 +384,15 @@ SelectorStageOverlapBegin:
 .if .defined(PLAYABLE_E1M1_TERMINAL_SELECTOR_CPU) && .defined(PLAYABLE_VISIBILITY_STREAM)
         ; Resume a changed leaf before the staging DMA.
         ; The final scanline check and normal join still follow this call.
+  .ifdef SELECTOR_ROSTER
+        ; The selector does not read poses or material latches. Finish
+        ; both before the join can advance gameplay or launch the painter.
+        jsr     VisibilityStreamTryEarlyFill
+        jsl     GruntStageRoster
+        rts
+  .else
         jmp     VisibilityStreamTryEarlyFill
+  .endif
 .else
         rts
 .endif
@@ -361,9 +484,21 @@ TryPrelaunchOverlappedPainterEnd:
 .assert BSP_X3_SPARSE_ROW_BYTES = ((BSP_VIEW_WIDTH + 7) / 8) * 64, error, "X3 DMA must cover the mosaic tile columns"
 StageX3VisibleRows:
         RW_assume a8i16
-        txy                             ; Y keeps the WRAM destination.
-        stz     WMADDH
+  .ifdef PLAYABLE_MAP_ID
+        ; Resume at the first untransferred row after VBlank.
+        .assert .loword(GSU_OUTPUT) = 0, error, "Sparse rows require zero source base"
+        RW      a16
+        txa
+        clc
+        adc     staging_scanline
+        tay
+        ldx     staging_scanline
+        RW      a8
+  .else
+        txy
         ldx     #.loword(GSU_OUTPUT)
+  .endif
+        stz     WMADDH
         lda     #^GSU_OUTPUT
         sta     A1B6
         stz     DMAP6
@@ -405,6 +540,10 @@ StageExpandedFrame:
 TemporalMetadataOnlyStaging:
         jmp     SelectorStageMetadataOnly
 :
+.if .defined(PLAYABLE_MAP_ID) && (BSP_RENDER_SCALE = 2)
+SelectorStageDmaBegin:
+        jsl     CopyX2StageTail
+.else
         RW_forced a8i16
         stz     MDMAEN
         lda     producer_slot
@@ -459,15 +598,29 @@ SelectorStageDmaBegin:
 @Transferred:
 .endif
         RW      a16
+.endif
 SelectorStageDmaDone:
         RW_forced a16i16
+.if RENDERER_TELEMETRY
         inc     staging_dma_counter
-.if .defined(QC_INTERMISSION_COUNT) && (.defined(PLAYABLE_LARGE_DISTANCE_CACHE) || .defined(QC_TERMINAL_EPISODE_EXIT))
+.endif
+.if .defined(QC_INTERMISSION_COUNT) && (.defined(PLAYABLE_LARGE_DISTANCE_CACHE) || .defined(QC_INTERMISSION_SINGLE_CACHE))
         lda     f:intermission_phase
         cmp     #2
         bne     :+
+  .ifdef PANEL_CHR_SEEK
+        ; The exit may have fired after SnapshotRenderedFrameForStage.
+        stz     staging_weapon_frame
+        jsl     PANEL_ENTRY(PanelRenderTail)
+        bcc     :+
+        ; Only the live pipeline can enter intermission. Drop its
+        ; StageExpandedFrame return address and skip publication.
+        pla
+        jmp     DiscardStaleStage
+  .else
         lda     #BSP_RENDER_SCALE
         jsl     IntermissionStage
+  .endif
 :
 .endif
 SelectorStageMetadataOnly:
@@ -531,8 +684,10 @@ SelectorStageMetadataOnly:
         lda     #.loword(UploadPresentDirect)
 .endif
         sta     slot_present_direct,x
+.if RENDERER_TELEMETRY
         lda     staging_coverage_mode
         sta     slot_coverage_mode,x
+.endif
 
 @ReuseSlotReady:
         lda     temporal_stage_metadata_only
@@ -553,10 +708,6 @@ SelectorStageMetadataOnly:
 .else
         stz     slot_weapon_frame,x
 .endif
-        lda     staging_demo_pose
-        sta     slot_demo_pose,x
-        lda     staging_demo_due_tick
-        sta     slot_demo_due_tick,x
         lda     staging_demo_epoch
         sta     slot_demo_epoch,x
 
@@ -582,8 +733,9 @@ SelectorStageMetadataOnly:
         lda     staging_sky_present
         sta     slot_sky_present,x
 
-        ; Publish identity only after the exact pixels and metadata are in an
-        ; immutable producer slot.
+.if RENDERER_TELEMETRY
+        ; Snapshot the most recently scheduled command for diagnostic probes.
+        ; The live upload reads only the immutable producer slot above.
         lda     staging_camera+0
         sta     scheduled_frame_camera+0
         lda     staging_camera+2
@@ -640,9 +792,13 @@ SelectorStageMetadataOnly:
 .endif
         lda     #$0001
         sta     scheduled_frame_valid
+.endif
         stz     temporal_stage_metadata_only
         stz     stage_frame_required
         RW_forced a16i16
         rts
 
 SelectorStageTransferDone = SelectorStageDmaDone
+.ifdef PANEL_CHR_SEEK
+.include "quake/PanelRenderTail.i"
+.endif

@@ -1269,7 +1269,7 @@ def _fragment_link_bounds(
     replay_maximum = 0
     replay_leaf_marker_maximum = 0
     fly_maximum = 0
-    fly_leaf_marker_maximum = 0
+    complete_leaf_marker_maximum = 0
     demo_state_count = max(value[0] for value in ROW_STATE_RECORD.iter_unpack(visual_sections["ROWSTATE"]))
 
     def group_bounds(variant_ids: Iterable[int]) -> tuple[int, int]:
@@ -1313,7 +1313,7 @@ def _fragment_link_bounds(
             leaf_marker_demand += leaf_markers
         state_fragment_variants.append(tuple(active_fragment_variants))
         fly_maximum = max(fly_maximum, demand)
-        fly_leaf_marker_maximum = max(fly_leaf_marker_maximum, leaf_marker_demand)
+        complete_leaf_marker_maximum = max(complete_leaf_marker_maximum, leaf_marker_demand)
         if state_offset // VISUAL_STATE_RECORD.size < demo_state_count:
             replay_maximum = max(replay_maximum, demand)
             replay_leaf_marker_maximum = max(replay_leaf_marker_maximum, leaf_marker_demand)
@@ -1350,7 +1350,7 @@ def _fragment_link_bounds(
         "replayMaximumLeafMarkers": replay_leaf_marker_maximum,
         "staticBaselineLeafMarkers": static_leaf_markers,
         "flyCombinedMaximumLeafMarkers": (
-            fly_leaf_marker_maximum + static_leaf_markers
+            complete_leaf_marker_maximum + static_leaf_markers
         ),
         "replayMaximumLeafGroupFragments": replay_group_fragments,
         "replayMaximumLeafGroupProjectedVertices": (replay_group_projected_vertices),
@@ -1618,6 +1618,7 @@ def build_brush_assets(
     external_active_entities: tuple[int, ...] = (),
     independent_inline_entities: tuple[int, ...] = (),
     platform_bottoms: dict[int, int] | None = None,
+    moving_models: tuple[int, ...] = (),
     fragment_gameplay: bool = False,
     slipgate_animation: bool = False,
 ) -> BrushAssetBuild:
@@ -1721,7 +1722,7 @@ def build_brush_assets(
         source_to_packed,
         external_first_slot,
         {compact.slot_by_entity[s.entity_number]: compact.local_variant_by_state[s]
-         for s in replay.rows[0].brushes if s.inline_model in (platform_bottoms or {})},
+         for s in replay.rows[0].brushes if s.inline_model in (platform_bottoms or {}) or s.inline_model in moving_models},
     )
     # Playable CPU/GSU and C++ render the clipped QBSF polygons. The original
     # polygon index stream, authored texture coordinates and prebaked vertex
@@ -1798,6 +1799,7 @@ def build_brush_assets(
         source_face_ids,
         first_bank=runtime_first_bank + len(runtime_chunks),
         platform_bottoms=platform_bottoms,
+        moving_models=moving_models,
         maximum_bank_count=min(
             BRUSH_FRAGMENT_BANK_RESERVATION,
             MAX_GSU_ROM_BANKS - runtime_first_bank - len(runtime_chunks),

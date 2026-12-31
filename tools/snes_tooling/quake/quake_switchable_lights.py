@@ -1,4 +1,4 @@
-"""Build E1M1's stock switchable light styles in the playable renderer's palette."""
+"""Build the stock switchable light styles in the playable renderer's palette."""
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
@@ -16,7 +16,9 @@ from snes_tooling.quake.evaluate_quake_bsp_precomposed_surfaces import (
 from snes_tooling.quake.quake_face_colors import face_color
 from snes_tooling.quake.quake_lightmap_packing import pack_six_bit_samples, unpack_six_bit_samples
 from snes_tooling.quake.quake_playable_layout import GSU_ROM_BYTES, RomAllocationError, gsu_address, gsu_offset
-from snes_tooling.quake.quake_playable_world_lightmap import RESIDENT_BANK_NIBBLE_WIDTH_TAG
+from snes_tooling.quake.quake_playable_world_lightmap import (
+    COMPACT_LIGHTMAP, RESIDENT_BANK_NIBBLE_WIDTH_TAG, compact_stream_directory, expand_stream_directory,
+)
 from snes_tooling.quake.quake_uniform_brush_materials import load_materials
 
 
@@ -37,6 +39,8 @@ GRID_ALTERNATE = 8
 GRID_RESIDENT_CHECKED = 9
 GRID_CHECKED_HEADER = 0x80
 GRID_TWO_LAMP = 10
+GRID_PAIR = 11
+GRID_PAIR_WIDTH_TAG = 0x40
 GRID_TWO_LAMP_HEADER = 0xC0
 GRID_VARIANT_POINTERS = Struct("<3H")
 REPAIR = Struct("<BHH3s")
@@ -323,14 +327,19 @@ class SwitchableLights:
                 rows[256 * page + index::COLOR_ROW_BYTES] = pattern
         return tuple(tokens), bytes(rows)
 
-    def linked_grids(self, module, segment_files, local_records):
+    def linked_grids(self, module, segment_files, local_records, *, compact_world=False):
         names = [name for name in ("BSP_WORLD_LIGHTMAP_DIRECTORY", "BSP_WORLD_LIGHTMAP_DIRECTORY_TAIL")
                  if (module, name) in segment_files]
         parts = [Path(segment_files[module, name]).read_bytes() for name in names]
         grids = []
         local_payloads = []
+        world = b"".join(parts)
+        if compact_world:
+            world = expand_stream_directory(world, len(world) // COMPACT_LIGHTMAP.size)
         combined, repairs = self.replace_pointers(
-            b"".join(parts), 0, grids, local_records=local_records, local_payloads=local_payloads)
+            world, 0, grids, local_records=local_records, local_payloads=local_payloads)
+        if compact_world:
+            combined = compact_stream_directory(combined)
         changed = {}
         cursor = 0
         for name, original in zip(names, parts, strict=True):
@@ -358,6 +367,14 @@ def restore_grid_pointers(files, meta, repairs):
         at = (section["address"] - 0x8000 if table else 0) + index * brush.LIGHTMAP_RECORD.size
         pointer = buffers[table][at:at + GRID_POINTER.size]
         bank, address = GRID_POINTER.unpack(pointer)
+        if mode == GRID_PAIR:
+            width_at = at + GRID_POINTER.size
+            if (address != offset or bool(bank & 0x80) != (table == 0)
+                    or not buffers[table][width_at] & GRID_PAIR_WIDTH_TAG):
+                raise ValueError("castle light pair does not match its archived face")
+            buffers[table][width_at] &= ~GRID_PAIR_WIDTH_TAG
+            buffers[table][at:at + GRID_POINTER.size] = original
+            continue
         if mode in (0, GRID_ALTERNATE, GRID_RESIDENT_CHECKED, GRID_TWO_LAMP):
             valid = address == offset and (bank == GRID_TAG if mode == 0 else 0x80 <= bank < 0xF0)
             if not valid:
@@ -374,11 +391,11 @@ def restore_grid_pointers(files, meta, repairs):
         files[name] = bytes(result)
 
 
-def build_switchable_lights(data, pak, *, palette_map=None):
+def build_switchable_lights(data, pak, *, palette_map=None, map_name="e1m1"):
     data = Path(data)
     if b"\0" + FLUORESCENT_PATTERN + b"\0" not in pak.read("progs.dat"):
         raise ValueError("original fluorescent light style is missing")
-    source = brush._parse_bsp(pak.read("maps/e1m1.bsp"))
+    source = brush._parse_bsp(pak.read(f"maps/{map_name}.bsp"))
     world = load_assets(data)
     textures, _, _, bindings = load_materials(data)
     colors = np.fromfile(data / "QuakeBSPTexturePalette.bin", dtype="<u2").astype(np.int64)

@@ -31,8 +31,13 @@ GibSetSize:
         .endrepeat
         rts
 
+.ifdef QC_GIB_HEADS
+GIB_MODELS = QC_GIB_HEADS+3
+.else
+GIB_MODELS = 5
+.endif
 GibModelIds:
-        .repeat 5, I
+        .repeat GIB_MODELS, I
         .word   .ident(.sprintf("QC_GIB_MODEL_%d", I))
         .endrepeat
 
@@ -48,6 +53,11 @@ GibCapture:
         beq     @Piece
         ldy     a:qcg+QC_GLOBAL_SELF
         inc     a:gib_actor_count
+.ifdef QC_SCRAG_FIRST
+        ; ThrowHead runs before ThrowGib. Retire the pending volley whose
+        ; final center coordinate overlaps the first fragment lifetime.
+        stz     a:qce+GIB_BYTES,x
+.endif
         lda     #$ffff
         bra     @Life
 @Piece:
@@ -75,7 +85,7 @@ GibCapture:
         beq     @Located
         inx
         inx
-        cpx     #10
+        cpx     #GIB_MODELS*2
         bcc     @Model
         jmp     QuakeCTrap
 @Located:
@@ -192,9 +202,21 @@ GibToss:
         adc     a:w_temp
         sta     a:w_to,y
         lda     a:qce+GIB_SPIN,x
+.ifdef QC_OGRE_SPRAY
+        cpx     #QC_GRUNT
+        bcs     @OrdinarySpin
+        ; Spray spin is a multiple of ten. Divide before multiplying so
+        ; the 3000-degree/s X rotation keeps its high bits.
+        jsr     DogVelocityStep
+        asl
+        asl
+        bra     @AddSpin
+@OrdinarySpin:
+.endif
         asl
         asl
         jsr     DogVelocityStep
+@AddSpin:
         clc
         adc     a:qce+GIB_ANGLES,x
         bpl     :+
@@ -250,6 +272,14 @@ GibToss:
         bne     @Done
         ldx     a:gib_cursor
         ldy     a:gr_tick_actor
+.ifdef GR_BIN_MASK
+        lda     a:qce+GIB_ORIGIN,x
+        eor     a:qce+QC_FIELD_ORIGIN,y
+        and     #(GR_BIN_MASK << 8)
+        beq     :+
+        sta     f:GrBinDirty
+:
+.endif
         .repeat 3, I
         lda     a:qce+GIB_ORIGIN+2*I,x
         sta     a:qce+QC_FIELD_ORIGIN+2*I,y
@@ -363,7 +393,7 @@ GibStage:
         lda     a:qce,y
         bne     :+
         jmp     @Next
-:       cpx     #(GSU_ALIAS_LIVE_COUNT*GSU_GRUNT_POSE_BYTES)
+:       cpx     #(GSU_ALIAS_TRANSIENT_COUNT*GSU_GRUNT_POSE_BYTES)
         bcc     :+
         rts
 :
@@ -403,9 +433,14 @@ GibStage:
         beq     @NextActor
         jmp     @Piece
 @NextActor:
+.ifdef GR_NEXT
+        ldy     a:gib_cursor
+        lda     a:qce+GR_NEXT,y
+.else
         lda     a:gib_cursor
         clc
         adc     #QC_ENTITY_STRIDE
+.endif
         sta     a:gib_cursor
         cmp     #QC_GRUNT_DROP
         bcs     @Done

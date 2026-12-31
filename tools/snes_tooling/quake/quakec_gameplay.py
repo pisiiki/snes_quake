@@ -6,7 +6,7 @@ from hashlib import file_digest, sha256
 from pathlib import Path
 from struct import calcsize, iter_unpack, pack, unpack_from
 
-from snes_tooling.quake.quakec_reference import asf, asi
+from snes_tooling.quake.quakec_reference import ReferenceVM, asf, asi
 from snes_tooling.quake.quakec_shell_pickups import (
     INVENTORY_OPS, SHELL_FIELDS, SHELL_OPERANDS, SHELL_SOUND, floor_drop,
 )
@@ -14,7 +14,13 @@ from snes_tooling.quake.quakec_grunt import (
     ACTOR_FIELDS, COMBAT_BITMAP_OPS, COMBAT_OPERANDS, GRUNT_SLOT,
     DOG_BITMAP_OPS, DOG_GLOBAL_WORDS, DOG_OPERANDS, DOG_SOUNDS, GRUNT_SOUNDS, Q3_FIELDS, START_TIME, GruntReference,
 )
-from snes_tooling.quake.quakec_knight import KNIGHT_GLOBAL_WORDS, KNIGHT_OPERANDS, KNIGHT_SOUNDS, cover_knight
+from snes_tooling.quake.quakec_knight import KNIGHT_GLOBAL_WORDS, KNIGHT_IDLE_TRACK, KNIGHT_OPERANDS, KNIGHT_SOUNDS, cover_knight
+from snes_tooling.quake.quakec_scrag import (
+    SCRAG_FLAG_OPS, SCRAG_SOUNDS, SCRAG_TRACK_FIRST, cover_scrag,
+)
+from snes_tooling.quake.quakec_fiend import (
+    FIEND_FLAG_OPS, FIEND_GLOBAL_WORDS, FIEND_SOUNDS, FIEND_TRACK_FIRST, cover_fiend,
+)
 from snes_tooling.quake.quakec_shotgun import SHOT_FIELDS, SHOT_GLOBALS, SHOT_OPERANDS
 from snes_tooling.quake import quakec_patrol
 from snes_tooling.quake.quake_e1m1_exit_assets import add_exit_pose_rows, build_exit_machinery, exit_machinery_outputs
@@ -86,7 +92,7 @@ def _word(kind, value, vm):
 _OPERANDS = {
     0:(3,0,0), 1:(1,1,1), 2:(3,3,1), 3:(1,3,3), 4:(3,1,3), 5:(1,1,1), 6:(1,1,1),
     7:(3,3,3), 8:(1,1,1), 9:(3,3,3), 10:(1,1,1), 11:(3,3,1), 12:(1,1,1),
-    13:(1,1,1), 15:(1,1,1), 17:(1,1,1), 18:(1,1,1), 19:(1,1,1), 20:(1,1,1),
+    13:(1,1,1), 14:(1,1,1), 15:(1,1,1), 17:(1,1,1), 18:(1,1,1), 19:(1,1,1), 20:(1,1,1),
     21:(1,1,1), 22:(1,1,1), 23:(1,1,1),
     24:(1,1,1), 25:(1,1,3), 26:(1,1,1), 27:(1,1,1), 29:(1,1,1),
     30:(1,1,1), 31:(1,1,0), 32:(3,3,0), 34:(1,1,0),
@@ -153,6 +159,28 @@ def _trace(vm):
     return events, normal_statements
 
 
+def _cover_player_animation(trace):
+    # Pickups can re-enter player_run immediately, including when its frame
+    # counter needs to wrap. A single pickup trace only reaches the first frame.
+    for weapon in (1, 4096):  # Stock shotgun and axe select the two frame sets.
+        for speed in (0, 100):
+            player = ReferenceVM(trace.program, trace.models)
+            player.add(1, {"classname": "player", "weapon": weapon, "velocity": (speed, 0, 0)})
+            player.event(1, "player_run")
+            seen = set()
+            for _ in range(32):
+                animation = tuple(player.get(1, field) for field in ("think", "frame", "walkframe"))
+                if animation in seen:
+                    break
+                seen.add(animation)
+                player.t = player.get(1, "nextthink")
+                player.event(1, "think")
+            else:
+                raise ValueError("stock player animation did not complete a cycle")
+            trace.pcs.update(player.pcs)
+            trace.stats.update(player.stats)
+
+
 def sparse_initial(initial):
     """Store nonzero native words after QuakeCInit clears the whole destination."""
     if len(initial) % 2 or len(initial) > 0x8000:
@@ -164,7 +192,35 @@ def sparse_initial(initial):
     return bytes(words) + pack("<H", 0xffff)
 
 
-def _pack_code(program, trace, operands, *, e1m1_armor=False):
+def _castle_state_returns(program, traced, entries):
+    """Fold STATE [CALL0] DONE and STORE_V parm0 CALL1 DONE without alternate entries."""
+    tails = {}
+    # Preserve the shared AI graph that the playable linker compiles into
+    # native blocks. Only the monster animation callbacks need packing.
+    first = program.functions[program.function_ids["chainsaw"]][0]
+    for pc in traced:
+        if pc < first:
+            continue
+        op, _, destination, _ = program.statements[pc]
+        if op != 60 and not (op == 32 and destination == 4):
+            continue
+        end = pc + 1
+        if end not in traced or end in entries:
+            continue
+        call = 0
+        if program.statements[end][0] == (51 if op == 60 else 52):
+            call = program.statements[end][1]
+            if not call:
+                continue
+            end += 1
+        elif op == 32:
+            continue
+        if end in traced and end not in entries and program.statements[end] == (0, 0, 0, 0):
+            tails[pc] = call
+    return tails
+
+
+def _pack_code(program, trace, operands, *, e1m1_armor=False, compact_states=False):
     code_pcs = set(trace.pcs)
     functions = {}
     for name in trace.stats:
@@ -185,6 +241,18 @@ def _pack_code(program, trace, operands, *, e1m1_armor=False):
             code_pcs.add(pc + (a if op == 61 else b))
         if op not in (0, 43, 61):
             code_pcs.add(pc + 1)
+    tails = {}
+    if compact_states:
+        entries = {start for start, *_ in functions.values() if start >= 0}
+        for pc in trace.pcs:
+            op, a, b, _ = program.statements[pc]
+            if op in (49, 50, 61):
+                entries.add(pc + (a if op == 61 else b))
+        tails = _castle_state_returns(program, trace.pcs, entries)
+        for pc, call in tails.items():
+            code_pcs.remove(pc + 1)
+            if call:
+                code_pcs.remove(pc + 2)
     code_pcs = sorted(code_pcs)
     offsets = {pc: i * RECORD_BYTES for i, pc in enumerate(code_pcs)}
     used = set(range(ABI_WORDS)) | set(SHOT_GLOBALS.values()) | {
@@ -211,7 +279,9 @@ def _pack_code(program, trace, operands, *, e1m1_armor=False):
         if op in (49, 50, 61):
             branch = 0 if op == 61 else 1
             encoded[branch] = offsets[pc + args[branch]]
-        if pc in INVENTORY_OPS or (e1m1_armor and pc in (4462, 4477)) or pc in COMBAT_BITMAP_OPS or pc in DOG_BITMAP_OPS or pc == 8064:
+        if (pc in INVENTORY_OPS or (e1m1_armor and pc in (4462, 4477))
+                or pc in COMBAT_BITMAP_OPS or pc in DOG_BITMAP_OPS
+                or pc in FIEND_FLAG_OPS or pc in SCRAG_FLAG_OPS or pc == 8064):
             if op not in (64, 65):
                 raise ValueError(f"stock inventory opcode changed at {pc}")
             op += 2
@@ -224,6 +294,9 @@ def _pack_code(program, trace, operands, *, e1m1_armor=False):
                 raise ValueError("stock ThrowGib or ThrowHead completion moved")
             op = 69
             encoded[1] = int(pc == 8071)
+        if pc in tails:
+            op = 70 if op == 60 else 71
+            encoded[2] = globals_map[tails[pc]] if tails[pc] else 0
         code += pack("<4H", op * 2, *encoded)
     table = bytearray()
     for index in range(max(functions) + 1):
@@ -386,6 +459,13 @@ def _cover_entrance(vm, spawn, leaves, trigger):
     return events
 
 
+def radius_edicts(actors):
+    """findradius prepends solid actors in BSP order, even with class-grouped slots."""
+    order = [1] + [actor["slot"] for actor in sorted(actors, key=lambda a: a["entityNumber"])]
+    return {**{f"QC_RADIUS_EDICT_{i}": slot * ENTITY_STRIDE for i, slot in enumerate(order)},
+            "QC_RADIUS_COUNT": len(order)}
+
+
 def build_gameplay(archive, bsp, entities, models, row, brushes, *, cover_soldier_cooldown=True,
                    include_exit=True, include_knights=False, carry_weapons=False):
     if sha256(bsp).hexdigest() != BSP_HASH:
@@ -425,7 +505,7 @@ def build_gameplay(archive, bsp, entities, models, row, brushes, *, cover_soldie
     entrance_events = _cover_entrance(trace, spawn, entrance, entrance_trigger)
     shotgun = trace.cover_shotgun(spawn)
     trace.cover_axe()
-    if include_exit:
+    if include_exit or carry_weapons:
         from snes_tooling.quake.quakec_powerups import cover_quad_damage
         cover_quad_damage(trace, program, models, archive)
     if include_exit or carry_weapons:
@@ -435,6 +515,8 @@ def build_gameplay(archive, bsp, entities, models, row, brushes, *, cover_soldie
     spawn.set(1, "velocity", (120, 120, 0))
     trace.cover_shells(spawn)
     spawn.set(1, "velocity", (0, 0, 0))
+    if include_knights and carry_weapons:
+        _cover_player_animation(trace)
     combat_globals, combat_rng = trace.g.copy(), trace.rng.getstate()
     trace.cover_grunt(spawn)
     trace.g = combat_globals
@@ -453,6 +535,7 @@ def build_gameplay(archive, bsp, entities, models, row, brushes, *, cover_soldie
     if include_exit:
         from snes_tooling.quake import quakec_gibs
         overkill = quakec_gibs.cover_overkill(trace, program, models, archive)
+    if include_exit or (include_knights and carry_weapons):
         # The swept native nail feeds the same stock touch-blood VM callback.
         nail_hit = GruntReference(program, models, archive, None)
         nail_hit.add(1, {"classname": "spike", "origin": (0, 0, 0), "velocity": (1000, 0, 0)})
@@ -470,11 +553,23 @@ def build_gameplay(archive, bsp, entities, models, row, brushes, *, cover_soldie
         quakec_patrol.cover_patrol(trace, spawn, patrol["slot"])
     operands = OPERAND_WORDS | DOG_OPERANDS if dogs else OPERAND_WORDS
     if include_exit:
-        operands = operands | quakec_gibs.OPERANDS | {(3556, 1): 0}
+        operands = operands | quakec_gibs.OPERANDS
+    if include_exit or (include_knights and carry_weapons):
+        # CombatImpactBlood restores this sub-Q6 velocity displacement.
+        operands = operands | {(3556, 1): 0}
     if include_exit or carry_weapons:
         operands = operands | {(3722, 0): 0, (4462, 1): 256, (4477, 1): 512}
     if include_knights:
         operands = operands | KNIGHT_OPERANDS
+        if carry_weapons:
+            from snes_tooling.quake.quakec_ogre import OGRE_SOUNDS, castle_audio, cover_castle_combat
+            operands |= cover_castle_combat(program, trace)
+            operands |= cover_fiend(program, trace)
+            operands |= cover_scrag(program, trace)
+            quakec_patrol.cover_castle_walk(program, trace)
+            from snes_tooling.quake import quakec_gibs
+            overkill = quakec_gibs.cover_overkill(trace, program, models, archive, castle=True)
+            operands |= quakec_gibs.OPERANDS
     box_slot = None
     if include_exit:
         from snes_tooling.quake.quakec_explobox import spawn_explobox, stock_explobox
@@ -482,15 +577,22 @@ def build_gameplay(archive, bsp, entities, models, row, brushes, *, cover_soldie
         box_slot = max(spawn.e) + 1
         spawn_explobox(spawn, entities, box_slot)
         operands = operands | {(11337, 1): 32 * 8}
-    code, functions, global_map, offsets = _pack_code(program, trace, operands, e1m1_armor=include_exit or carry_weapons)
+    code, functions, global_map, offsets = _pack_code(
+        program, trace, operands, e1m1_armor=include_exit or carry_weapons,
+        compact_states=include_knights and carry_weapons,
+    )
+    if len(code) >= 0x8000:
+        raise ValueError(f"QuakeC bytecode exceeds signed VM addresses: {len(code)} bytes")
 
     spawn.string_ids = {"": 0}
     global_words = GLOBAL_WORDS | DOG_GLOBAL_WORDS if dogs else GLOBAL_WORDS
-    if include_exit:
+    if overkill:
         global_words = global_words | quakec_gibs.GLOBAL_WORDS
     if include_knights:
         global_words = global_words | KNIGHT_GLOBAL_WORDS
-    if box_slot is not None:
+    if carry_weapons:
+        global_words = global_words | FIEND_GLOBAL_WORDS
+    if box_slot is not None or (include_knights and carry_weapons):
         # CanDamage retries the stock obstruction trace at four Q3 offsets.
         global_words = dict(global_words)
         for pc in (1339, 1350, 1361, 1372):
@@ -599,13 +701,12 @@ def build_gameplay(archive, bsp, entities, models, row, brushes, *, cover_soldie
                      QC_FUNCTION_COUNT=len(functions) // 16,
                      QC_CODE_BYTES=len(code))
     if box_slot is not None:
-        radius_order = [1] + [actor["slot"] for actor in sorted(grunts, key=lambda a: a["entityNumber"])]
-        constants.update({f"QC_RADIUS_EDICT_{i}": slot * ENTITY_STRIDE for i, slot in enumerate(radius_order)})
-        constants.update(QC_RADIUS_COUNT=len(radius_order), QC_EXPLOBOX=box_slot * ENTITY_STRIDE,
-                         QC_EXPLOBOX_SOUND=spawn.string_ids[box["sound"]],
+        constants.update(radius_edicts(grunts))
+        constants.update(QC_EXPLOBOX=box_slot * ENTITY_STRIDE, QC_EXPLOBOX_SOUND=spawn.string_ids[box["sound"]],
                          QC_FIELD_CHAIN=program.fields["chain"][1] * 2)
     if carry_weapons:
-        constants.update(QC_SSG_SOUND=spawn.string_ids[super_fire["double"]["sound"]],
+        constants.update(QC_QUAD_SOUND=spawn.string_ids["items/damage3.wav"],
+                         QC_SSG_SOUND=spawn.string_ids[super_fire["double"]["sound"]],
                          QC_NAIL_DAMAGE_FUNCTION=program.function_ids["T_Damage"])
     constants.update(QC_ENTRANCE_COUNT=2, QC_ENTRANCE_STEPS=ENTRANCE_STEPS,
         QC_ENTRANCE_FIRST_ROW=first_entrance_row,
@@ -672,6 +773,40 @@ def build_gameplay(archive, bsp, entities, models, row, brushes, *, cover_soldie
             constants[f"QC_DOG_SOUND_{i}"] = spawn.string_ids.setdefault(sound_name, len(spawn.string_ids))
     if include_knights:
         constants["QC_KNIGHT_ROSTER"] = 1
+        if carry_weapons:
+            constants["QC_CASTLE_STATE_RETURN"] = 1
+            constants["QC_KNIGHT_IDLE_TRACK"] = KNIGHT_IDLE_TRACK
+            constants["QC_GIB_TRACK"] = quakec_gibs.CASTLE_GIB_TRACK
+            constants["QC_GIB_HEADS"] = len(quakec_gibs.CASTLE_DEATHS)
+            constants["QC_GIB_SOUND"] = spawn.string_ids[quakec_gibs.DEATH_SOUND]
+            constants["QC_BACKPACK_MODEL"] = spawn.string_ids["progs/backpack.mdl"]
+            constants["QC_FIELD_AVELOCITY"] = 2 * program.fields["avelocity"][1]
+            for index, model in enumerate(quakec_gibs.CASTLE_MODELS):
+                constants[f"QC_GIB_MODEL_{index}"] = spawn.string_ids[model]
+            constants["QC_OGRE_FIRE"] = program.function_ids["OgreFireGrenade"]
+            constants["QC_OGRE_SPRAY"] = program.function_ids["SpawnMeatSpray"]
+            constants["QC_OGRE_SPRAYS"] = 4
+            constants["QC_OGRE_BURSTS"] = 14
+            constants["QC_NAIL_BLOOD"] = program.function_ids["spawn_touchblood"]
+            constants["QC_EDICT_FIELD_BYTES"] = 2 * max(offset + (3 if kind == 3 else 1)
+                                                        for kind, offset in program.fields.values())
+            if any(2 * (program.fields[name][1] + (3 if program.fields[name][0] == 3 else 1)) > 400
+                   for name in SHELL_FIELDS):
+                raise ValueError("castle effects overlap pickup fields")
+            constants["QC_SCRAG_FIRE"] = program.function_ids["Wiz_StartFast"]
+            constants["QC_FIELD_WAITMIN"] = program.fields["waitmin"][1] * 2
+            for track, cue in quakec_patrol.OGRE_PATROL_CUES.items():
+                constants[f"QC_OGRE_PATROL_{track}"] = spawn.string_ids.setdefault(cue, len(spawn.string_ids))
+            constants["QC_SCRAG_TRACK_FIRST"] = SCRAG_TRACK_FIRST
+            for index, name in enumerate(SCRAG_SOUNDS):
+                constants[f"QC_SCRAG_SOUND_{index}"] = spawn.string_ids.setdefault(name, len(spawn.string_ids))
+            constants["QC_OGRE_RADIUS_DAMAGE"] = program.function_ids["T_RadiusDamage"]
+            constants["QC_FIELD_CHAIN"] = program.fields["chain"][1] * 2
+            constants["QC_FIEND_TRACK_FIRST"] = FIEND_TRACK_FIRST
+            for index, name in enumerate(FIEND_SOUNDS):
+                constants[f"QC_FIEND_SOUND_{index}"] = spawn.string_ids.setdefault(name, len(spawn.string_ids))
+            for index, name in enumerate(OGRE_SOUNDS):
+                constants[f"QC_OGRE_SOUND_{index}"] = spawn.string_ids.setdefault(name, len(spawn.string_ids))
         for index, name in enumerate(KNIGHT_SOUNDS):
             constants[f"QC_KNIGHT_SOUND_{index}"] = spawn.string_ids.setdefault(name, len(spawn.string_ids))
     if include_exit or include_knights:
@@ -858,22 +993,28 @@ def build_gameplay(archive, bsp, entities, models, row, brushes, *, cover_soldie
     dog_constants = [f"QC_DOG_AUDIO_OFFSET_{i} = {offset}" for i, offset in enumerate(dog_offsets)]
     # All modules share the resident SPC program and sample addresses after
     # a warm map change. Only E1M1 uploads this particular overlay.
-    dog_constants.append(f"QC_ARMOR_AUDIO_OFFSET = {len(dog_samples)}")
-    dog_samples.extend(encode_sound("items/armor1.wav", {}, rate=2000))
+    armor_offset = len(dog_samples)
+    dog_constants.append(f"QC_ARMOR_AUDIO_OFFSET = {armor_offset}")
+    armor_brr = encode_sound("items/armor1.wav", {}, rate=2000)
+    dog_samples.extend(armor_brr)
     from snes_tooling.quake.quakec_health_pickups import MEGA_CUE
     dog_constants.append(f"QC_MEGA_AUDIO_OFFSET = {len(dog_samples)}")
     dog_samples.extend(encode_sound(MEGA_CUE, {}, rate=2000))
     # The selectable E1M1 actors and both lifts share the map's audio upload.
     platform_audio = {}
+    platform_offsets = []
     for i, name in enumerate(("plats/plat1.wav", "plats/plat2.wav", "doors/basesec1.wav", "doors/basesec2.wav")):
         offset = len(dog_samples)
+        platform_offsets.append(offset)
         platform_audio[name] = sample = dict(name=name)
         dog_samples.extend(encode_sound(name, sample, rate=2000, looping=i in (0, 2)))
         loop = offset + sample.get("loopByteOffset", 0)
         dog_constants.extend((f"QC_PLATFORM_AUDIO_{i} = {offset}", f"QC_PLATFORM_LOOP_{i} = {loop}"))
     dog_constants.append(f"QC_QUAD_ATTACK_AUDIO = {len(dog_samples)}")
     quad_attack = {"name": "items/damage3.wav"}
-    dog_samples.extend(encode_sound(quad_attack["name"], quad_attack, rate=2000))
+    quad_offset = len(dog_samples)
+    quad_brr = encode_sound(quad_attack["name"], quad_attack, rate=2000)
+    dog_samples.extend(quad_brr)
     from snes_tooling.quake.quakec_gibs import DEATH_SOUND
     dog_constants.append(f"QC_GIB_AUDIO = {len(dog_samples)}")
     dog_samples.extend(encode_sound(DEATH_SOUND, {}, rate=2000))
@@ -912,12 +1053,27 @@ def build_gameplay(archive, bsp, entities, models, row, brushes, *, cover_soldie
     for index, name in enumerate(KNIGHT_SOUNDS):
         dog_constants.append(f"QC_KNIGHT_AUDIO_OFFSET_{index} = {len(knight_samples)}")
         knight_audio[name] = cue = dict(name=name)
-        knight_samples.extend(encode_sound(name, cue, rate=2000))
+        if carry_weapons and include_knights and name == KNIGHT_SOUNDS[-1]:
+            cue["msuTrack"] = KNIGHT_IDLE_TRACK
+        else:
+            knight_samples.extend(encode_sound(name, cue, rate=2000))
+    if carry_weapons and include_knights:
+        # The idle voice moves to MSU. Its old SPC address now selects pain.
+        idle_offset = len(knight_samples)
+        if not idle_offset < armor_offset or armor_offset + len(armor_brr) > platform_offsets[0]:
+            raise ValueError("castle item samples overlap the knight or Quad voices")
+        knight_samples = knight_samples.ljust(armor_offset, b"\0") + armor_brr
+        knight_samples = knight_samples.ljust(quad_offset, b"\0") + quad_brr
+        starts = (idle_offset, armor_offset, platform_offsets[0], platform_offsets[1],
+                  platform_offsets[3], quad_offset, len(knight_samples), len(dog_samples))
+        ogre_audio = castle_audio(knight_samples, starts, encode_sound)
     dog_constants.append(f"QC_KNIGHT_AUDIO_BYTES = {len(knight_samples)}")
     dog_constants.append(f"QC_MAP_AUDIO_BYTES = {max(len(dog_samples), len(knight_samples), len(teleport_brr))}")
     grunt_brr[Path("QuakeBSPDogAudio.i")] = ("\n".join(dog_constants) + "\n").encode("ascii")
     if dogs:
         grunt_brr[Path("QuakeBSPDogAudio.brr")] = bytes(nail_prefix + dog_samples)
+    if carry_weapons and not include_knights:
+        grunt_brr[Path("QuakeBSPWeaponAudio.brr")] = bytes(nail_prefix)
     if include_knights:
         grunt_brr[Path("QuakeBSPKnightAudio.brr")] = bytes((nail_prefix if carry_weapons else b"") + knight_samples)
     grunt_atan = b"".join(pack("<H", round(degrees(atan(i / 64)) * SCALE)) for i in range(65))
@@ -954,6 +1110,8 @@ def build_gameplay(archive, bsp, entities, models, row, brushes, *, cover_soldie
         meta["stockDogSounds"] = dog_audio
     if include_knights:
         meta["stockKnightSounds"] = knight_audio
+        if carry_weapons:
+            meta["stockOgreSounds"] = ogre_audio
         meta["knightStringIds"] = spawn.string_ids
     sparse_init = sparse_initial(globals_data + edicts[:GRUNT_SLOT * ENTITY_STRIDE]) if exit_machinery else b""
     return tuple(rows), include, meta, {

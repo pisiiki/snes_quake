@@ -178,10 +178,10 @@ def constants_text(
             f"BSP_SKY_PHASE_GSU_ROM_ADDRESS = {_hex(phase_address, 4)}",
             f"BSP_SKY_PHASE_GSU_ROM_END_ADDRESS = {_hex(phase_end, 4)}",
             f"BSP_SKY_PHASE_CPU_ROM_ADDRESS = {_hex((PHASE_CPU_ROM_BANK << 16) | phase_address, 6)}",
-            "BSP_SKY_FLY_PHASE_Q16 = 0",
-            f"BSP_SKY_FLY_CLOCK_FRACTION_BITS = {sky.FLY_CLOCK_FRACTION_BITS}",
-            f"BSP_SKY_FLY_CLOCK_PHASE_STEP_Q16 = {sky.FLY_CLOCK_PHASE_STEP_Q16}",
-            f"BSP_SKY_FLY_CLOCK_FRACTION_STEP_Q8 = {sky.FLY_CLOCK_FRACTION_STEP_Q8}",
+            "BSP_SKY_LIVE_PHASE_Q16 = 0",
+            f"BSP_SKY_LIVE_CLOCK_FRACTION_BITS = {sky.LIVE_CLOCK_FRACTION_BITS}",
+            f"BSP_SKY_LIVE_CLOCK_PHASE_STEP_Q16 = {sky.LIVE_CLOCK_PHASE_STEP_Q16}",
+            f"BSP_SKY_LIVE_CLOCK_FRACTION_STEP_Q8 = {sky.LIVE_CLOCK_FRACTION_STEP_Q8}",
             "",
             "BSP_SKY_RAY_COMPONENT_DENOMINATOR = 64",
             "BSP_SKY_RAY_PRESERVE_EXACT_NUMERATORS = 1",
@@ -324,14 +324,14 @@ def outputs_for(
                 "source": "unpaused NTSC VBlank phase oracle",
                 "claimsExactServerTime": False,
                 "videoHz": sky.SNES_NTSC_FRAMES_PER_SECOND,
-                "fractionBits": sky.FLY_CLOCK_FRACTION_BITS,
-                "phaseStepQ16": sky.FLY_CLOCK_PHASE_STEP_Q16,
-                "fractionStepQ8": sky.FLY_CLOCK_FRACTION_STEP_Q8,
+                "fractionBits": sky.LIVE_CLOCK_FRACTION_BITS,
+                "phaseStepQ16": sky.LIVE_CLOCK_PHASE_STEP_Q16,
+                "fractionStepQ8": sky.LIVE_CLOCK_FRACTION_STEP_Q8,
                 "effectiveTexelsPerSecond": (
-                    sky.FLY_CLOCK_STEP_Q24
+                    sky.LIVE_CLOCK_STEP_Q24
                     * sky.SNES_NTSC_FRAMES_PER_SECOND
                     / (
-                        sky.FLY_CLOCK_FRACTION_DENOMINATOR
+                        sky.LIVE_CLOCK_FRACTION_DENOMINATOR
                         * (1 << sky.SKY_FIXED_FRACTION_BITS)
                     )
                 ),

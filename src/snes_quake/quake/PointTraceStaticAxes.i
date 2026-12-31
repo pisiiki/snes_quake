@@ -6,7 +6,14 @@
         cpx     #WALK_TRACE_STATIC_Z_END
         bcs     @NotPointZ
 @FastPointZ:
-  .if WALK_LATE_PACKED_PLANE .and .defined(PLAYABLE_MAP_ID)
+  .if WALK_Z_CUTS
+        lda     f:WalkHullData+6,x
+        cmp     z:w_z_low
+        bcc     @FastBack
+        cmp     z:w_z_high
+        bcs     @FastFront
+        jmp     @FastSplitZ
+  .elseif WALK_LATE_PACKED_PLANE .and .defined(PLAYABLE_MAP_ID)
         WALK_STATIC_AXIAL 4, @FastFront, @FastBack, @FastSplitZ, 0
   .else
         WALK_STATIC_AXIAL 4, @FastFront, @FastBack, @FastSplit, 0

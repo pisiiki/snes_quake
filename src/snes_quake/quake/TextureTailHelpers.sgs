@@ -28,35 +28,24 @@ AliasInitializeAxisReduce:
 AliasInitializeAxisClamp:
         GSU_ABSOLUTE_GOTO AliasInitializeAxisClampCold
 
-; Convert the signed quotient left by ConvexProjectComponent to a full raw
-; pixel bound. R2=+31 for a first bound or -32 for a last bound and R10 names
-; the X/Y axis record. Decompose q=64*a+r before multiplying, so neither the
-; individual 3*q half-Q7 edge nor its rounding addition can overflow signed16:
-; floor((3*q+round)/64) = 3*a + floor((3*r+round)/64).
+; Convert signed quotient q to floor((scale*q+round)/64) without overflow.
+; LMULT gives the signed floor in R3 and the 6-bit fraction times 4 in
+; R4's high byte. Adding 4*round there gives a correction of -1, 0, or 1.
 AliasEndpointCoordinate:
-        move    R0, R3
-        move    R4, #$3F
-        and     R4
-        move    R4, R0
-        add     R0
 .if BSP_RENDER_SCALE = 2
-        add     R4
+        iwt     R6, #(3*1024)
+.else
+        iwt     R6, #(2*1024)
 .endif
+        from    R3
+        to      R3
+        lmult
+        from    R4
+        hib
         add     R2
-  .repeat 6
-        asr
-  .endrepeat
-        move    R4, R0
-        move    R0, R3
-  .repeat 6
-        asr
-  .endrepeat
-        move    R3, R0
-        add     R0
-.if BSP_RENDER_SCALE = 2
+        hib
+        sex
         add     R3
-.endif
-        add     R4
 .if BSP_RENDER_SCALE = 2
   .ifdef PLAYABLE_MAP_ID
         iwt     R1, #ALIAS_Y_AXIS
@@ -72,21 +61,32 @@ AliasEndpointCoordinate:
         iwt     R1, #ALIAS_X_AXIS
         with    R1
         cmp     R10
-        beq     @XAxis
+        beq     AliasEndpointXAxis
         nop
+.ifdef PANEL_CHR_SEEK
+.export PanelAliasY
+PanelAliasY = * + 1
+.endif
         move    R1, #BSP_VIEW_CENTER_Y
         move    R2, #BSP_VIEW_HEIGHT
-        bra     @CenterReady
+        bra     AliasEndpointCenterReady
         nop
-@XAxis:
+AliasEndpointXAxis:
         move    R1, #BSP_VIEW_CENTER_X
         move    R2, #BSP_VIEW_WIDTH
-@CenterReady:
+AliasEndpointCenterReady:
 .endif
 .if (BSP_RENDER_SCALE <> 2) || !.defined(PLAYABLE_MAP_ID)
         add     R1
         ret
         nop
+.endif
+.ifdef PLAYABLE_MAP_ID
+  .if BSP_RENDER_SCALE = 2
+        .res $28 - (* - AliasEndpointCoordinate), $01
+  .else
+        .res $35 - (* - AliasEndpointCoordinate), $01
+  .endif
 .endif
 
 ; Large denominators miss the RAM reciprocal mirror infrequently. Keep their
@@ -95,19 +95,59 @@ AliasEndpointCoordinate:
 ; existing tail helpers so their instruction-fetch layout remains stable.
 TextureEndpointDivideHotMirrorMissCold:
         dec     R2
+.ifdef PLAYABLE_COMPACT_Q12_RECIPROCALS
+        iwt     R4, #GSU_DIVIDE_Q12_RECIPROCAL_ENTRIES_PER_BANK
+        from    R2
+        sub     R4
+        bcs     TextureEndpointDividePackedTailJump
+        nop
+TextureEndpointDivideBankReady:
         move    R0, #GSU_DIVIDE_Q12_RECIPROCAL_FIRST_ROM_BANK
-        move    R1, R2
+        romb
+        from    R2
+        add     R2
+        add     R0
+        iwt     R4, #GSU_DIVIDE_Q12_RECIPROCAL_ROM_ADDRESS + 2
+        to      R14                      ; gsu-lint: allow-r14-rom-buffer
+        add     R4
+        ; Hot mirror covers >= 2048 entries: high limb is 0 for d >= 4097 (R2 >= 4096)
+        ; and 1 for 2049 <= d <= 4096. Compute R6 in the ROM fetch shadow (skip 2 ROM reads).
+        move    R6, #0
+  .if GSU_DIVIDE_Q12_HOT_MIRROR_LOOKUP_ENTRIES < 4096
+        add     R0
+        bmi     :+
+        getb
+        inc     R6
+:
+  .else
+        getb
+  .endif
+        inc     R14                      ; gsu-lint: allow-r14-rom-buffer
+        to      R13
+        getbh
+        jmp     R10
+        nop
+TextureEndpointDividePackedTailJump:
+        move    R2, R0
+        move    R0, #GSU_DIVIDE_Q12_RECIPROCAL_FIRST_ROM_BANK
+        GSU_ABSOLUTE_GOTO TextureEndpointDividePackedTailSaveR1
+.else
+        move    R0, #GSU_DIVIDE_Q12_RECIPROCAL_FIRST_ROM_BANK
         iwt     R4, #GSU_DIVIDE_Q12_RECIPROCAL_ENTRIES_PER_BANK
 TextureEndpointDivideSelectBank:
-        with    R1
+        with    R2
         cmp     R4
         bcc     TextureEndpointDivideBankReady
         nop
-        QuakeNextQ12Bank TextureEndpointDivideSelectBank, TextureDivideQ12PackedTail
+        with    R2
+        sub     R4
+        inc     R0
+        bra     TextureEndpointDivideSelectBank
+        nop
 TextureEndpointDivideBankReady:
         romb
-        from    R1
-        add     R1
+        from    R2
+        add     R2
         add     R0
         iwt     R4, #GSU_DIVIDE_Q12_RECIPROCAL_ROM_ADDRESS
         to      R14                      ; gsu-lint: allow-r14-rom-buffer
@@ -123,31 +163,39 @@ TextureEndpointDivideBankReady:
         getbh
         jmp     R10
         nop
-        .res 8, $01 ; Unreachable; preserve following tail helper addresses.
+.endif
+.if .defined(PLAYABLE_E1M1_X3_WORLD_CLIP) && (BSP_RENDER_SCALE = 3)
+        .res 10, $01 ; Unreachable; preserve following tail helper addresses.
+.else
+        .res 9, $01 ; Unreachable; keep BrushBuildDepthView pinned after unity R12 output.
+.endif
 
-; Cold exits reclaimed from the shared shaded-edge cache. Ordinary fly and
-; specialized playback both enter the same cache-local quotient multiply;
-; only their distinct unity-output ABIs remain separate here.
-TextureDivideQ12EdgeCachedWindowMissCold:
-        iwt     R10, #TextureDivideQ12EdgeLocalCacheFill
-        iwt     R13, #TextureEdgePerspectiveLookup
-        jmp     R13
+.if .defined(OCCLUSION_MASK_RAM_BRUSH_SCAN) || .defined(BRUSH_DEPTH_VIEW_CACHED)
+; Stay in bank $70 across non-occluding brush links to eliminate per-link
+; ROM2<->RAM transitions and ROM2 cache flushes.
+BrushMaskRunAdmit:
+        sm      (BRUSH_CURRENT_LINK), R5
+        jal     BrushMaskPrepareRaster
+        moves   R0, R0
+        beq     @Next
         nop
-TextureDivideQ12EdgeLocalCacheFill:
-        movew   (R7), R9
-        inc     R7
-        inc     R7
-        movew   (R7), R12
-        inc     R7
-        inc     R7
-        movew   (R7), R13
-        move    R6, R12
-        GSU_ABSOLUTE_GOTO TextureDivideQ12EdgeLoadedCached
+        GSU_ABSOLUTE_GOTO BrushMaskCallROMReturn
+@Next:
+        lm      R5, (OCCLUSION_MASK_LINK)
+        inc     R5
+        GSU_ABSOLUTE_GOTO BrushMaskRunAllLinks
+.assert * - BrushMaskRunAdmit <= 28, error, "Live brush mask admit helper exceeds retired edge-fill slot"
+        .res 28 - (* - BrushMaskRunAdmit), $01
+.else
+; Retired cold edge-cache miss/fill slot (now cache-resident in
+; TextureCacheActiveEdgeShaded); keep padding so later tail entries stay pinned.
+        .res 28, $01
+.endif
 
 TexturePerspectiveFactorUnityProductsCold:
         move    R12, R5
         lm      R7, (TEXTURE_DELTA_DEPTH)
-        move    R1, R7
+        move    R0, R7
         GSU_ABSOLUTE_GOTO TexturePerspectiveFactorProductsReady
 
 TextureShadeIntersectUnityAttributesCold:
@@ -168,9 +216,10 @@ TextureShadeIntersectUnityAttributesCold:
         .res $1F - (* - TextureShadeIntersectUnityAttributesCold), $01
         .assert * - TextureShadeIntersectUnityAttributesCold = $1F, error, "X3 unity register output moved the T4 entry"
 .else
-        with    R5
+        from    R5
+        to      R12
         add     R7
-        sm      (TEXTURE_EDGE_SHADE), R5
+        sm      (TEXTURE_EDGE_SHADE), R12
         lm      R5, (TEXTURE_BASE_S)
         lm      R0, (TEXTURE_DELTA_S)
         with    R5
@@ -252,6 +301,34 @@ X3TextureStageCommit:
         nop
 .endif
         ; Keep every later tail helper at its established address.
+.if .defined(PLAYABLE_PAIRED_CACHED_SHORT_SPANS) && .defined(PLAYABLE_PAIRED_WORLD_CODE) && ((BSP_RENDER_SCALE = 2) || ((BSP_RENDER_SCALE = 3) && .defined(PLAYABLE_E1M1_SHADED_PROJECTOR)))
+T4StageEnterRAM:
+        lm      R4, (CONVEX_RASTER_Y)
+        lm      R1, (CONVEX_TOP_PTR)
+        from    R1
+        sub     R4
+        inc     R0
+        add     R0
+        add     R0
+        add     R0
+        add     R0
+        iwt     R9, #GSU_LIGHTMAP_ROW_STAGE_OFFSET
+        add     R9
+        sm      (T4E_END_PTR), R0
+        from    R1
+        swap
+        lsr
+        ibt     R3, #65
+        add     R3
+        sm      (T4E_END_Y), R0
+        from    R4
+        swap
+        lsr
+        add     R3
+        sm      (T4E_Y_FIRST_Q7), R0
+        GSU_ABSOLUTE_GOTO T4WorldEdgeLoopRAM
+        .res    (66 + $1B) - (* - TextureStageLightmapRowCold), $01
+.else
         .res 66 - (* - TextureStageLightmapRowCold), $01
 
 T4TextureStageLightmapRight:
@@ -295,6 +372,10 @@ T4TextureStageLightmapAdvance:
 
 TextureDivideQ12EdgePerspectiveLoaded:
 .assert * - T4TextureStageLightmapRight = $1B, error, "Right-stage tail changed size"
+.endif
+.if .defined(PLAYABLE_PAIRED_CACHED_SHORT_SPANS) && .defined(PLAYABLE_PAIRED_WORLD_CODE) && ((BSP_RENDER_SCALE = 2) || ((BSP_RENDER_SCALE = 3) && .defined(PLAYABLE_E1M1_SHADED_PROJECTOR)))
+TextureDivideQ12EdgePerspectiveLoaded:
+.endif
         move    R12, R6
         move    R15, R3
         nop

@@ -1,21 +1,31 @@
 ; Signed packed face plane dot product. Inputs: R14=plane ROM address.
 .if BSP_QUAKEC_GAMEPLAY
         ; Use the same signed Q2 position for face admission and projection.
-        BSP_ROM_LOAD_SIGNED_BYTE R6
+        ; Interleave camera loads into ROM-buffer fetch shadows and skip nz == 0.
         lm      R0, (PACKET_CAMERA_Q2_X)
+        to      R6
+        getbs
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
         lmult
         move    R12, R4
-        BSP_ROM_LOAD_SIGNED_BYTE R6
         lm      R0, (PACKET_CAMERA_Q2_Y)
+        to      R6
+        getbs
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
         lmult
         with    R12
         add     R4
-        BSP_ROM_LOAD_SIGNED_BYTE R6
         lm      R0, (PACKET_CAMERA_Q2_Z)
+        to      R6
+        getbs
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
         lmult
         with    R12
         add     R4
-        BSP_ROM_LOAD_WORD R10
+        getb
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        to      R10
+        getbh
 .elseif BSP_RENDER_SCALE = 2
         ; Camera bytes are exact: 4*sum(c*n) mod65536 equals the Q2 dot.
         BSP_ROM_LOAD_SIGNED_BYTE R0

@@ -1,9 +1,12 @@
 .include "quake/ViewDotArithmetic.i"
 PacketProjectDepthRight:
-        lm      R6, (GSU_VIEW_MATRIX_CY)
-        from    R2
-        lmult
+  .if PACKET_SELECTOR_FAN_CACHE && .defined(PLAYABLE_MAP_ID)
+PacketBasisCY:
+        BSP_VIEW_DOT_FIRST R2, GSU_VIEW_MATRIX_CY, PacketBasisCY
+  .else
+        BSP_VIEW_DOT_PRODUCT R2, GSU_VIEW_MATRIX_CY
         BSP_VIEW_DOT_SAVE
+  .endif
         lm      R6, (GSU_VIEW_MATRIX_SY)
         from    R1
         lmult
@@ -12,13 +15,20 @@ PacketProjectDepthRight:
         sub     R4
         from    R7
         sbc     R0
-  .repeat 2
         asr
         with    R4
         ror
-  .endrepeat
+        asr
+  .if PACKET_SELECTOR_FAN_CACHE && .defined(PLAYABLE_MAP_ID)
+        from    R4
+        ror
+        to      R2
+  .else
+        with    R4
+        ror
         from    R4
         to      R10
+  .endif
         adc     #0
 .ifndef PACKET_DEPTH_INLINE_UP
         GSU_ABSOLUTE_GOTO PacketProjectDepthUp

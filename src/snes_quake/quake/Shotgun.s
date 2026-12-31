@@ -1,6 +1,11 @@
 ; Cartridge host for the stock starting shotgun. Coordinates in the shooting
 ; callback use rebased Q3; VM time, directions and player scalars stay Q6.
 ShotgunService:
+.ifdef QC_CASTLE_EMITTERS
+        ; NailFlightTick can damage the player before GruntTick.
+        lda     a:shot_player+QC_FIELD_HEALTH
+        sta     a:gr_old_health
+.endif
 .if .defined(QC_CAMPAIGN_ITEMS) || .defined(QC_E1M4_LIFTS)
         jsr     PowerupServiceTrack
 .endif
@@ -294,6 +299,14 @@ ShotgunSignedByte:
         ora     #$ff00
 :       rts
 
+; E1M1 and E1M2 only trigger shot switches when no actor wins. Find the
+; closest actor first, then test the world up to and including that hit.
+.if .defined(QC_CASTLE_SHOT_GROUP) .and .defined(PLAYABLE_POINT_SIGHT_CACHE)
+SHOT_ACTOR_LIMIT = 1
+.elseif .defined(PLAYABLE_E1M1_TRACE_LAYOUT) .and .defined(PLAYABLE_E1M1_WALK_RESUME_BYTES) .and .defined(PLAYABLE_LARGE_DISTANCE_CACHE)
+SHOT_ACTOR_LIMIT = 1
+.endif
+
 ShotgunTrace:
 .ifdef QC_SECRET_DOOR_COUNT
         stz     a:qc_sd_source
@@ -317,11 +330,35 @@ ShotgunTrace:
         dex
         dex
         bpl     @Args
+.ifdef SHOT_ACTOR_LIMIT
+        lda     #4096
+        sta     z:w_lo
+        stz     a:qcg+QC_GLOBAL_TRACE_ENT
+        jsr     GruntTraceActor
+        lda     a:qcg+QC_GLOBAL_TRACE_ENT
+        beq     @World
+        QC_YIELD_COORDINATE_STREAM
+.ifdef PLAYABLE_E1M1_WALK_RESUME_BYTES
+        ; Bounded rays bypass the full-ray cache, but still need current
+        ; moving-plane ranks when a door changed since the previous trace.
+        .include "quake/TraceResultCacheCheck.i"
+.endif
+.ifdef E1M2_ACTOR_ROOM_COUNT
+        jsl     TryE1M2ActorRoom
+        bcs     @ActorClear
+.endif
+        jsr     ShotHull::WalkTraceToActor
+        bcs     @WorldResult
+@ActorClear:
+        jmp     @TakeFraction
+@World:
+.endif
 .ifdef PLAYABLE_POINT_SIGHT_CACHE
         jsr     ShotHull::WalkSightTrace
 .else
         jsr     ShotHull::WalkTrace
 .endif
+@WorldResult:
         stz     a:qcg+QC_GLOBAL_TRACE_ENT
         bcs     :+
         lda     #4096
@@ -351,10 +388,60 @@ ShotgunTrace:
 @Entity:
         sta     a:qcg+QC_GLOBAL_TRACE_ENT
 @Actor:
+.ifndef SHOT_ACTOR_LIMIT
         jsr     GruntTraceActor
+.endif
+.ifdef QC_CASTLE_SHOT_GROUP
+        ; A nearer actor wins even when the point hull found the switch.
+        lda     z:w_node
+        cmp     #QC_CASTLE_SHOT_TERMINAL
+        bne     :+
+        lda     a:qcg+QC_GLOBAL_TRACE_ENT
+        ora     a:qcg+20
+        ora     a:qc_castle_button
+        bne     :+
+        lda     z:w_lo
+        cmp     #4096
+        bcs     :+
+        lda     a:qcg+QC_GLOBAL_SELF
+        cmp     #QC_ENTITY_STRIDE
+        bne     :+
+        inc     a:qc_castle_button
+        lda     #6                      ; buttons/airbut1.wav
+        jsl     GameplayPlayTrackLong
+:
+.endif
 .ifdef QC_SECRET_DOOR_COUNT
         jsr     QCSecretDoorShot
 .endif
+.ifdef QC_CASTLE_PANEL
+        lda     z:w_node
+        cmp     #QC_CASTLE_PANEL_TERMINAL
+        bne     @PanelDone
+        lda     a:qcg+QC_GLOBAL_TRACE_ENT
+        ora     a:qcg+20
+        ora     a:qc_castle_panel
+        bne     @PanelDone
+        lda     z:w_lo
+        cmp     #4096
+        bcs     @PanelDone
+        lda     a:qcg+QC_GLOBAL_SELF
+        cmp     #QC_ENTITY_STRIDE
+        beq     @PanelHit
+        cmp     #QC_GRUNT_DROP
+        bne     @PanelDone
+        lda     a:qcg+26
+        cmp     #QC_ENTITY_STRIDE
+        bne     @PanelDone
+@PanelHit:
+        inc     a:qc_castle_panel
+        lda     #64                     ; latch, then motion on the same channel
+        jsl     GameplayPlayTrackLong
+        lda     #63
+        jsl     GameplayPlayTrackLong
+@PanelDone:
+.endif
+@TakeFraction:
         lda     z:w_lo
         cmp     #4096
         bcs     @Miss
@@ -499,16 +586,173 @@ QCOpMul:
         jmp     QCStoreResult
 
 QCMulRound:
+.if .defined(PLAYABLE_MAP_ID) .and .defined(PLAYABLE_E1M1_LAZY_QC_OPERANDS) .and .defined(PLAYABLE_E1M1_M7_LATCH_RESTORE)
+        ; Fast PPU Mode 7 signed 16x8 multiply (zero wait states). Preserves Y
+        ; and z:qc_rhs. Stores M7A operand in z:w_mul_a for NMI latch restore.
+        tax
+        beq     @ZeroRet
+        lda     z:qc_rhs
+        beq     @ZeroRet
+        clc
+        adc     #$007f
+        cmp     #$00ff
+        bcs     @TryWideM7
+        txa
+        clc
+        adc     #$007f
+        cmp     #$00ff
+        bcs     @TryWideM7
+        stx     z:w_mul_a
+        RW      a8
+        txa
+        sta     f:M7A
+        lda     z:w_mul_a+1
+        sta     f:M7A
+        lda     z:qc_rhs
+        sta     f:M7B
+        RW      a16
+        lda     f:MPYL
+        bmi     @Neg8
+        clc
+        adc     #$0020
+        asl
+        asl
+        xba
+        and     #$00ff
+        rts
+@Neg8:
+        clc
+        adc     #$001f
+        bpl     @ZeroRet8
+        asl
+        asl
+        xba
+        ora     #$ff00
+        rts
+@ZeroRet8:
+        lda     #0
+@ZeroRet:
+        rts
+@TryWideM7:
+        jsl     QCMulWideM7
+        bcs     @ZeroRet
+        ; Rare fallback: both |lhs| and |rhs| outside [-128, +127]. X still holds lhs.
+        txa
+        eor     z:qc_rhs
+        sta     z:qc_sign
+        lda     z:qc_rhs
+        bpl     :+
+        eor     #$ffff
+        inc
+:       sta     z:qc_factor
+        txa
+        bpl     :+
+        eor     #$ffff
+        inc
+:       ldx     z:qc_factor
+        jsr     WalkMultiply
+        .assert w_mul_high = w_mul_low+2, error, "Walk product must be contiguous"
+        lda     z:w_mul_low+1
+        asl
+        asl
+        sta     z:qc_prod_lo
+        lda     z:w_mul_low
+        and     #$00ff
+        .repeat 6
+        lsr
+        .endrepeat
+        adc     z:qc_prod_lo
+        ldx     z:qc_sign
+        bpl     @WideDone
+        eor     #$ffff
+        inc
+@WideDone:
+        rts
+
+.ifndef PLAYABLE_E1M1_LINKED_AI_BLOCKS
+QCMulRoundFar:
+        jsr     QCMulRound
+        rtl
+.endif
+.elseif .defined(PLAYABLE_MAP_ID) .and .defined(PLAYABLE_E1M1_LAZY_QC_OPERANDS)
         cmp     #0
         bne     :+
+@ZeroRet:
         rts
-:       jsr     QCAbsOperands
+:
+        ; Inline QCAbsOperands + QCApplySign with |lhs| in X (zero WRAM qc_lo)
+        ; and WRMPY wait overlapped with qc_sign load. Preserves Y.
+        tax
+        eor     z:qc_rhs
+        sta     z:qc_sign
+        lda     z:qc_rhs
+        beq     @ZeroRet
+        bpl     :+
+        eor     #$ffff
+        inc
+:       sta     z:qc_factor
+        txa
+        bpl     :+
+        eor     #$ffff
+        inc
+        tax
+:       ora     z:qc_factor
+        cmp     #256
+        bcs     @WideFast
+        RW      a8
+        txa
+        sta     f:WRMPYA
+        lda     z:qc_factor
+        sta     f:WRMPYB
+        RW      a16
+        ldx     z:qc_sign               ; 4c + 3c rep + 2c nop = 9c >= 8c WRMPY latency.
+        nop
+        lda     f:RDMPYL
+        .repeat 6
+        lsr
+        .endrepeat
+        adc     #0
+        cpx     #0
+        bpl     @ZeroRet
+        eor     #$ffff
+        inc
+        rts
+@WideFast:
+        txa
+        ldx     z:qc_factor
+        jsr     WalkMultiply
+        ; Q6 rounded product modulo 65536. Bring bits 8..21 into place
+        ; together and add bits 6..7 plus the rounding carry from bit 5.
+        .assert w_mul_high = w_mul_low+2, error, "Walk product must be contiguous"
+        lda     z:w_mul_low+1
+        asl
+        asl
+        sta     z:qc_prod_lo
+        lda     z:w_mul_low
+        and     #$00ff
+        .repeat 6
+        lsr
+        .endrepeat
+        adc     z:qc_prod_lo
+        ldx     z:qc_sign
+        bpl     @WideDone
+        eor     #$ffff
+        inc
+@WideDone:
+        rts
+.else
+        cmp     #0
+        bne     :+
+@ZeroRet:
+        rts
+:
+        jsr     QCAbsOperands
         lda     a:qc_lo
         ora     z:qc_factor
         cmp     #256
         bcs     @Wide
         ; The common small scalar case needs one hardware product.
-.ifdef PLAYABLE_E1M1_TRACE_LAYOUT
+.if .defined(PLAYABLE_E1M1_TRACE_LAYOUT)
         ; Playable VBlank leaves the S-CPU ALU to foreground gameplay.
         RW      a8
         lda     a:qc_lo
@@ -558,6 +802,7 @@ QCMulRound:
 @RoundCarry:
         adc     #0                      ; The last shift leaves the rounding bit in carry.
         jmp     QCApplySign
+.endif
 
 QCOpDivide:
 .ifdef PLAYABLE_E1M1_LAZY_QC_OPERANDS
@@ -575,7 +820,7 @@ QCOpDivide:
 .endif
         lda     a:qcg,x
         jsr     QCAbsOperands
-.ifdef PLAYABLE_E1M1_TRACE_LAYOUT
+.if .defined(PLAYABLE_E1M1_TRACE_LAYOUT) || .defined(PLAYABLE_E1M1_LINKED_AI_BLOCKS)
         lda     z:qc_factor
         cmp     #256
         bcs     @General
@@ -644,7 +889,7 @@ QCOpDivide:
         jsr     QCApplySign
         jmp     QCStoreResult
 
-.ifdef PLAYABLE_E1M1_TRACE_LAYOUT
+.if .defined(PLAYABLE_E1M1_TRACE_LAYOUT) || .defined(PLAYABLE_E1M1_LINKED_AI_BLOCKS)
 .pushseg
 .segment "BSP_CPU_QUAKEC_AI_BLOCKS"
 ; Hardware WRDIV fast paths for exact Q6 unsigned division when d = z:qc_factor < 256.
@@ -709,5 +954,218 @@ QCOpDivideByteFast:
 @Overflow:
         clc
         rtl
+.popseg
+.endif
+
+.if .defined(PLAYABLE_MAP_ID) .and .defined(PLAYABLE_E1M1_LAZY_QC_OPERANDS) .and .defined(PLAYABLE_E1M1_M7_LATCH_RESTORE)
+QC_SCALE_VECTOR_M7_DIRECT = 1
+.pushseg
+.segment "BSP_CPU_WALK_RUN"
+; Exact Q6 rounded signed multiply via one PPU M7A/M7B product when either
+; X (lhs) or z:qc_rhs (rhs) fits in [-128, +127]. Returns C=1 with result in A,
+; or C=0 preserving X when both operands lie outside [-128, +127]. Preserves Y.
+QCMulWideM7:
+        RW_assume a16i16
+        lda     z:qc_rhs
+        clc
+        adc     #$0080
+        bit     #$ff00
+        bne     @TryLhs8
+        stx     z:w_mul_a
+        RW      a8
+        txa
+        sta     f:M7A
+        lda     z:w_mul_a+1
+        sta     f:M7A
+        lda     z:qc_rhs
+        sta     f:M7B
+        jsr     QCMulFinish24A8
+        RW_assume a16i16
+        sec
+        rtl
+@TryLhs8:
+        txa
+        clc
+        adc     #$0080
+        bit     #$ff00
+        bne     @BothWide
+        lda     z:qc_rhs
+        sta     z:w_mul_a
+        RW      a8
+        sta     f:M7A
+        xba
+        sta     f:M7A
+        txa
+        sta     f:M7B
+        jsr     QCMulFinish24A8
+        RW_assume a16i16
+        sec
+        rtl
+@BothWide:
+        clc
+        rtl
+
+; Entry: a8i16, M7A/M7B written with exact signed 24-bit product in MPYL..MPYH.
+; Returns: a16i16, exact round-half-away-from-zero (P / 64) mod 65536 in A.
+; Preserves X, Y, and z:qc_rhs.
+QCMulFinish24A8:
+        RW_assume a8i16
+        lda     f:MPYH
+        eor     #$80
+        asl
+        lda     f:MPYL
+        adc     #$1f
+        sta     z:qc_prod_lo+1
+        RW      a16
+        lda     f:MPYM
+        adc     #0
+        asl     z:qc_prod_lo
+        rol
+        asl     z:qc_prod_lo
+        rol
+        rts
+
+; Single-M7A-latch 3-axis Q6 vector scaler: dst[0..2] = QCMulRound(src[0..2], A).
+; Entry: a16i16, A = scalar, X = src offset in qcg, Y = dst offset in qcg.
+; Preserves exact component order I = 0, 1, 2 for overlapping src/dst.
+.ifdef PLAYABLE_E1M1_LINKED_AI_BLOCKS
+QCCfgScaleVector:
+.endif
+QCScaleVectorM7:
+        RW_assume a16i16
+        sta     z:qc_rhs
+        beq     @ZeroVec
+        sta     z:w_mul_a
+        clc
+        adc     #$007f
+        cmp     #$00ff
+        bcc     @NarrowScalar
+        jmp     QCScaleWideScalar
+@ZeroVec:
+        lda     #0
+        sta     a:qcg,y
+        sta     a:qcg+2,y
+        sta     a:qcg+4,y
+        rtl
+@NarrowScalar:
+        lda     z:qc_rhs
+        RW      a8
+        sta     f:M7A
+        xba
+        sta     f:M7A
+        RW      a16
+        .repeat 3, I
+        .scope
+        lda     a:qcg+2*I,x
+        beq     Store
+        .if I > 0
+        clc
+        .endif
+        adc     #$007f
+        cmp     #$00ff
+        bcc     InRange
+        jmp     .ident(.sprintf("QCScaleWideAxis%u", I))
+InRange:
+        RW      a8
+        lda     a:qcg+2*I,x
+        sta     f:M7B
+        RW      a16
+        lda     f:MPYL
+        bmi     Neg
+        adc     #$0020
+        asl
+        asl
+        xba
+        and     #$00ff
+        bra     Store
+Neg:
+        adc     #$001f
+        bpl     Zero
+        asl
+        asl
+        xba
+        ora     #$ff00
+        bra     Store
+Zero:
+        lda     #0
+Store:
+        sta     a:qcg+2*I,y
+        .endscope
+        .endrepeat
+        rtl
+        ; Wide vector axis with |scalar| <= 127: run remaining axes via 16x8 M7A=v_i, M7B=qc_rhs.
+QCScaleWideAxis0:
+        lda     a:qcg,x
+        jsr     QCScaleMul16x8ByRhs
+        sta     a:qcg,y
+QCScaleWideAxis1:
+        lda     a:qcg+2,x
+        jsr     QCScaleMul16x8ByRhs
+        sta     a:qcg+2,y
+QCScaleWideAxis2:
+        lda     a:qcg+4,x
+        jsr     QCScaleMul16x8ByRhs
+        sta     a:qcg+4,y
+        rtl
+QCScaleMul16x8ByRhs:
+        cmp     #0
+        beq     @Mul16x8Zero
+        sta     z:w_mul_a
+        RW      a8
+        sta     f:M7A
+        xba
+        sta     f:M7A
+        lda     z:qc_rhs
+        sta     f:M7B
+        jmp     QCMulFinish24A8
+@Mul16x8Zero:
+        RW_assume a16i16
+        rts
+QCScaleWideScalar:
+        RW_assume a16i16
+        ; |scalar| >= 128: latch scalar in M7A once; axes in [-128, +127] use one M7B write.
+        jsr     QCScaleLatchRhsM7A
+        .repeat 3, I
+        .scope
+        lda     a:qcg+2*I,x
+        beq     WStore
+        clc
+        adc     #$0080
+        bit     #$ff00
+        bne     Both
+        RW      a8
+        lda     a:qcg+2*I,x
+        sta     f:M7B
+        jsr     QCMulFinish24A8
+        RW_assume a16i16
+        bra     WStore
+Both:
+        lda     a:qcg+2*I,x
+        stx     z:qc_a
+.ifdef PLAYABLE_E1M1_LINKED_AI_BLOCKS
+        jsl     QCCfgMulRound
+.else
+        jsl     QCMulRoundFar
+.endif
+        ldx     z:qc_a
+        .if I < 2
+        pha
+        jsr     QCScaleLatchRhsM7A
+        pla
+        .endif
+WStore:
+        sta     a:qcg+2*I,y
+        .endscope
+        .endrepeat
+        rtl
+QCScaleLatchRhsM7A:
+        lda     z:qc_rhs
+        sta     z:w_mul_a
+        RW      a8
+        sta     f:M7A
+        xba
+        sta     f:M7A
+        RW      a16
+        rts
 .popseg
 .endif

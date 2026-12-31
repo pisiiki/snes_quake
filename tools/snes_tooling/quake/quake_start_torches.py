@@ -22,6 +22,10 @@ TORCH_TYPES = (
     ("light_torch_small_walltorch", "progs/flame.mdl", 0, 31, 6),
     ("light_flame_large_yellow", "progs/flame2.mdl", 1, 10, 11),
 )
+CASTLE_FLAMES = (
+    ("light_torch_small_walltorch", "progs/flame.mdl", 0, 8, 6),
+    ("light_flame_small_yellow", "progs/flame2.mdl", 0, 16, 6),
+)
 
 
 @dataclass(frozen=True)
@@ -31,32 +35,32 @@ class TorchAudio:
     report: dict
 
 
-def torch_roster(archive, bsp, entities, models):
+def torch_roster(archive, bsp, entities, models, *, families=TORCH_TYPES):
     """Preserve entity identifiers and positions, grouped by the two MDL families."""
     spatial = _parse_spatial_bsp(bsp)
     center = tuple((models[0][axis] + models[0][axis + 3]) * 0.5 for axis in range(3))
     eye_origin = (*center[:2], center[2] - 22)
     actors = []
-    for classname, model_name, spawn_frame, expected_actors, expected_frames in TORCH_TYPES:
+    for classname, model_name, spawn_frame, expected_actors, expected_frames in families:
         model = parse_mdl(archive.read(model_name))
         if spawn_frame >= len(model.frame_groups):
-            raise ValueError(f"START {model_name} lacks its original spawn frame")
+            raise ValueError(f"{model_name} lacks its original spawn frame")
         group = model.frame_groups[spawn_frame]
         intervals = group.interval_ends
         if len(intervals) != expected_frames or not all(isfinite(end) for end in intervals):
-            raise ValueError(f"START {model_name} requires its original animated MDL group")
+            raise ValueError(f"{model_name} requires its original animated MDL group")
         ends = [round(end * TORCH_TICKS_PER_SECOND) for end in intervals]
         if ends != list(range(6, 6 * expected_frames + 1, 6)):
-            raise ValueError(f"START {model_name} animation intervals changed")
+            raise ValueError(f"{model_name} animation intervals changed")
         frames = list(range(group.first_frame, group.first_frame + expected_frames))
         for number, entity in enumerate(entities, 1):
             if entity["classname"] != classname:
                 continue
             if entity.get("angle") or int(entity.get("spawnflags", "0")):
-                raise ValueError(f"unexpected START torch facing or spawn flags for entity {number}")
+                raise ValueError(f"unexpected torch facing or spawn flags for entity {number}")
             origin = tuple(map(float, entity["origin"].split()))
             if spatial.leaves[_locate_leaf(origin, spatial)].contents == -2:
-                raise ValueError(f"START torch {number} lies in a solid render leaf")
+                raise ValueError(f"torch {number} lies in a solid render leaf")
             actors.append(dict(entityNumber=number, model=model_name, frame=frames[0],
                                views=1, animationFrames=frames, animationEndTicks=ends,
                                origin=list(origin), yaw=0,
@@ -64,7 +68,7 @@ def torch_roster(archive, bsp, entities, models):
                                          for value, base in zip(origin, eye_origin, strict=True)],
                                renderOriginQ2=list(_origin_q2(origin, center))))
         if sum(actor["model"] == model_name for actor in actors) != expected_actors:
-            raise ValueError(f"START {model_name} actor roster changed")
+            raise ValueError(f"{model_name} actor roster changed")
     return actors
 
 

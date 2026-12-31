@@ -11,33 +11,21 @@ __PLAYABLE_SPRITE_STREAM_COMMON__ = 1
 .pushseg
 .segment "GSU_TEXTURE_GENERAL_ROM_CODE"
 SpriteStreamResolveCommon:
+        ; The sole caller reloads the render mode and initializes both axes
+        ; after resolution. Only its return link is live across STOP and cull.
+        sm      (AliasSpriteStreamLink), R11
         move    R0, #0
         sm      (AliasSpriteStreamPixelRam), R0
         lm      R0, (ALIAS_PIXEL_BANK)
         iwt     R8, #$0080
         and     R8
-        bne     AliasSpriteStreamSaveRegs
+        bne     AliasSpriteStreamTagged
         nop
-        sm      (AliasSpriteStreamRegisters+22), R11
-        lm      R0, (AliasSpriteStreamRegisters+0)
         move    R9, #$70
         iwt     R8, #.loword(AliasSpriteStreamFinish)
         from    R8
         ljmp    R9
         nop
-AliasSpriteStreamSaveRegs:
-        sm      (AliasSpriteStreamRegisters+2), R1
-        sm      (AliasSpriteStreamRegisters+4), R2
-        sm      (AliasSpriteStreamRegisters+6), R3
-        sm      (AliasSpriteStreamRegisters+8), R4
-        sm      (AliasSpriteStreamRegisters+10), R5
-        sm      (AliasSpriteStreamRegisters+12), R6
-        sm      (AliasSpriteStreamRegisters+14), R7
-        sm      (AliasSpriteStreamRegisters+20), R10
-        sm      (AliasSpriteStreamRegisters+22), R11
-        sm      (AliasSpriteStreamRegisters+24), R12
-        sm      (AliasSpriteStreamRegisters+26), R13
-        sm      (AliasSpriteStreamRegisters+28), R14
 AliasSpriteStreamTagged:
         lm      R0, (ALIAS_PIXEL_BANK)
         iwt     R1, #$0081
@@ -114,20 +102,6 @@ AliasSpriteStreamReady:
         sm      (ALIAS_PIXEL_ADDRESS), R0
         move    R0, #0
         sm      (.loword(SpriteStreamRequestBank)), R0
-AliasSpriteStreamReturnROM:
-        lm      R1, (AliasSpriteStreamRegisters+2)
-        lm      R2, (AliasSpriteStreamRegisters+4)
-        lm      R3, (AliasSpriteStreamRegisters+6)
-        lm      R4, (AliasSpriteStreamRegisters+8)
-        lm      R5, (AliasSpriteStreamRegisters+10)
-        lm      R6, (AliasSpriteStreamRegisters+12)
-        lm      R7, (AliasSpriteStreamRegisters+14)
-        lm      R10, (AliasSpriteStreamRegisters+20)
-        lm      R12, (AliasSpriteStreamRegisters+24)
-        lm      R13, (AliasSpriteStreamRegisters+26)
-        lm      R0, (AliasSpriteStreamRegisters+28)
-        GSU_SET_ROM_BUFFER_ADDRESS R0
-        lm      R0, (AliasSpriteStreamRegisters+0)
         move    R9, #$70
         iwt     R8, #.loword(AliasSpriteStreamFinish)
         from    R8
@@ -147,17 +121,17 @@ AliasSpriteStreamPauseROM:
         ljmp    R9
         nop
 .if .defined(PLAYABLE_E1M1_CULL_STREAMED_ALIAS) || .defined(PLAYABLE_START_CULL_STREAMED_ALIAS)
-; Build the ordinary Fly occlusion mask before committing a missing raster.
+; Build the ordinary Live occlusion mask before committing a missing raster.
 ; Start at the clipped top row so every possibly sampled pixel is covered
 ; by the test. A partial rectangle keeps its exact mask for the raster loop.
 SpriteStreamPrecheckVisibility:
         lm      R8, (ALIAS_VISIBILITY_ROUTINE)
-        iwt     R0, #.loword(FlyAliasTestVisibility)
+        iwt     R0, #.loword(AliasTestVisibility)
         with    R8
         cmp     R0
         beq     @Build
         nop
-        iwt     R0, #.loword(F3_FlyAliasTestVisibility)
+        iwt     R0, #.loword(F3_AliasTestVisibility)
         with    R8
         cmp     R0
         beq     @Build
@@ -189,7 +163,7 @@ SpriteStreamPrecheckVisibility:
 SpriteStreamVisibilityComplete:
         move    R0, #0
         sm      (AliasSpriteStreamPixelRam), R0
-        lm      R0, (FLY_MASK_REMAINING)
+        lm      R0, (OCCLUSION_MASK_REMAINING)
         moves   R0, R0
         beq     @Covered
         nop

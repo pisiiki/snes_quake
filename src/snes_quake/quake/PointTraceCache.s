@@ -1,5 +1,5 @@
 ; The two point-hull callers consume carry, the hit leaf and fraction,
-; and the output position and normal. Actor clipping still runs afterward.
+; and the output position and normal. Actor-limited rays bypass this cache.
 ; World planes are immutable. Drop all entries if any translated hull moves.
 .ifdef PLAYABLE_E1M1_WALK_RESUME_BYTES
 POINT_TRACE_WAY_BYTES = POINT_TRACE_CACHE_BYTES / 2

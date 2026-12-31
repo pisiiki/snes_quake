@@ -6,16 +6,25 @@ from hashlib import sha256
 from itertools import zip_longest
 import sys
 
+from snes_tooling.quake.quake_e1m2_audio import AMBIENT_TRACKS, CASTLE_TRACKS
+from snes_tooling.quake.quake_e1m2_secret import PANEL_TRACKS
+from snes_tooling.quake.quake_e1m2_trap import SPIKE_CUE, SPIKE_TRACK
 from snes_tooling.quake.quake_snes_realtime_sound import resample_wave_pcm
 from snes_tooling.quake.quake_snes_soundtrack import parse_quake_wave
 from snes_tooling.quake.quake_start_ambient import key_actor
+from snes_tooling.quake.quakec_fiend import FIEND_SOUNDS, FIEND_TRACK_FIRST
+from snes_tooling.quake.quakec_scrag import SCRAG_SOUNDS, SCRAG_TRACK_FIRST
+from snes_tooling.quake.quakec_patrol import OGRE_PATROL_CUES
+from snes_tooling.quake.quakec_gibs import CASTLE_GIB_TRACK, DEATH_SOUND
+from snes_tooling.quake.quakec_knight import KNIGHT_IDLE_TRACK, KNIGHT_SOUNDS
 from snes_tooling.quake.quakec_grunt import GruntReference
 from snes_tooling.quake.quakec_reference import asi
 from snes_tooling.quake.quakec_shell_pickups import floor_drop, pickup_eye_bounds
 
 
-def stock_powerups(archive, bsp, entities, models, program, first_row):
-    drop = floor_drop(bsp, models[0][10], supporting_roots=(models[3][10], models[4][10]))
+def stock_powerups(archive, bsp, entities, models, program, first_row, *, drop=None):
+    castle = drop is not None
+    drop = drop or floor_drop(bsp, models[0][10], supporting_roots=(models[3][10], models[4][10]))
     vm = GruntReference(program, models, archive, drop)
     vm.add(0, {"classname": "worldspawn"})
     fields = {"item_artifact_super_damage": ("quad", "super_damage_finished"),
@@ -44,7 +53,7 @@ def stock_powerups(archive, bsp, entities, models, program, first_row):
                              spriteRow=first_row + len(powerups), triggerEyeMinQ4=lower, triggerEyeMaxQ4=upper))
     if [(p["model"], p["bit"], p["duration"], p["sound"]) for p in powerups] != [
             ("progs/quaddama.mdl", 1 << 22, 30, "items/damage.wav"),
-            ("progs/suit.mdl", 1 << 21, 30, "items/suit.wav")]:
+            ("progs/suit.mdl", 1 << 21, 30, "items/suit.wav")][:1 if castle else 2]:
         raise ValueError("unexpected stock E1M1 artifact inventory")
     return powerups
 
@@ -84,7 +93,15 @@ def cover_quad_damage(trace, program, models, archive):
     trace.stats.update(vm.stats)
 
 
+# Match the playable DSP master change from $7f to $30 on both channels.
+# Even with 1.25x Hermite overshoot on both buses, their sum fits signed
+# 16-bit output. Keep the full MSU volume register for positional fades.
+PLAYABLE_PCM_GAIN = 48 / 127
+
 ARTIFACT_TRACKS = {
+    **PANEL_TRACKS,
+    **CASTLE_TRACKS,
+    SPIKE_TRACK: SPIKE_CUE,
     1: "items/damage.wav", 2: "items/damage2.wav", 3: "items/health1.wav",
     4: "items/suit.wav", 5: "items/suit2.wav",
     6: "buttons/airbut1.wav", 7: "doors/doormv1.wav", 8: "doors/drclos4.wav",
@@ -97,6 +114,15 @@ ARTIFACT_TRACKS = {
     23: "weapons/rocket1i.wav",
     24: "items/armor1.wav",
     25: "player/inlava.wav",
+    **dict(enumerate(FIEND_SOUNDS, FIEND_TRACK_FIRST)),
+    **dict(enumerate(SCRAG_SOUNDS, SCRAG_TRACK_FIRST)),
+    **OGRE_PATROL_CUES,
+    CASTLE_GIB_TRACK: DEATH_SOUND,
+    KNIGHT_IDLE_TRACK: KNIGHT_SOUNDS[-1],
+    61: "plats/medplat1.wav", 62: "plats/medplat2.wav",
+    40: "doors/medtry.wav", 41: "doors/meduse.wav",
+    42: "doors/stndr1.wav", 43: "doors/stndr2.wav", 44: "doors/doormv1.wav",
+    48: "misc/medkey.wav",
 }
 
 
@@ -106,15 +132,41 @@ def write_artifact_tracks(archive, rom):
     for track, name in ARTIFACT_TRACKS.items():
         source = archive.read("sound/" + name)
         wave = parse_quake_wave(source, name)
-        if wave.loop_start is not None and track not in (7, 21):
+        if wave.loop_start is not None and track not in (7, 21, 42, 44, 61, 63, 88, *AMBIENT_TRACKS):
             raise ValueError(f"unexpected looped artifact sound {name}")
-        if track == 21:
+        if track == 21 or track in AMBIENT_TRACKS or track == 88:
             if wave.loop_start != 0:
-                raise ValueError("E1M1 teleporter hum must loop from the first sample")
+                raise ValueError(f"{name} must loop from the first sample")
             # MSU PCM has no 16-sample BRR block boundary. Keep the original loop period.
             wave = replace(wave, loop_start=None)
         mono = resample_wave_pcm(wave, output_rate_hz=44100)
         extras = {}
+        if track == 63:
+            # Cover the full 80-unit second leg. Either stop callback cuts the motor.
+            loop = round(wave.loop_start * 44100 / wave.sample_rate_hz)
+            repeat = mono[loop:]
+            if not repeat:
+                raise ValueError("empty castle secret door loop")
+            while len(mono) < 103 * 44100 / 64:
+                mono += repeat
+        # medplat1 already covers the entire 91-tick lift trip.
+        if track == 61 and len(mono) * 64 < 91 * 44100:
+            raise ValueError("castle lift motor sample ends before the landing")
+        if track == 42:
+            # Carry the motor through the 200-tick bridge trip. Shorter
+            # trips replace it with their own stop cue on arrival.
+            if wave.loop_start != 0:
+                raise ValueError("unexpected castle door motor loop")
+            mono *= 3
+        if track == 88:
+            mono *= 3  # Covers the 289-tick train trip.
+        if track == 44:
+            loop = round(wave.loop_start * 44100 / wave.sample_rate_hz)
+            repeat = mono[loop:]
+            if not repeat:
+                raise ValueError("empty castle door motor loop")
+            while len(mono) * 64 < 308 * 44100:
+                mono += repeat
         if track in (7, 8):
             # The relay and door have different emitters but share one MSU channel.
             # Keep the trigger tail under the door stop at the stock 11th Q6 tick.
@@ -134,12 +186,22 @@ def write_artifact_tracks(archive, rom):
                          for motor, trigger in zip_longest(mono, relay, fillvalue=0))
             extras = dict(relaySound=relay_name, relaySourceSha256=sha256(relay_source).hexdigest(),
                           relayStartSample=start, mixGain=mix_gain)
-        stereo = array("h", (sample for value in mono for sample in (value, value)))
+        # Scale the final mix once, including any overlapping relay tail.
+        scaled = (round(value * PLAYABLE_PCM_GAIN) for value in mono)
+        stereo = array("h", (sample for value in scaled for sample in (value, value)))
         if sys.byteorder != "little":
             stereo.byteswap()
         data = b"MSU1" + bytes(4) + stereo.tobytes()
         target = rom.with_name(f"{rom.stem}-{track}.pcm")
         target.write_bytes(data)
-        records.append(dict(track=track, file=target.name, sound=name, bytes=len(data),
+        records.append(dict(track=track, file=target.name, sound=name, bytes=len(data), pcmGain=PLAYABLE_PCM_GAIN,
                             sha256=sha256(data).hexdigest(), sourceSha256=sha256(source).hexdigest(), **extras))
+    # A previous build in the same output directory may still have the
+    # five separate ambush tracks. Only retire identical generated copies.
+    for index in range(16, 21):
+        duplicate = rom.with_name(f"{rom.stem}-{index + 50}.pcm")
+        if duplicate.is_file() and not duplicate.is_symlink():
+            original = rom.with_name(f"{rom.stem}-{index}.pcm")
+            if duplicate.read_bytes() == original.read_bytes():
+                duplicate.unlink()
     return records

@@ -1,0 +1,791 @@
+; Whole-span cached controller for mixed-axis T4 dynamic brush spans.
+; Executes inside GSU_MATERIAL_SAMPLER_ROM_CODE (ROM2) so both X2 and X3
+; share the exact strict-interior/missing-lightmap arbiter math without
+; spending bank-$70 instruction RAM.
+
+.if .defined(PLAYABLE_MAP_ID) && .defined(BRUSH_SINGLE_BANK_STREAMS) && .defined(PLAYABLE_BRUSH_MIXED_ROM_BANK) && (BSP_RENDER_SCALE = 2)
+  .if (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID)
+.pushseg
+.segment "GSU_BRUSH_MIXED_ROM_CODE"
+
+; Entry from bank-$70 BrushCachedSpanCheckMixed (via BrushCachedMixedReenterROM)
+; or directly from BrushSpanInitAndProofROM (R10 = BrushArbiterSpanBlockSetup).
+; Preserves live DDA registers R4, R7, R8, R9, R11, R13 on both accept and reject exits.
+BrushCachedMixedReenterROM:
+        iwt     R10, #BrushCachedSpanFallback
+BrushCachedMixedAdmitROM:
+        lm      R0, (TEXTURE_WRAP_FLAGS)
+        add     #0
+        bmi     @Reject
+        nop
+        lm      R0, (TEXTURE_SAMPLE_ROUTINE)
+        iwt     R1, #T4TextureSampleMixedResident
+        cmp     R1
+        bne     @Reject
+        nop
+        lm      R0, (BRUSH_ARBITER_BLOCK_PROOF)
+        add     #0
+        bmi     @Reject
+        dec     R0
+        dec     R0
+        bpl     @Reject
+        nop
+.ifdef PLAYABLE_TEXTURELESS_WHITE
+        move    R0, #0
+        ramb
+        iwt     R1, #BrushCachedMap
+        moveb   R1, (R1)
+        move    R0, #1
+        ramb
+        iwt     R0, #$24
+        with    R1
+        cmp     R0
+        bne     @Reject
+        nop
+.endif
+        iwt     R3, #.loword(BrushCachedMixedInterior)
+.ifdef PLAYABLE_TEXTURELESS_WHITE
+        lm      R0, (BRUSH_ARBITER_BLOCK_PROOF)
+        add     #0
+        bne     @ModeReady
+        nop
+.else
+        inc     R0
+        beq     @ModeReady
+        nop
+.endif
+        lm      R0, (LIGHTMAP_BLOCK_FAST)
+        add     #0
+        bmi     @ModeReady
+        nop
+        lm      R0, (LIGHTMAP_ROM_BANK)
+        add     #0
+        bpl     @Reject
+        nop
+        iwt     R3, #.loword(BrushCachedMixedMissing)
+@ModeReady:
+        lm      R0, (BRUSH_ARBITER_DEPTH_ROUTINE)
+        iwt     R1, #BrushArbiterDepthConstant
+        iwt     R2, #.loword(BrushCachedMixedDepthConstant)
+        cmp     R1
+        beq     @DepthReady
+        nop
+        iwt     R1, #BrushArbiterDepthBuffered
+        iwt     R2, #.loword(BrushCachedMixedDepthBuffered)
+        cmp     R1
+        beq     @DepthReady
+        nop
+        iwt     R1, #BrushArbiterDepthUnitRise
+        iwt     R2, #.loword(BrushCachedMixedDepthUnitRise)
+        cmp     R1
+        bne     @Reject
+        nop
+@DepthReady:
+        sm      (BRUSH_ARBITER_CACHED_ROW_SHIFT), R3
+        sm      (BRUSH_ARBITER_CACHED_DEPTH), R2
+        iwt     R10, #BrushMixedPrepareAndBuild
+@Reject:
+        move    R12, #$70
+        from    R10
+        ljmp    R12
+        nop
+
+; Complete mixed-axis contested brush span controller in one 512-byte cache window.
+; Span-invariant live registers:
+;   R13 = current X
+;   R12 = (end_x << 8) | plot_y
+;   R7  = depth buffer pointer (Buffered) or BASE_DEPTH (Constant / UnitRise)
+GSU_CACHE_KERNEL_BEGIN BrushCachedMixedSpan
+        lm      R0, (TEXTURE_ROM_BANK)
+        romb
+        lm      R13, (TEXTURE_SPAN_X)
+        lm      R0, (BRUSH_MIXED_WRITE_PTR)
+        swap
+        lm      R1, (TEXTURE_PLOT_Y)
+        to      R12
+        or      R1
+        from    R13
+        add     R13
+        add     R0
+        iwt     R1, #GSU_BRUSH_SPAN_COORDS_OFFSET
+        with    R1
+        sub     R0
+        sm      (TEXTURE_COORD_PTR), R1
+        lm      R7, (GSU_TEXTURE_ENDPOINT_WRITE_PTR_OFFSET)
+        lm      R11, (BRUSH_ARBITER_CACHED_DEPTH)
+        iwt     R0, #.loword(BrushCachedMixedDepthBuffered)
+        cmp     R11
+        beq     BrushCachedMixedPixel
+        nop
+        lm      R7, (TEXTURE_BASE_DEPTH)
+BrushCachedMixedPixel:
+        lm      R11, (BRUSH_ARBITER_CACHED_DEPTH)
+        jmp     R11
+        nop
+BrushCachedMixedDepthConstant:
+        move    R5, R7
+        bra     BrushCachedMixedDepthReady
+        nop
+BrushCachedMixedDepthUnitRise:
+        move    R5, R7
+        move    R0, R13
+        BSP_SCALE_LOGICAL_TO_Q7 R0
+        ibt     R1, #64
+        add     R1
+        lm      R2, (CONVEX_MAX_X)
+        cmp     R2
+        bcc     BrushCachedMixedDepthReady
+        nop
+        inc     R5
+        bra     BrushCachedMixedDepthReady
+        nop
+BrushCachedMixedDepthBuffered:
+        movew   R5, (R7)
+        inc     R7
+        inc     R7
+BrushCachedMixedDepthReady:
+        from    R13
+        add     R13
+        iwt     R2, #GSU_BRUSH_ARBITER_WINNER_ROW_OFFSET
+        with    R2
+        add     R0
+        iwt     R10, #GSU_BRUSH_ARBITER_DEPTH_ROW_OFFSET
+        with    R10
+        add     R0
+        movew   R1, (R10)
+        with    R5
+        cmp     R1
+        bcc     BrushCachedMixedWinner
+        nop
+        beq     BrushCachedMixedDepthTie
+        movew   R0, (R2)
+        GSU_ABSOLUTE_GOTO BrushCachedMixedAdvance
+BrushCachedMixedDepthTie:
+        lm      R1, (BRUSH_ARB_CANDIDATE_CURSOR)
+        with    R1
+        cmp     R0
+        bcc     BrushCachedMixedWinner
+        nop
+        GSU_ABSOLUTE_GOTO BrushCachedMixedAdvance
+BrushCachedMixedWinner:
+        ; Batch all RAM reads before writing depth & winner to eliminate both
+        ; 5-tick RAM write-to-read stalls. Defer GETBL to BrushCachedMixedMap.
+        move    R3, R10
+        lm      R1, (TEXTURE_COORD_PTR)
+        from    R13
+        add     R13
+        add     R0
+        to      R10
+        add     R1
+        movew   R8, (R10)
+        inc     R10
+        inc     R10
+        movew   R9, (R10)
+        lm      R4, (BRUSH_ARB_CANDIDATE_CURSOR)
+        lm      R1, (TEXTURE_WRAP_MASK_S)
+        from    R8
+        to      R10
+        and     R1
+        lm      R1, (TEXTURE_HEIGHT_Q4)
+        movew   (R3), R5
+        move    R6, R9
+        moves   R6, R6
+        bpl     @THigh
+        nop
+@TAdd:
+        with    R6
+        add     R1
+        bmi     @TAdd
+        nop
+@THigh:
+        move    R0, R6
+@TSub:
+        with    R0
+        sub     R1
+        bmi     @TDone
+        nop
+        move    R6, R0
+        bra     @TSub
+        nop
+@TDone:
+        from    R10
+        lsr
+        lsr
+        lsr
+        to      R5
+        lsr
+        movew   (R2), R4
+        from    R6
+        lsr
+        lsr
+        lsr
+        to      R6
+        lsr
+        lm      R1, (TEXTURE_WIDTH)
+        from    R6
+        umult   R1
+        add     R5
+        lm      R4, (TEXTURE_ROM_ADDRESS)
+        to      R14                     ; gsu-lint: allow-r14-rom-buffer
+        add     R4
+        lm      R11, (BRUSH_ARBITER_CACHED_ROW_SHIFT)
+        jmp     R11
+        nop
+
+BrushCachedMixedInterior:
+        ; Strict-interior 3-mult signed-difference 6-bit bilinear (exact match
+        ; with MsuLightmapSixBit). Preserves R7, R12, R13, and R14 (texel).
+        ibt     R1, #$78
+        from    R8
+        lsr
+        to      R3
+        and     R1
+        from    R9
+        lsr
+        to      R5
+        and     R1
+        from    R8
+        hib
+        sex
+        move    R8, R0
+        lm      R1, (LIGHTMAP_WIDTH)
+        from    R9
+        hib
+        sex
+        mult    R1
+        add     R8
+        lm      R4, (LIGHTMAP_ADJUSTED_ADDRESS)
+        with    R4
+        add     R0
+        moveb   R8, (R4)
+        inc     R4
+        moveb   R9, (R4)
+        dec     R4
+        with    R4
+        add     R1
+        moveb   R6, (R4)
+        ; Overlap u10 and u11 reads with upper-row horizontal interpolation.
+        iwt     R2, #128
+        from    R9
+        sub     R8
+        mult    R3
+        inc     R4
+        moveb   R11, (R4)
+        add     R0
+        add     R2
+        hib
+        to      R4
+        add     R8
+        from    R11
+        sub     R6
+        mult    R3
+        add     R0
+        add     R2
+        hib
+        add     R6
+        sub     R4
+        mult    R5
+        add     R0
+        add     R2
+        hib
+        with    R4
+        add     R0
+BrushCachedMixedMap:
+        from    R4
+        swap
+        getbl
+        ldw     (R0)
+        color
+        iwt     R10, #GSU_TEXTURE_COORD_MAP_OFFSET
+        with    R10
+        add     R13
+        movew   R1, (R10)
+        from    R12
+        to      R2
+        lob
+        plot
+BrushCachedMixedAdvance:
+        from    R12
+        hib
+        cmp     R13
+        beq     BrushCachedMixedDone
+        inc     R13
+        GSU_ABSOLUTE_GOTO BrushCachedMixedPixel
+BrushCachedMixedDone:
+        sm      (GSU_TEXTURE_ENDPOINT_WRITE_PTR_OFFSET), R7
+        lm      R1, (TEXTURE_SPAN_END_X)
+        cmp     R1
+        beq     @SpanFinished
+        nop
+        inc     R0
+        sm      (TEXTURE_SPAN_X), R0
+        iwt     R8, #BrushArbiterSpanBlockSetup
+        bra     @ExitToBank70
+        nop
+@SpanFinished:
+        lm      R8, (BRUSH_ARBITER_SPAN_RETURN)
+@ExitToBank70:
+        move    R9, #$70
+        from    R8
+        ljmp    R9
+        nop
+BrushCachedMixedMissing:
+        lm      R4, (LIGHTMAP_ROM_ADDRESS)
+        bra     BrushCachedMixedMap
+        nop
+BrushCachedMixedSpanEnd:
+GSU_CACHE_KERNEL_END BrushCachedMixedSpan
+
+.ifdef PLAYABLE_BRUSH_SETUP_ROM_BANK
+.assert PLAYABLE_BRUSH_SETUP_ROM_BANK = PLAYABLE_BRUSH_MIXED_ROM_BANK, error, "Fused brush depth publish requires shared Bank-$6E setup/mixed ROM bank"
+; Fused publish-and-proof handoff from T4TextureEndpointDepthBatch -> Bank-$70
+; anchor emission (all S/T anchors and depth buffer already populated).
+; Input: R8 = FINAL_S, R13 = FINAL_T, *(ANCHORS - 4) = (SPAN_S, SPAN_T).
+T4DepthPublishAndProofROM:
+        sm      (BRUSH_ARBITER_FINAL_S), R8
+        sm      (BRUSH_ARBITER_FINAL_T), R13
+        iwt     R10, #GSU_BRUSH_SPAN_ANCHORS_OFFSET - 4
+        movew   R2, (R10)
+        inc     R10
+        inc     R10
+        movew   R3, (R10)
+        sm      (TEXTURE_SPAN_S), R2
+        sm      (TEXTURE_SPAN_T), R3
+        lm      R1, (GSU_TEXTURE_ENDPOINT_ROW_PTR_OFFSET)
+        sm      (TEXTURE_SPAN_X), R1
+        sm      (BRUSH_ANCHOR_ORIG_X), R1
+        iwt     R0, #GSU_BRUSH_ROW_SCRATCH_OFFSET
+        sm      (GSU_TEXTURE_ENDPOINT_WRITE_PTR_OFFSET), R0
+        iwt     R0, #BrushArbiterDepthBuffered
+        sm      (BRUSH_ARBITER_DEPTH_ROUTINE), R0
+        sub     R0
+        sm      (LIGHTMAP_BLOCK_FAST), R0
+        sm      (BRUSH_ARBITER_BLOCK_PROOF), R0
+        move    R5, R8
+        move    R6, R13
+        ibt     R11, #0
+        GSU_ABSOLUTE_GOTO .loword(BrushSpanProofOnlyEntryROM)
+T4DepthPublishAndProofROMEnd:
+.assert (^(T4DepthPublishAndProofROMEnd-1) & $7F) = PLAYABLE_BRUSH_MIXED_ROM_BANK, lderror, "Fused depth publish left executable GSU ROM bank"
+.endif
+
+.assert (^BrushCachedMixedAdmitROM & $7F) = PLAYABLE_BRUSH_MIXED_ROM_BANK, lderror, "Mixed brush admit left executable GSU ROM bank"
+.assert (^(BrushCachedMixedSpanEnd-1) & $7F) = PLAYABLE_BRUSH_MIXED_ROM_BANK, lderror, "Mixed brush span left executable GSU ROM bank"
+
+.ifdef PLAYABLE_BRUSH_SETUP_ROM_BANK
+.segment "GSU_BRUSH_SETUP_ROM_CODE"
+
+; Fused E1M2 X2 dynamic-brush span init + lightmap interior proof + block-0
+; endpoint setup in one 512-byte cache window (eliminates 3-6 CACHE flushes).
+GSU_CACHE_KERNEL_BEGIN BrushSpanInitAndProofROM
+        ; Entry: R0 = TEXTURE_SPAN_X.
+        iwt     R13, #.loword(BrushInitSample)
+        link    #2
+        jmp     R13
+        nop
+        sub     R0
+        sm      (LIGHTMAP_BLOCK_FAST), R0
+        sm      (BRUSH_ARBITER_BLOCK_PROOF), R0
+        sm      (TEXTURE_SPAN_S), R5
+        sm      (TEXTURE_SPAN_T), R6
+        lm      R0, (TEXTURE_SPAN_X)
+        lm      R1, (TEXTURE_SPAN_END_X)
+        sub     R1
+        bne     @NotSingleton
+        nop
+        iwt     R8, #BrushArbiterSpanPixel
+        bra     @Exit70
+        nop
+@NotSingleton:
+        lm      R0, (TEXTURE_RENDER_MODE)
+        dec     R0
+        beq     @Mode1
+        nop
+        iwt     R8, #BrushArbiterSpanBlockSetup
+@Exit70:
+        move    R9, #$70
+        from    R8
+        ljmp    R9
+        nop
+@Mode1:
+        move    R0, R1
+        iwt     R13, #.loword(BrushInitSample)
+        link    #2
+        jmp     R13
+        nop
+        sm      (BRUSH_ARBITER_FINAL_S), R5
+        sm      (BRUSH_ARBITER_FINAL_T), R6
+        ibt     R11, #1
+BrushSpanProofOnlyEntryROM:
+        lm      R0, (LIGHTMAP_ROM_BANK)
+        add     #0
+        bmi     @PreSampleBlocks
+        nop
+        lm      R0, (TEXTURE_DELTA_DEPTH)
+        add     #0
+        bmi     @UseEdges
+        nop
+        lm      R2, (TEXTURE_SPAN_S)
+        lm      R3, (TEXTURE_SPAN_T)
+        bra     @ProofCheck
+        nop
+@UseEdges:
+        lm      R2, (TEXTURE_LEFT_S)
+        lm      R5, (TEXTURE_RIGHT_S)
+        lm      R3, (TEXTURE_LEFT_T)
+        lm      R6, (TEXTURE_RIGHT_T)
+@ProofCheck:
+        lm      R1, (LIGHTMAP_MIN_BLOCK_S)
+        lm      R4, (LIGHTMAP_WIDTH)
+        dec     R4
+        from    R2
+        hib
+        sex
+        sub     R1
+        cmp     R4
+        bcs     @ProofFail
+        from    R5
+        hib
+        sex
+        sub     R1
+        cmp     R4
+        bcs     @ProofFail
+        nop
+        lm      R1, (LIGHTMAP_MIN_BLOCK_T)
+        lm      R4, (LIGHTMAP_HEIGHT)
+        dec     R4
+        from    R3
+        hib
+        sex
+        sub     R1
+        cmp     R4
+        bcs     @ProofFail
+        from    R6
+        hib
+        sex
+        sub     R1
+        cmp     R4
+        bcs     @ProofFail
+        nop
+        iwt     R0, #$8000
+        sm      (LIGHTMAP_BLOCK_FAST), R0
+        bra     @PreSampleBlocks
+        nop
+@ProofFail:
+        lm      R0, (TEXTURE_DELTA_DEPTH)
+        add     #0
+        bpl     @PreSampleBlocks
+        nop
+        move    R0, #1
+        sm      (BRUSH_ARBITER_BLOCK_PROOF), R0
+@PreSampleBlocks:
+        moves   R11, R11
+        beq     @JumpAdmit
+        nop
+        lm      R0, (TEXTURE_SPAN_X)
+        sm      (BRUSH_ANCHOR_ORIG_X), R0
+        iwt     R10, #GSU_BRUSH_SPAN_ANCHORS_OFFSET
+@PreSampleLoop:
+        add     #8
+        lm      R1, (TEXTURE_SPAN_END_X)
+        cmp     R1
+        bpl     @PreSampleDone
+        nop
+        sm      (TEXTURE_BLOCK_END_X), R0
+        sm      (TEXTURE_COORD_PTR), R10
+        link    #3
+        bra     BrushInitSample
+        nop
+        lm      R10, (TEXTURE_COORD_PTR)
+        movew   (R10), R5
+        inc     R10
+        inc     R10
+        movew   (R10), R6
+        inc     R10
+        inc     R10
+        lm      R0, (TEXTURE_BLOCK_END_X)
+        bra     @PreSampleLoop
+        nop
+@PreSampleDone:
+        lm      R0, (BRUSH_ARBITER_FINAL_S)
+        movew   (R10), R0
+        inc     R10
+        inc     R10
+        lm      R0, (BRUSH_ARBITER_FINAL_T)
+        movew   (R10), R0
+@JumpAdmit:
+        iwt     R10, #BrushArbiterSpanBlockSetup
+        iwt     R13, #.loword(BrushCachedMixedAdmitROM)
+        jmp     R13
+        nop
+
+BrushInitSample:
+        sm      (TEXTURE_COORD_RETURN), R11
+        BSP_SCALE_LOGICAL_TO_Q7 R0
+        move    R1, #64
+        add     R1
+        lm      R1, (CONVEX_MIN_X)
+        sub     R1
+        bpl     @NumPos
+        nop
+        sub     R0
+@NumPos:
+        lm      R2, (CONVEX_MAX_X)
+        with    R2
+        sub     R1
+        bne     @DenOk
+        nop
+        move    R3, #0
+        bra     @PerspFactor
+        nop
+@DenOk:
+        to      R4
+        sub     R2
+        bmi     @ScreenDiv
+        nop
+        iwt     R3, #4096
+        bra     @PerspFactor
+        nop
+@ScreenDiv:
+        move    R8, R0
+        move    R9, R2
+        lm      R12, (TEXTURE_RECIPROCAL_HIGH)
+        lm      R13, (TEXTURE_RECIPROCAL_LOW)
+        iwt     R10, #.loword(BrushInitDivLoaded)
+        link    #2
+        jmp     R10
+        nop
+@PerspFactor:
+        lm      R5, (TEXTURE_BASE_DEPTH)
+        from    R3
+        add     R3
+        add     R0
+        to      R6
+        add     R0
+        bmi     @UnityFactor
+        nop
+        BSP_SIGNED_MUL_SCALED8_SHIFT12 R5
+        move    R12, R0
+        lm      R7, (TEXTURE_DELTA_DEPTH)
+        from    R7
+        lmult
+        rol
+        bpl     @ProdOk
+        nop
+        with    R4
+        add     R4
+        beq     @ProdOk
+        nop
+        inc     R0
+@ProdOk:
+        to      R2
+        from    R5
+        add     R7
+        with    R2
+        sub     R0
+        from    R12
+        cmp     R2
+        beq     @UnityFactor
+        nop
+        move    R8, R12
+        move    R9, R2
+        iwt     R4, #GSU_DIVIDE_Q12_HOT_MIRROR_FULL_ENTRIES+1
+        from    R2
+        sub     R4
+        bcs     @HotMiss
+        nop
+        from    R2
+        add     R2
+        add     R0
+        iwt     R4, #GSU_DIVIDE_Q12_HOT_MIRROR_OFFSET-GSU_DIVIDE_Q12_RECIPROCAL_ENTRY_BYTES
+        with    R4
+        add     R0
+        sub     R0
+        ramb
+        movew   R12, (R4)
+        inc     R4
+        inc     R4
+        movew   R13, (R4)
+        inc     R0
+        ramb
+        link    #3
+        bra     BrushInitDivLoaded
+        nop
+        bra     BrushInitAfterDepthDiv
+        nop
+@HotMiss:
+        GSU_ABSOLUTE_GOTO .loword(BrushInitHotMirrorMissROM)
+@UnityFactor:
+        iwt     R3, #4096
+        bra     BrushInitAfterDepthDiv
+        nop
+BrushInitDivLoadedDepth:
+        link    #3
+        bra     BrushInitDivLoaded
+        nop
+BrushInitAfterDepthDiv:
+        lm      R5, (TEXTURE_BASE_S)
+        lm      R7, (TEXTURE_DELTA_S)
+        from    R3
+        add     R3
+        add     R0
+        to      R6
+        add     R0
+        bmi     BrushInitUnityCoords
+        nop
+        BSP_SIGNED_MUL_SCALED8_SHIFT_TRUNC12 R7
+        with    R5
+        add     R0
+        lm      R2, (TEXTURE_BASE_T)
+        lm      R7, (TEXTURE_DELTA_T)
+        BSP_SIGNED_MUL_SCALED8_SHIFT_TRUNC12 R7
+        to      R6
+        add     R2
+        bra     BrushInitSampleRet
+        nop
+BrushInitUnityCoords:
+        with    R5
+        add     R7
+        lm      R6, (TEXTURE_BASE_T)
+        lm      R0, (TEXTURE_DELTA_T)
+        with    R6
+        add     R0
+BrushInitSampleRet:
+        lm      R11, (TEXTURE_COORD_RETURN)
+        ret
+        nop
+BrushInitDivLoaded:
+        move    R6, R12
+        from    R8
+        lmult
+        move    R3, R4
+        move    R6, R13
+        from    R8
+        lmult
+        with    R4
+        add     R4
+        rol
+        with    R3
+        add     R0
+        from    R4
+        lsr
+        sub     R8
+        bcs     @DivOk
+        nop
+        iwt     R10, #.loword(BrushInitDivCorrectROM)
+        jmp     R10
+        nop
+@DivOk:
+        ret
+        nop
+BrushSpanInitAndProofROMEnd:
+GSU_CACHE_KERNEL_END BrushSpanInitAndProofROM
+
+BrushInitDivCorrectROM:
+        move    R6, R9
+        from    R3
+        lmult
+        from    R8
+        lob
+        swap
+        add     R0
+        add     R0
+        add     R0
+        add     R0
+        sub     R4
+        bpl     @Done
+        nop
+        dec     R3
+@Done:
+        ret
+        nop
+
+; In-bank ROM Q12 reciprocal lookup for den = R2 > HOT_MIRROR_FULL_ENTRIES (>= 4096):
+; zero LJMP, zero cache flush. Preserves R8, R9; returns R12=0 (hi), R13=lo.
+.assert GSU_DIVIDE_Q12_HOT_MIRROR_FULL_ENTRIES >= 4096, error, "BrushInitHotMirrorMissROM requires full hot mirror >= 4096"
+BrushInitHotMirrorMissROM:
+        from    R2
+        to      R1
+        sub     #1
+        iwt     R4, #GSU_DIVIDE_Q12_RECIPROCAL_ENTRIES_PER_BANK
+        from    R1
+        sub     R4
+        bcs     @PackedTail
+        nop
+        move    R0, #GSU_DIVIDE_Q12_RECIPROCAL_FIRST_ROM_BANK
+        romb
+        from    R1
+        add     R1
+        add     R0
+        iwt     R4, #GSU_DIVIDE_Q12_RECIPROCAL_ROM_ADDRESS + 2
+        to      R14                     ; gsu-lint: allow-r14-rom-buffer
+        add     R4
+        ibt     R12, #0
+        getb
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        to      R13
+        getbh
+        GSU_ABSOLUTE_GOTO .loword(BrushInitDivLoadedDepth)
+@PackedTail:
+        move    R1, R0
+        move    R0, #GSU_DIVIDE_Q12_RECIPROCAL_FIRST_ROM_BANK + 1
+        with    R1
+        add     R1
+        bmi     @PackedUpper
+        nop
+        romb
+        iwt     R4, #GSU_DIVIDE_Q12_RECIPROCAL_ROM_ADDRESS
+        from    R1
+        to      R14                     ; gsu-lint: allow-r14-rom-buffer
+        or      R4
+        ibt     R12, #0
+        getb
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        to      R13
+        getbh
+        GSU_ABSOLUTE_GOTO .loword(BrushInitDivLoadedDepth)
+@PackedUpper:
+        inc     R0
+        romb
+        ibt     R4, #14
+        to      R6
+        from    R1
+        and     R4
+        with    R1
+        lsr
+        with    R1
+        lsr
+        iwt     R4, #$0FFC
+        with    R1
+        and     R4
+        iwt     R4, #GSU_DIVIDE_Q12_RECIPROCAL_ROM_ADDRESS
+        with    R1
+        or      R4
+        GSU_SET_ROM_BUFFER_ADDRESS R1
+        BSP_ROM_LOAD_WORD R13
+        BSP_ROM_LOAD_WORD R1
+        moves   R6, R6
+        beq     @DeltaReady
+        nop
+@Shift:
+        with    R1
+        lsr
+        dec     R6
+        bne     @Shift
+        nop
+@DeltaReady:
+        with    R1
+        and     #3
+        with    R13
+        sub     R1
+        ibt     R12, #0
+        GSU_ABSOLUTE_GOTO .loword(BrushInitDivLoadedDepth)
+BrushSpanSetupROMEnd:
+
+.assert (^BrushSpanInitAndProofROM & $7F) = PLAYABLE_BRUSH_SETUP_ROM_BANK, lderror, "Brush init/proof kernel left executable GSU ROM bank"
+.assert (^(BrushSpanSetupROMEnd-1) & $7F) = PLAYABLE_BRUSH_SETUP_ROM_BANK, lderror, "Brush setup helper left executable GSU ROM bank"
+.endif
+.popseg
+
+  .endif
+.endif

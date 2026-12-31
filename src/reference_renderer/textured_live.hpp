@@ -61,6 +61,7 @@ struct PackedBrushCandidateSample
 struct PackedTextureRaster
 {
     std::vector<std::uint8_t> indices;
+    std::vector<std::int8_t> displayed_mips; // Winning BSP mip for sky composition, -1 for flat.
     std::vector<std::uint8_t> lightmapped_indices;
     std::vector<std::uint8_t> lightmap_levels;
     std::vector<std::uint8_t> untextured_lightmap_indices;
@@ -85,6 +86,7 @@ struct PackedTextureRaster
     int misses{};
     int unique_faces{};
     std::uint16_t current_source_face{kMissFace};
+    std::size_t current_texture_id{};
     std::uint16_t current_entity{};
     std::uint16_t current_model{};
     std::uint16_t current_arbitration_group{};
@@ -96,7 +98,16 @@ struct PackedTextureRaster
 enum class TextureRasterMode {
     affine,
     projective_block8,
+    projective_block8_mipmaps,
 };
+
+inline TextureRasterMode projective_raster_mode(RenderMode mode)
+{
+    return mode.textures && mode.mipmaps ? TextureRasterMode::projective_block8_mipmaps
+                                         : TextureRasterMode::projective_block8;
+}
+
+std::vector<TexturedViewVertex> clip_textured_frustum(std::span<const TexturedViewVertex> polygon);
 
 bool hidden_packed_opaque_contact(const SourceWorld& world, const Camera& camera, std::uint16_t face,
     std::span<const std::uint8_t> authored_visibility);
@@ -143,14 +154,15 @@ void draw_packed_texture_span_projective(
     std::int16_t right_s_q4,
     std::int16_t right_t_q4,
     std::int16_t left_depth_q6,
-    std::int16_t right_depth_q6
+    std::int16_t right_depth_q6,
+    unsigned mip_level = 0
 );
 
 void raster_packed_texture_polygon(
     PackedTextureRaster& result,
     const SourceWorld& world,
     std::span<const TexturedViewVertex> view_polygon,
-    const MipTexture& texture,
+    std::size_t texture_id,
     std::uint16_t face,
     TextureRasterMode mode,
     bool world_polygon

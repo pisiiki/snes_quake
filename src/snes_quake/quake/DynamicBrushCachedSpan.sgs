@@ -13,6 +13,21 @@ T4TextureLightmapRouteIndexReadyCold:
         add     R0
         movew   R13, (R10)
         GSU_ABSOLUTE_GOTO T4TextureLightmapBlockRoutineReady
+.if .defined(PLAYABLE_PAIRED_CACHED_SHORT_SPANS) && .defined(PLAYABLE_PAIRED_WORLD_CODE) && ((BSP_RENDER_SCALE = 2) || ((BSP_RENDER_SCALE = 3) && .defined(PLAYABLE_E1M1_SHADED_PROJECTOR)))
+T4RomStartPass2Cold:
+        from    R9
+        add     #2
+        sm      (T4E_END_PTR), R0
+        iwt     R9, #GSU_LIGHTMAP_ROW_STAGE_OFFSET + 2
+        sub     R9
+        beq     @Pass1Empty
+        nop
+        lm      R10, (CONVEX_REVERSE_PTR)
+        GSU_ABSOLUTE_GOTO T4RomNextEdge
+@Pass1Empty:
+        GSU_ABSOLUTE_GOTO T4RomPass2FinishCold
+        .res    38 - (* - T4TextureTailColdControllers), $01
+.else
         .res 1, $01 ; Unreachable; preserve 38-byte cold controller footprint.
 
 ; Only rows whose polygon walkers cross enter this cold direct-fetch path.
@@ -23,6 +38,7 @@ T4TextureStageLightmapReverseCold:
         dec     R10
         TEXTURE_STAGE_SWAP_PAIRS T4TextureStageLightmapSwapLoop
         GSU_ABSOLUTE_GOTO T4TextureStageLightmapAdvance
+.endif
 T4TextureTailColdControllersEnd:
 .assert T4TextureTailColdControllersEnd - T4TextureTailColdControllers = 38, error, "T4 cold controllers changed their encoded footprint"
 ; Admitted brush pixels retain their private cache across coordinate blocks.
@@ -50,16 +66,153 @@ BrushCachedPrimeCoordinateBlock:
         cache
 .assert * - BrushCachedPrimeCoordinateBlock = 7, error, "Brush coordinate primer changed its bounded footprint"
 .endif
+.if .defined(PLAYABLE_MAP_ID) && .defined(BRUSH_SINGLE_BANK_STREAMS) && (BSP_RENDER_SCALE = 2)
+  .if (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID)
+; Dispatch power-of-two continuation (-1) vs admission (0/1).
+BrushCachedSpanEntry:
+        lm      R0, (BRUSH_ARBITER_BLOCK_PROOF)
+        inc     R0
+        beq     @P2Cont
+        nop
+        GSU_ABSOLUTE_GOTO BrushCachedSpanAdmit
+@P2Cont:
+        iwt     R0, #BrushCachedSpan
+        GSU_ABSOLUTE_GOTO BrushCachedBuildCoordinateBlockRegisters
+BrushCachedMixedTramp:
+        ibt     R12, #PLAYABLE_BRUSH_MIXED_ROM_BANK
+        iwt     R10, #.loword(BrushCachedMixedReenterROM)
+        from    R10
+        ljmp    R12
+        nop
+BrushLoadPreSampledAnchor:
+        lm      R0, (TEXTURE_RENDER_MODE)
+        dec     R0
+        beq     @UsePreSampled
+        nop
+        move    R0, R4
+        jal     TexturePerspectiveSampleSpan
+        GSU_ABSOLUTE_GOTO BrushArbiterSpanBlockCoordinatesReady
+@UsePreSampled:
+        lm      R0, (BRUSH_ANCHOR_ORIG_X)
+        from    R4
+        sub     R0
+        lsr
+        iwt     R10, #GSU_BRUSH_SPAN_ANCHORS_OFFSET - 4
+        with    R10
+        add     R0
+        movew   R5, (R10)
+        inc     R10
+        inc     R10
+        movew   R6, (R10)
+        GSU_ABSOLUTE_GOTO BrushArbiterSpanBlockCoordinatesReady
+BrushMixedBorderHitCold:
+        lm      R0, (TEXTURE_SPAN_X)
+        lm      R1, (BRUSH_MIXED_ORIG_X)
+        cmp     R1
+        bne     @FlushRun
+        nop
+        sub     R0
+        sm      (LIGHTMAP_BLOCK_FAST), R0
+        GSU_ABSOLUTE_GOTO BrushArbiterSpanBlockLightmapReady
+@FlushRun:
+        dec     R0
+BrushMixedFinishRun:
+        sm      (BRUSH_MIXED_WRITE_PTR), R0
+        sm      (TEXTURE_SPAN_X), R1
+        move    R9, #PLAYABLE_BRUSH_MIXED_ROM_BANK
+        iwt     R8, #.loword(BrushCachedMixedSpan)
+        from    R8
+        ljmp    R9
+        nop
+    .if (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID)
+.pushseg
+.segment "GSUCODE"
+    .endif
+BrushMixedShortFracCold:
+        move    R12, R3
+        from    R3
+        add     R3
+        iwt     R10, #TextureCoordinateFractionScale-2
+        with    R10
+        add     R0
+        move    R0, #0
+        ramb
+        movew   R6, (R10)
+        inc     R0
+        ramb
+        moves   R4, R4
+        bpl     @SPos
+        nop
+        with    R7
+        not
+        inc     R7
+@SPos:
+        with    R9
+        mult    R4
+        to      R1
+        from    R9
+        lmult
+        with    R7
+        add     R1
+        to      R9
+        from    R4
+        add     R4
+        moves   R11, R11
+        bpl     @TPos
+        nop
+        with    R8
+        not
+        inc     R8
+@TPos:
+        with    R13
+        mult    R11
+        to      R2
+        from    R13
+        lmult
+        with    R8
+        add     R2
+        to      R3
+        from    R4
+        add     R4
+        GSU_ABSOLUTE_GOTO BrushMixedShortFracDone
+    .if (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID)
+.popseg
+    .endif
+  .endif
+.endif
 .assert * - AliasBuildVisibilityRow <= $5E0, error, "T4 cold controllers exceed existing texture-tail padding"
 .res $5E0 - (* - AliasBuildVisibilityRow)
 
 .segment "GSU_TEXTURE_TAIL_CODE"
 
-; Fly mode augments the frozen replay snapshot with 38 signon-only baselines.
+; Include the static baselines omitted from the source row.
 ; VSTATIC supplies entity identity and the exact QBSF geometry variant; the
 ; unified runtime slot namespace is replay slots followed by static records.
 BrushBuildStaticLinks:
         sm      (BRUSH_STATIC_RETURN), R11
+.if PACKET_BATCH_SELECTOR && .defined(PLAYABLE_MAP_ID) && .defined(BRUSH_SINGLE_BANK_STREAMS)
+  .if BSP_BRUSH_VSTATIC_COUNT > 0
+        iwt     R1, #BSP_BRUSH_FRAGMENT_VARIANTS_ADDRESS
+        move    R3, #BSP_BRUSH_VSTATIC_BANK
+        move    R4, #BSP_BRUSH_FRAGMENT_VARIANTS_BANK
+        move    R8, #BSP_BRUSH_VSTATIC_COUNT
+        iwt     R6, #BSP_BRUSH_VSTATIC_ADDRESS
+        move    R7, #BSP_BRUSH_ENTITY_SLOT_COUNT
+        lm      R10, (BRUSH_TRAVERSAL_SP)
+        jal     BrushStaticBatchLoop
+        sm      (BRUSH_TRAVERSAL_SP), R10
+        lm      R0, (BRUSH_TOKEN_COUNT)
+        move    R1, #BSP_BRUSH_VSTATIC_COUNT
+        add     R1
+        sm      (BRUSH_TOKEN_COUNT), R0
+  .endif
+BrushBuildStaticLinksDone:
+.if BSP_EXTERNAL_BSP_STATIC_COUNT
+        jal     BrushBuildExternalStaticLinks
+.endif
+        lm      R11, (BRUSH_STATIC_RETURN)
+        ret
+.else
         move    R0, #0
         sm      (BRUSH_TRANSFORM_CURSOR), R0
 BrushStaticLoop:
@@ -68,6 +221,14 @@ BrushStaticLoop:
         cmp     R1
         bne     BrushStaticPresent
         nop
+.if .defined(PLAYABLE_MAP_ID) && .defined(BRUSH_SINGLE_BANK_STREAMS)
+        bra     BrushBuildStaticLinksDone
+        nop
+BrushStaticPresent:
+        add     R0
+        add     R0
+        move    R1, R0
+.else
         GSU_ABSOLUTE_GOTO BrushBuildStaticLinksDone
 BrushStaticPresent:
         move    R1, R0
@@ -75,6 +236,7 @@ BrushStaticPresent:
         add     R1
         with    R1
         add     R1
+.endif
         iwt     R4, #BSP_BRUSH_VSTATIC_ADDRESS
         with    R4
         add     R1
@@ -89,11 +251,18 @@ BrushStaticPresent:
         iwt     R1, #BSP_BRUSH_ENTITY_SLOT_COUNT
         add     R1
         sm      (BRUSH_CURRENT_SLOT), R0
-BrushStaticGeometryCall:
         jal     BrushBuildGeometryLinks
-.assert * - BrushStaticGeometryCall = 5, error, "Fly PVS JAL operand contract changed"
-        nop
         lm      R0, (BRUSH_OVERFLOW)
+.if .defined(PLAYABLE_MAP_ID) && .defined(BRUSH_SINGLE_BANK_STREAMS)
+        add     #0
+        bne     BrushBuildStaticLinksDone
+        nop
+        lm      R0, (BRUSH_TRANSFORM_CURSOR)
+        inc     R0
+        sm      (BRUSH_TRANSFORM_CURSOR), R0
+        bra     BrushStaticLoop
+        nop
+.else
         moves   R0, R0
         bne     BrushBuildStaticLinksDone
         nop
@@ -101,15 +270,17 @@ BrushStaticGeometryCall:
         inc     R0
         sm      (BRUSH_TRANSFORM_CURSOR), R0
         GSU_ABSOLUTE_GOTO BrushStaticLoop
+.endif
 BrushBuildStaticLinksDone:
-.if BSP_EXTERNAL_BSP_FLY_STATIC_COUNT
+.if BSP_EXTERNAL_BSP_STATIC_COUNT
         jal     BrushBuildExternalStaticLinks
-        nop
 .endif
         lm      R11, (BRUSH_STATIC_RETURN)
         ret
+.endif
         nop
 
+.if !(.defined(PLAYABLE_MAP_ID) && .defined(BRUSH_SINGLE_BANK_STREAMS))
 .segment "GSU_TEXTURE_TAIL_CODE"
 
 BrushLoadDirectSafety:
@@ -133,6 +304,7 @@ BrushDirectSafeGroup:
         lm      R0, (BRUSH_ARB_TOKEN_START)
         sm      (BRUSH_TOKEN_CURSOR), R0
         GSU_ABSOLUTE_GOTO BrushArbiterDirectGroup
+.endif
 
 ; Reserved cold overlay window; the supported lightmapped path owns the
 ; per-pixel arbitration code below.
@@ -168,6 +340,97 @@ TurbulenceLightmapLoadRegs:
         iwt     R8, #GSU_TEXTURE_COORD_MAP_OFFSET
         with    R8
         add     R3
+.ifdef PLAYABLE_PAIRED_CARRY_TABLE
+        lm      R11, (TEXTURE_ROM_ADDRESS)
+        lm      R13, (GSU_TURBULENCE_TABLE_BASE_OFFSET)
+        ; Compute loop stop X once per block (END_X+1 on final/singleton blocks,
+        ; else TEXTURE_SIGN_S <= END_X), freeing R7 to hold the warp mask.
+        lm      R9, (TEXTURE_SPAN_END_X)
+        from    R3
+        cmp     R9
+        beq     @TurbulenceStopAtEnd
+        inc     R9
+        lm      R0, (TEXTURE_SIGN_S)
+        add     #0
+        bmi     @TurbulenceStopAtEnd
+        nop
+        move    R9, R0
+@TurbulenceStopAtEnd:
+        ; Wrap after adding the phase. The old second copy of the
+        ; 128-byte sine is available for paired span carry words.
+        .assert GSU_TURBULENCE_TABLE_OFFSET = $0200, error, "Warp mask needs a page-aligned base"
+        iwt     R7, #$027f
+TurbulenceFastPixelLoop:
+        from    R5
+        lsr
+        lsr
+        lsr
+        lsr
+        lob
+        add     R13
+        to      R1
+        and     R7
+        from    R6
+        lsr
+        lsr
+        lsr
+        lsr
+        lob
+        add     R13
+        to      R4
+        and     R7
+        moveb   R0, (R4)
+        moveb   R12, (R1)
+        ; Reuse R1 = #$03F0 for both S and T masks and hide R12 warp RAM latency.
+        add     R5
+        iwt     R1, #$03F0
+        and     R1
+        lsr
+        lsr
+        lsr
+        lsr
+        move    R5, R0
+        from    R6
+        add     R12
+        and     R1
+        add     R0
+        add     R0
+        add     R5
+        to      R14                     ; gsu-lint: allow-r14-rom-buffer
+        add     R11
+        ; Hide 5-cycle ROM fetch latency behind screen-X load + pointer bump.
+        movew   R1, (R8)
+        inc     R8
+        getb
+        color
+        plot
+        inc     R3
+        movew   R5, (R10)
+        inc     R10
+        inc     R10
+        movew   R6, (R10)
+        inc     R10
+        from    R3
+        cmp     R9
+        bne     TurbulenceFastPixelLoop
+        inc     R10
+.if .defined(PLAYABLE_MAP_ID) && .defined(BRUSH_SINGLE_BANK_STREAMS) && .defined(PLAYABLE_EMPTY_COMPOSED) && .defined(PLAYABLE_PAIRED_WORLD_CODE) && ((BSP_RENDER_SCALE = 2) || ((BSP_RENDER_SCALE = 3) && .defined(PLAYABLE_E1M1_SHADED_PROJECTOR))) && .defined(PLAYABLE_PAIRED_CACHED_SHORT_SPANS) && .defined(PLAYABLE_PAIRED_TEXEL_REUSE) && (BSP_COMPOSED_CACHE_SELECTED_FACE_COUNT = 0) && .defined(PLAYABLE_SHORT_LIGHTMAP_CARRY) && .defined(PLAYABLE_PAIRED_FAST_INTERPOLATION) && (BSP_WORLD_LIGHTMAP_CLOSED_GRID_PROVEN) && (BSP_WORLD_LIGHTMAP_CLOSED_GRID_PROVEN <> 0)
+TURBULENCE_CACHED_T4_LOOP = 1
+.endif
+        lm      R7, (TEXTURE_SPAN_END_X)
+        from    R7
+        cmp     R3
+        bcs     @TurbulenceNextBlock
+        nop
+.ifdef TURBULENCE_CACHED_T4_LOOP
+        GSU_ABSOLUTE_GOTO TurbulenceRowDone
+.else
+        GSU_ABSOLUTE_GOTO TextureLightmapSpanDone
+.endif
+@TurbulenceNextBlock:
+        sm      (TEXTURE_SPAN_X), R3
+        move    R0, R3
+.else
         lm      R7, (TEXTURE_SPAN_END_X)
         lm      R9, (TEXTURE_SIGN_S)
         lm      R11, (TEXTURE_ROM_ADDRESS)
@@ -175,19 +438,17 @@ TurbulenceLightmapLoadRegs:
 TurbulenceFastPixelLoop:
         ibt     R4, #(BSP_TURBULENCE_CYCLE-1)
         from    R5
-        add     R5
-        add     R0
-        add     R0
-        add     R0
-        hib
+        lsr
+        lsr
+        lsr
+        lsr
         to      R12
         and     R4
         from    R6
-        add     R6
-        add     R0
-        add     R0
-        add     R0
-        hib
+        lsr
+        lsr
+        lsr
+        lsr
         and     R4
         to      R1
         add     R13
@@ -197,11 +458,10 @@ TurbulenceFastPixelLoop:
         moveb   R0, (R1)
         moveb   R12, (R4)
         add     R5
-        add     R0
-        add     R0
-        add     R0
-        add     R0
-        hib
+        lsr
+        lsr
+        lsr
+        lsr
         ibt     R1, #(BSP_TURBULENCE_TEXTURE_SIZE-1)
         to      R5
         and     R1
@@ -215,7 +475,7 @@ TurbulenceFastPixelLoop:
         to      R14                     ; gsu-lint: allow-r14-rom-buffer
         add     R11
         ; Hide 5-cycle ROM fetch latency behind screen-X load + pointer bump.
-        moveb   R1, (R8)
+        movew   R1, (R8)
         inc     R8
         getb
         color
@@ -237,6 +497,7 @@ TurbulenceFastContinue:
         inc     R10
         sm      (TEXTURE_SPAN_X), R3
         move    R0, R3
+.endif
 .else
         ; R2, R3, R7, R8, R9, R10, R11, and R13 remain untouched for albedo
         ; callers. Load the phase-adjusted warp base once and fetch both
@@ -336,6 +597,178 @@ TurbulenceLightmapContinue:
 TurbulenceLightmapCheckBlock:
         sm      (TEXTURE_SPAN_S), R5
         sm      (TEXTURE_SPAN_T), R6
+.if .defined(PLAYABLE_MAP_ID) && .defined(BRUSH_SINGLE_BANK_STREAMS) && .defined(PLAYABLE_SHORT_LIGHTMAP_CARRY)
+        lm      R10, (GSU_TEXTURE_ENDPOINT_READ_PTR_OFFSET)
+        moves   R10, R10
+        beq     TurbulenceLightmapBlockFallback
+        nop
+        from    R7
+        to      R4
+        sub     R0
+TurbulenceBufferedBlockReady:
+        to      R1
+        from    R4
+        sub     #8
+        bmi     TurbulenceFinalShort
+        nop
+        beq     :+
+        dec     R1
+        to      R1
+        add     #8
+:       sm      (TEXTURE_SIGN_S), R1
+        movew   R11, (R10)
+        inc     R10
+        inc     R10
+        movew   R0, (R10)
+        inc     R10
+        inc     R10
+        sm      (GSU_TEXTURE_ENDPOINT_READ_PTR_OFFSET), R10
+        sub     R6
+        iwt     R6, #$2000
+        to      R8
+        lmult
+        move    R3, R4
+        move    R2, R8
+        from    R11
+        sub     R5
+        to      R7
+        lmult
+        move    R9, R4
+        lm      R6, (TEXTURE_SPAN_T)
+        move    R1, R7
+        ibt     R12, #8
+        iwt     R10, #GSU_TEXTURE_BLOCK_COORDS_OFFSET+4
+        iwt     R13, #TurbulenceCoordLoop
+TurbulenceCoordLoop:
+        with    R1
+        add     R9
+        with    R5
+        adc     R7
+        movew   (R10), R5
+        inc     R10
+        inc     R10
+        with    R2
+        add     R3
+        with    R6
+        adc     R8
+        movew   (R10), R6
+        inc     R10
+        loop
+        inc     R10
+        lm      R5, (TEXTURE_SPAN_S)
+        lm      R6, (TEXTURE_SPAN_T)
+        iwt     R10, #GSU_TEXTURE_BLOCK_COORDS_OFFSET+4
+        GSU_ABSOLUTE_GOTO TurbulenceLightmapLoadRegs
+TurbulenceLightmapBlockFallback:
+        GSU_ABSOLUTE_GOTO TextureLightmapBlockSetup
+TurbulenceFinalShort:
+        ibt     R0, #$FF
+        sm      (TEXTURE_SIGN_S), R0
+        movew   R11, (R10)
+        inc     R10
+        inc     R10
+        movew   R8, (R10)
+        inc     R10
+        inc     R10
+        sm      (GSU_TEXTURE_ENDPOINT_READ_PTR_OFFSET), R10
+        from    R4
+        sub     #3
+        bmi     TurbulenceFinalOneOrTwo
+        nop
+        sm      (TEXTURE_SPAN_DEN), R4
+        sm      (TEXTURE_BLOCK_END_T), R8
+        move    R5, R11
+        move    R0, R4
+        GSU_ABSOLUTE_GOTO TextureLightmapShortCarrySetup
+TurbulenceFinalOneOrTwo:
+        iwt     R10, #GSU_TEXTURE_BLOCK_COORDS_OFFSET+4
+        dec     R4
+        beq     @StoreEnd
+        nop
+        from    R11
+        sub     R5
+        asr
+        bpl     :+
+        nop
+        adc     #0
+:       add     R5
+        movew   (R10), R0
+        inc     R10
+        inc     R10
+        from    R8
+        sub     R6
+        asr
+        bpl     :+
+        nop
+        adc     #0
+:       add     R6
+        movew   (R10), R0
+        inc     R10
+        inc     R10
+@StoreEnd:
+        movew   (R10), R11
+        inc     R10
+        inc     R10
+        movew   (R10), R8
+        iwt     R10, #GSU_TEXTURE_BLOCK_COORDS_OFFSET+4
+        GSU_ABSOLUTE_GOTO TurbulenceLightmapLoadRegs
+.ifdef TURBULENCE_CACHED_T4_LOOP
+TurbulenceRowDone:
+        lm      R11, (TEXTURE_SPAN_RETURN)
+        iwt     R0, #T4ReplayOrdinaryNext
+        cmp     R11
+        beq     TurbulenceT4NextRow
+        nop
+        jmp     R11
+        nop
+TurbulenceT4NextRow:
+        lm      R2, (CONVEX_RASTER_Y)
+        lm      R10, (CONVEX_FORWARD_PTR)
+        lm      R4, (TEXTURE_LIGHTMAP_FAST_ROUTINE)
+@Scan:
+        dec     R4
+        beq     TurbulenceT4ChunkDone
+        inc     R2
+        movew   R0, (R10)
+        inc     R10
+        inc     R10
+        movew   R7, (R10)
+        inc     R10
+        from    R7
+        to      R1
+        sub     R0
+        bmi     @Scan
+        inc     R10
+        iwt     R5, #GSU_TEXTURE_COORD_MAP_OFFSET
+        with    R5
+        add     R2
+        moveb   R3, (R5)
+        sm      (CONVEX_FORWARD_PTR), R10
+        sm      (CONVEX_RASTER_Y), R2
+        sm      (TEXTURE_LIGHTMAP_FAST_ROUTINE), R4
+        sm      (TEXTURE_PLOT_Y), R3
+        sm      (TEXTURE_SPAN_X), R0
+        sm      (TEXTURE_SPAN_END_X), R7
+        move    R4, R1
+        lm      R10, (GSU_TEXTURE_ENDPOINT_READ_PTR_OFFSET)
+        movew   R5, (R10)
+        inc     R10
+        inc     R10
+        movew   R6, (R10)
+        inc     R10
+        moves   R4, R4
+        beq     TurbulenceSinglePixel
+        inc     R10
+        sm      (TEXTURE_SPAN_S), R5
+        sm      (TEXTURE_SPAN_T), R6
+        GSU_ABSOLUTE_GOTO TurbulenceBufferedBlockReady
+TurbulenceSinglePixel:
+        sm      (GSU_TEXTURE_ENDPOINT_READ_PTR_OFFSET), R10
+        GSU_ABSOLUTE_GOTO TurbulenceLightmapLoadRegs
+TurbulenceT4ChunkDone:
+        GSU_ABSOLUTE_GOTO T4ReplayBufferedExit
+.endif
+.else
         to      R4
         add     #8
         lm      R1, (TEXTURE_SPAN_END_X)
@@ -387,9 +820,8 @@ TurbulenceCoordLoop:
         adc     R8
         movew   (R10), R6
         inc     R10
-        inc     R10
         loop
-        nop
+        inc     R10
         lm      R5, (TEXTURE_SPAN_S)
         lm      R6, (TEXTURE_SPAN_T)
         iwt     R10, #GSU_TEXTURE_BLOCK_COORDS_OFFSET+4
@@ -400,10 +832,17 @@ TurbulenceCoordLoop:
 .endif
 TurbulenceLightmapBlockFallback:
         GSU_ABSOLUTE_GOTO TextureLightmapBlockSetup
+.endif
 GSU_CACHE_KERNEL_END TurbulenceCachedSpan
 
+.if .defined(PLAYABLE_MAP_ID) && .defined(BRUSH_SINGLE_BANK_STREAMS)
+.assert (.loword(TurbulenceCachedSpan) & $000F) = 0, lderror, "Relocated turbulence cache entry not 16-byte aligned"
+.else
 .assert .loword(TurbulenceCachedSpan) = $3E80, lderror, "Relocated turbulence cache entry moved"
+.endif
 .assert (* - TurbulenceCachedSpan) <= GSU_CACHE_BYTES, error, "Turbulence cached span exceeds one 512B cache window"
+
+.if !(.defined(PLAYABLE_MAP_ID) && .defined(BRUSH_SINGLE_BANK_STREAMS))
 
 ; Reuse only private state published by a preceding cached block in this
 ; same invariant span. First blocks and per-block proofs retain every guard.
@@ -496,6 +935,7 @@ BrushCachedSpanPublish:
         GSU_ABSOLUTE_GOTO BrushCachedPrimeCoordinateBlock
 .else
         GSU_ABSOLUTE_GOTO BrushCachedBuildCoordinateBlockRegisters
+.endif
 .endif
 ; Disjoint brush spans bypass the world row replay's cache restore. Their edge
 ; and material preparation can leave another window resident. Restore once
@@ -866,7 +1306,7 @@ BrushCachedDepthUnitRise:
         lm      R5, (TEXTURE_BASE_DEPTH)
         move    R0, R13
         BSP_SCALE_LOGICAL_TO_Q7 R0
-        iwt     R1, #64
+        ibt     R1, #64
         add     R1
         lm      R2, (CONVEX_MAX_X)
         cmp     R2
@@ -876,6 +1316,7 @@ BrushCachedDepthUnitRise:
         nop                             ; Retain the unit-rise ready anchor.
 BrushCachedDepthUnitRiseReady:
         GSU_ABSOLUTE_GOTO BrushCachedDepthReady
+        .res 3, $01                     ; Unreachable; retain exact 27-byte footprint.
 
 BrushCachedDepthUnitRiseEnd:
 .assert .loword(BrushCachedDepthUnitRise) = $8BCE, lderror, "Unit-rise controller moved existing brush instructions"

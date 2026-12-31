@@ -8,7 +8,7 @@
 DynamicBrushOverlayStart:
 
 .include "DynamicBrushMerge.sgs"
-.include "FlyWorldMaskClaims.sgs"
+.include "WorldMaskClaims.sgs"
 .include "DynamicBrushRaster.sgs"
 .include "DynamicBrushArbiter.sgs"
 .include "DynamicBrushArbiterSpan.sgs"
@@ -100,6 +100,15 @@ ClearFreshX3World:
         nop
 .assert * - ClearFreshX3World <= $10, error, "X3 background setup exceeds the retired entry window"
         .res    $10 - (* - ClearFreshX3World)
+.elseif .defined(PLAYABLE_MAP_ID) && BSP_QUAKEC_GAMEPLAY && (BSP_RENDER_SCALE = 2)
+.export ClearFreshX2World
+ClearFreshX2World:
+        GSU_RAMBANK0
+        move    R10, R0
+        iwt     R12, #(BSP_VIEW_STAGE_BYTES / 4)
+        GSU_ABSOLUTE_GOTO ClearFreshX2PairSetup
+.assert * - ClearFreshX2World <= $10, error, "X2 background setup exceeds the retired entry window"
+        .res    $10 - (* - ClearFreshX2World)
 .else
         .res    $10
 .endif
@@ -108,6 +117,12 @@ GSU_BrushTextureLightmapCode:
         move    R0, #1
 
 BrushRendererStart:
+        ; A reused packet can skip the selector and leave RAMB at zero.
+        ; Select the data bank before either store can patch live code.
+        ; R0 still carries the render mode through the bank switch.
+        move    R2, #1
+        from    R2
+        ramb
         sm      (TEXTURE_RENDER_MODE), R0
         iwt     R1, #BrushArbiterSpanAlbedo
         dec     R0
@@ -117,9 +132,6 @@ BrushRendererStart:
 BrushRendererComposeReady:
         sm      (BRUSH_ARBITER_COMPOSE_ROUTINE), R1
         jal     TexturePublishOrdinaryQ12Routes
-        nop
-        move    R0, #1
-        ramb
         move    R0, #$11
         cmode
         iwt     R10, #COMMAND+12
@@ -231,7 +243,7 @@ ClearFreshX3Word:
         .res    $10
 .endif
 BrushRenderMixedFast:
-.if .defined(PLAYABLE_RESIDENT_WORLD) && (BSP_RENDER_SCALE = 2)
+.if .defined(PLAYABLE_RESIDENT_WORLD) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_RESIDENT_WORLD_X3))
         jal     BrushRenderResidentWorld
 .else
         jal     BrushRenderMixedTokens
@@ -245,6 +257,11 @@ BrushRenderMixedReturned:
         nop
         .res GSU_T4_BRUSH_FALLBACK_OFFSET - GSU_BRUSH_CODE_OFFSET - (* - DynamicBrushOverlayStart), $01
 BrushRenderFallbackWorld:
+.if .defined(PLAYABLE_RESIDENT_WORLD) && .defined(PLAYABLE_RESIDENT_WORLD_X3) && .defined(PLAYABLE_MAP_ID) && BSP_QUAKEC_GAMEPLAY && (BSP_RENDER_SCALE = 3)
+        iwt     R9, #.loword(@AfterClear)
+        GSU_ABSOLUTE_GOTO ClearFreshX3World
+@AfterClear:
+.endif
         jal     TextureRenderFaces
         nop
         bra     BrushRenderComplete
@@ -263,6 +280,7 @@ BrushRenderComplete:
 
 .include "PacketViewCache.sgs"
 
+.if GSU_RENDERER_TELEMETRY
 ; Test-only coverage entry is cold and fits the always-loaded overlay. Keeping
 ; it here leaves the production GSUCODE cache layout independent of diagnostics.
 GSU_CACHE_KERNEL_BEGIN GSU_CoverageCode
@@ -327,6 +345,7 @@ CoverageColorModeReady:
         stop
         nop
 GSU_CACHE_KERNEL_END GSU_CoverageCode
+.endif
 
 .include "TextureColdSpanSetup.sgs"
 

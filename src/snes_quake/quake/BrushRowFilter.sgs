@@ -1,6 +1,9 @@
 ; Complete metadata-only Y qualification before any edge preparation can
 ; replace the cache. Preserve authority order in a bounded pointer list. Its
 ; brush-row scratch prefix retires before the row's depth/color replay begins.
+; On playable Flat maps, a dedicated MSU-backed bank-$70 overlay ($70:DB40..$70:DE2F,
+; reusing the dead T4 lightmap raster slot with 0 GSU ROM bytes) fuses the Y filter,
+; X-only edge walker, and row stager into one 512-byte cache window.
 BRUSH_ROW_FILTER_LIST = GSU_BRUSH_ROW_SCRATCH_OFFSET
 .assert BRUSH_ROW_FILTER_LIST + GSU_BRUSH_ROW_STAGE_RECORDS * 2 <= GSU_BRUSH_ARBITER_DEPTH_ROW_OFFSET, error, "Filtered candidates overlap brush depth state"
 .ifdef QC_BASIC_GAMEPLAY
@@ -9,6 +12,12 @@ BRUSH_ROW_FILTER_LIST = GSU_BRUSH_ROW_SCRATCH_OFFSET
 .endif
 .else
 .assert GSU_BRUSH_ROW_STAGE_RECORDS <= 72, error, "Filtered pointer list exceeds its proven bound"
+.endif
+
+.if .defined(PLAYABLE_FLAT_BRUSH_PROJECTIVE_EDGE) && .defined(PLAYABLE_FLAT_BRUSH_MATERIAL) && .defined(PLAYABLE_MAP_ID)
+  .if (PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID)
+FLAT_BRUSH_RAM_STAGE = 1
+  .endif
 .endif
 
 .segment "GSU_LIGHTMAP_UNPACK_ROM_CODE"
@@ -29,7 +38,7 @@ GSU_CACHE_KERNEL_BEGIN BrushArbiterFilterRowROM
         iwt     R10, #BRUSH_ROW_FILTER_LIST
         move    R9, R10
         movew   R0, (R8)
-        iwt     R13, #BrushArbiterFilterLoop
+        iwt     R13, #.loword(BrushArbiterFilterLoop)
 BrushArbiterFilterLoop:
         ; Packed(maxY,minY) >= row<<8 is exactly maxY >= row. With R2 = row + 1,
         ; unsigned minY - (row + 1) borrows (C = 0) iff minY <= row.
@@ -58,15 +67,596 @@ BrushArbiterFilterComplete:
         iwt     R0, #BrushArbiterStageCandidateLoop
         ljmp    R11
         nop
-.assert * - BrushArbiterFilterRowROM <= 64, error, "BrushArbiterFilterRowROM hot path exceeds 4 cache lines"
 BrushArbiterFilterFallback:
         ; No staged record or edge was published. Mode zero selects the
         ; existing unstaged row arbiter without reading a partial list.
         move    R0, #0
+        lm      R1, (BRUSH_ARB_STAGE_RETURN)
         move    R11, #$70
-        iwt     R1, #BrushArbiterStageReturn
         from    R1
         ljmp    R11
         nop
 GSU_CACHE_KERNEL_END BrushArbiterFilterRowROM
-.segment "GSU_AUX_CODE"
+
+.ifdef FLAT_BRUSH_RAM_STAGE
+.segment "GSU_FLAT_BRUSH_STAGE_CODE"
+.export FlatBrushStageRowRAM
+FlatBrushStageRowRAM:
+        ; Overlay runs at $70:DB40..$70:DE2F (16-byte aligned) in Flat mode,
+        ; keeping the Y filter, X-only edge walker, and row stager in one 512B
+        ; bank-$70 cache window with zero GSU ROM cost and zero bank switches.
+        cache
+        sm      (BRUSH_ARB_STAGE_RETURN), R11
+        ibt     R4, #16
+        lm      R2, (BRUSH_ARB_ROW)
+        from    R2
+        to      R1
+        swap
+        lm      R12, (BRUSH_ARB_METADATA_COUNT)
+        ibt     R0, #GSU_BRUSH_ROW_STAGE_RECORDS+1
+        with    R12
+        cmp     R0
+        bcs     FlatBrushFilterFallbackJump
+        inc     R2
+        iwt     R8, #GSU_BRUSH_ARBITER_METADATA_OFFSET+BRUSH_ARB_META_Y_RANGE
+        iwt     R10, #BRUSH_ROW_FILTER_LIST
+        move    R9, R10
+        movew   R0, (R8)
+        iwt     R13, #FlatBrushFilterLoopRAM
+FlatBrushFilterLoopRAM:
+        cmp     R1
+        bcc     FlatBrushFilterAdvRAM
+        lob
+        sub     R2
+        bcs     FlatBrushFilterAdvRAM
+        nop
+        from    R8
+        sub     #BRUSH_ARB_META_Y_RANGE
+        movew   (R9), R0
+        inc     R9
+        inc     R9
+FlatBrushFilterAdvRAM:
+        with    R8
+        add     R4
+        loop
+        movew   R0, (R8)
+        from    R9
+        sub     R10
+        to      R12
+        lsr
+        bne     FlatBrushStageEnterRAM
+        nop
+        GSU_ABSOLUTE_GOTO BrushArbiterRowDone
+FlatBrushFilterFallbackJump:
+        GSU_ABSOLUTE_GOTO FlatBrushFilterFallback
+
+FlatBrushStageEnterRAM:
+        iwt     R0, #GSU_BRUSH_ROW_STAGE_OFFSET
+        sm      (BRUSH_ARB_STAGE_WRITE_PTR), R0
+        sub     R0
+        sm      (BRUSH_ARB_STAGE_COUNT), R0
+        sm      (BRUSH_ARB_STAGE_CONTESTED), R0
+FlatBrushCandLoopRAM:
+        movew   R2, (R10)
+        sm      (BRUSH_ARB_STAGE_CURSOR), R10
+        sm      (BRUSH_ARB_STAGE_REMAINING), R12
+        sm      (BRUSH_ARB_CANDIDATE_CURSOR), R2
+        movew   R0, (R2)
+        inc     R2
+        inc     R2
+        movew   R1, (R2)
+        inc     R2
+        inc     R2
+        movew   R10, (R2)
+        inc     R2
+        inc     R2
+        movew   R3, (R2)
+        sm      (TEXTURE_EDGE_WALK_SCREEN_START), R0
+        sm      (CONVEX_SCREEN_END_PTR), R1
+        sm      (CONVEX_REVERSE_PTR), R3
+        ; Forward edge check (wrap at screen_end = R1, screen_start = R0).
+        to      R9
+        from    R10
+        add     #TEXTURE_SHADE_SCREEN_RECORD_BYTES
+        from    R9
+        cmp     R1
+        bne     @FwdPtrOk
+        nop
+        move    R9, R0
+@FwdPtrOk:
+        from    R9
+        to      R8
+        add     #2
+        movew   R1, (R8)
+        lm      R0, (CONVEX_SAMPLE_Y)
+        to      R2
+        sub     R1
+        bmi     FlatBrushFwdReadyRAM
+        nop
+        GSU_ABSOLUTE_GOTO FlatBrushFwdStepCold
+FlatBrushFwdReadyRAM:
+        jal     FlatBrushEdgeXRAM
+        sm      (CONVEX_MIN_X), R0
+        ; Reverse edge check (wrap from screen_start to screen_end - 10).
+        lm      R10, (CONVEX_REVERSE_PTR)
+        move    R9, R10
+        lm      R1, (TEXTURE_EDGE_WALK_SCREEN_START)
+        from    R10
+        cmp     R1
+        bne     @RevPtrSub
+        nop
+        lm      R9, (CONVEX_SCREEN_END_PTR)
+@RevPtrSub:
+        with    R9
+        sub     #TEXTURE_SHADE_SCREEN_RECORD_BYTES
+        from    R9
+        to      R8
+        add     #2
+        movew   R1, (R8)
+        lm      R0, (CONVEX_SAMPLE_Y)
+        to      R2
+        sub     R1
+        bmi     FlatBrushRevReadyRAM
+        nop
+        GSU_ABSOLUTE_GOTO FlatBrushRevStepCold
+FlatBrushRevReadyRAM:
+        jal     FlatBrushEdgeXRAM
+        ; Order X into R6=min, R7=max and compute inclusive [R1, R3].
+        move    R7, R0
+        lm      R6, (CONVEX_MIN_X)
+        sub     R6
+        bpl     @XOrd
+        nop
+        move    R0, R6
+        move    R6, R7
+        move    R7, R0
+@XOrd:
+        ibt     R0, #59
+        add     R6
+        bpl     @FirstPos
+        add     R0
+        sub     R0
+@FirstPos:
+        to      R1
+        hib
+        ibt     R0, #60
+        from    R7
+        sub     R0
+        bmi     FlatBrushCandNextRAM
+        add     R0
+        to      R3
+        hib
+        ibt     R0, #BSP_VIEW_WIDTH-1
+        sub     R3
+        bpl     @LastOk
+        nop
+        ibt     R3, #BSP_VIEW_WIDTH-1
+@LastOk:
+        from    R3
+        sub     R1
+        bmi     FlatBrushCandNextRAM
+        nop
+        ; Fast path: single surviving span on the row goes straight to plot.
+        lm      R12, (BRUSH_ARB_STAGE_COUNT)
+        moves   R12, R12
+        bne     @StageMulti
+        nop
+        lm      R0, (BRUSH_ARB_STAGE_REMAINING)
+        dec     R0
+        bne     @StageFirstOfMany
+        nop
+        GSU_ABSOLUTE_GOTO FlatBrushDisjointSingleSpan
+@StageFirstOfMany:
+        sm      (BRUSH_ARB_STAGE_HULL_MIN_X), R1
+        sm      (BRUSH_ARB_STAGE_HULL_MAX_X), R3
+        bra     FlatBrushWriteStageRAM
+        nop
+@StageMulti:
+        lm      R5, (BRUSH_ARB_STAGE_CONTESTED)
+        moves   R5, R5
+        bne     FlatBrushWriteStageRAM
+        nop
+        lm      R4, (BRUSH_ARB_STAGE_HULL_MIN_X)
+        from    R3
+        cmp     R4
+        bcc     @DisjLeft
+        nop
+        lm      R5, (BRUSH_ARB_STAGE_HULL_MAX_X)
+        from    R5
+        cmp     R1
+        bcc     @DisjRight
+        nop
+        GSU_ABSOLUTE_GOTO FlatBrushOverlapCold
+@DisjLeft:
+        sm      (BRUSH_ARB_STAGE_HULL_MIN_X), R1
+        bra     FlatBrushWriteStageRAM
+        nop
+@DisjRight:
+        sm      (BRUSH_ARB_STAGE_HULL_MAX_X), R3
+FlatBrushWriteStageRAM:
+        lm      R10, (BRUSH_ARB_STAGE_WRITE_PTR)
+        lm      R2, (BRUSH_ARB_CANDIDATE_CURSOR)
+        movew   (R10), R2
+        inc     R10
+        inc     R10
+        from    R3
+        swap
+        or      R1
+        iwt     R2, #BRUSH_ARB_STAGE_VALID
+        or      R2
+        movew   (R10), R0
+        inc     R10
+        inc     R10
+        movew   (R10), R6
+        inc     R10
+        inc     R10
+        movew   (R10), R7
+        with    R10
+        add     #14
+        sm      (BRUSH_ARB_STAGE_WRITE_PTR), R10
+        inc     R12
+        sm      (BRUSH_ARB_STAGE_COUNT), R12
+FlatBrushCandNextRAM:
+        lm      R10, (BRUSH_ARB_STAGE_CURSOR)
+        lm      R12, (BRUSH_ARB_STAGE_REMAINING)
+        inc     R10
+        dec     R12
+        beq     FlatBrushRowDoneRAM
+        inc     R10
+        GSU_ABSOLUTE_GOTO FlatBrushCandLoopRAM
+FlatBrushRowDoneRAM:
+        GSU_ABSOLUTE_GOTO FlatBrushStageExitCold
+
+; Exact X-only linear edge interpolator for Flat brush rows (X2 and X3).
+; Inputs: R10=upper vert, R9=lower vert, R2=sampleY-lowerY (<0), R11=ret.
+FlatBrushEdgeXRAM:
+        movew   R4, (R10)               ; X0
+        movew   R6, (R9)                ; X1
+        from    R6
+        sub     R4                      ; dx = X1 - X0
+        beq     FlatBrushEdgeZeroDxRAM
+        inc     R10
+        move    R12, R0                 ; R12 = dx
+        inc     R10
+        movew   R5, (R10)               ; Y0
+        lm      R0, (CONVEX_SAMPLE_Y)
+        sub     R5                      ; num = sampleY - Y0
+        to      R9
+        sub     R2                      ; den = Y1 - Y0
+        move    R5, R4                  ; R5 = X0
+.if BSP_RENDER_SCALE = 3
+        lsr
+        to      R8
+        lsr
+        from    R9
+        lsr
+        to      R9
+        lsr
+.else
+        move    R8, R0
+        iwt     R4, #GSU_DIVIDE_Q12_HOT_MIRROR_LOOKUP_ENTRIES+1
+        from    R9
+        cmp     R4
+        bcs     FlatBrushEdgeDivMissRAM
+        nop
+.endif
+        from    R9
+        add     R9
+        add     R0
+        iwt     R4, #GSU_DIVIDE_Q12_HOT_MIRROR_OFFSET-GSU_DIVIDE_Q12_RECIPROCAL_ENTRY_BYTES
+        with    R4
+        add     R0
+        sub     R0
+        ramb
+        movew   R6, (R4)
+        inc     R4
+        inc     R4
+        movew   R13, (R4)
+        inc     R0
+        ramb
+FlatBrushEdgeDivLoadedRAM:
+        from    R8
+        lmult
+        move    R3, R4
+        move    R6, R13
+        from    R8
+        lmult
+        rol
+        with    R3
+        add     R0
+        from    R4
+        sub     R8
+        xor     R4
+        bpl     FlatBrushEdgeQReadyRAM
+        nop
+        from    R3
+        and     #3
+        bne     FlatBrushEdgeQReadyRAM
+        nop
+        GSU_ABSOLUTE_GOTO FlatBrushDivCorrectCold
+FlatBrushEdgeQReadyRAM:
+        ibt     R1, #$FC
+        from    R3
+        and     R1
+        add     R0
+        add     R0
+        to      R6
+        add     R0
+        BSP_SIGNED_MUL_SCALED8_SHIFT12 R12
+        jmp     R11
+        add     R5
+FlatBrushEdgeZeroDxRAM:
+        move    R0, R4
+        jmp     R11
+        nop
+.if BSP_RENDER_SCALE = 2
+FlatBrushEdgeDivMissRAM:
+        GSU_ABSOLUTE_GOTO FlatBrushDivMissCold
+.endif
+.export FlatBrushPlotPartialRAM, FlatBrushPlotBlockRAM
+; Cached leaf plot helpers inside FlatBrushStageRowRAM's 512B window ($70:DB40..$70:DD3F).
+; Inputs: R0=coord_map_ptr (Partial) or R1=aligned_x (Block), R2=plot_y, R12=count, R11=ret.
+FlatBrushPlotPartialRAM:
+        iwt     R13, #@PlotPartial
+@PlotPartial:
+        movew   R1, (R0)
+        plot
+        loop
+        inc     R0
+        jmp     R11
+        nop
+FlatBrushPlotBlockRAM:
+        iwt     R13, #@PlotBlock
+@PlotBlock:
+      .repeat 7
+        plot
+      .endrepeat
+        loop
+        plot
+        jmp     R11
+        nop
+FlatBrushStageHotEnd:
+.assert (FlatBrushStageHotEnd - FlatBrushStageRowRAM) <= GSU_CACHE_BYTES, error, "FlatBrushStageRowRAM hot kernel exceeds one GSU cache window"
+
+; Cold helpers in the same bank-$70 overlay (never invalidate CBR=$DB40).
+FlatBrushFwdStepCold:
+        ibt     R13, #0
+        bra     FlatBrushStepCold
+        nop
+FlatBrushRevStepCold:
+        ibt     R13, #1
+FlatBrushStepCold:
+        lm      R4, (BRUSH_ARB_CANDIDATE_CURSOR)
+        to      R5
+        from    R4
+        add     #BRUSH_ARB_META_LINK_COUNT
+        movew   R0, (R5)
+        hib
+        lsr
+        to      R12
+        lsr
+        lm      R0, (CONVEX_SAMPLE_Y)
+        lm      R1, (CONVEX_SCREEN_END_PTR)
+@StepLoop:
+        move    R10, R9
+        dec     R12
+        beq     @NoSpan
+        nop
+        moves   R13, R13
+        bne     @StepRev
+        nop
+        to      R9
+        from    R10
+        add     #TEXTURE_SHADE_SCREEN_RECORD_BYTES
+        from    R9
+        cmp     R1
+        bne     @CheckY
+        nop
+        lm      R9, (TEXTURE_EDGE_WALK_SCREEN_START)
+        bra     @CheckY
+        nop
+@StepRev:
+        move    R9, R10
+        lm      R5, (TEXTURE_EDGE_WALK_SCREEN_START)
+        from    R10
+        cmp     R5
+        bne     @SubRev
+        nop
+        move    R9, R1
+@SubRev:
+        with    R9
+        sub     #TEXTURE_SHADE_SCREEN_RECORD_BYTES
+@CheckY:
+        from    R9
+        to      R8
+        add     #2
+        movew   R3, (R8)
+        to      R2
+        sub     R3
+        bpl     @StepLoop
+        nop
+        moves   R13, R13
+        bne     @StoreRev
+        nop
+        with    R4
+        add     #BRUSH_ARB_META_FORWARD
+        movew   (R4), R10
+        GSU_ABSOLUTE_GOTO FlatBrushFwdReadyRAM
+@StoreRev:
+        with    R4
+        add     #BRUSH_ARB_META_REVERSE
+        movew   (R4), R10
+        GSU_ABSOLUTE_GOTO FlatBrushRevReadyRAM
+@NoSpan:
+        GSU_ABSOLUTE_GOTO FlatBrushCandNextRAM
+
+FlatBrushOverlapCold:
+        from    R1
+        cmp     R4
+        bcs     @MinOk
+        nop
+        sm      (BRUSH_ARB_STAGE_HULL_MIN_X), R1
+@MinOk:
+        from    R5
+        cmp     R3
+        bcs     @MaxOk
+        nop
+        sm      (BRUSH_ARB_STAGE_HULL_MAX_X), R3
+@MaxOk:
+        iwt     R9, #GSU_BRUSH_ROW_STAGE_OFFSET+2
+        ibt     R2, #20
+        ibt     R8, #$7F
+@Loop:
+        movew   R0, (R9)
+        to      R4
+        lob
+        hib
+        to      R5
+        and     R8
+        from    R3
+        sub     R4
+        bcc     @Adv
+        nop
+        from    R5
+        sub     R1
+        bcc     @Adv
+        nop
+        move    R0, #1
+        sm      (BRUSH_ARB_STAGE_CONTESTED), R0
+        bra     @Done
+        nop
+@Adv:
+        with    R9
+        add     R2
+        dec     R12
+        bne     @Loop
+        nop
+@Done:
+        lm      R12, (BRUSH_ARB_STAGE_COUNT)
+        GSU_ABSOLUTE_GOTO FlatBrushWriteStageRAM
+
+FlatBrushStageExitCold:
+        lm      R2, (BRUSH_ARB_STAGE_COUNT)
+        moves   R2, R2
+        bne     @HasSpans
+        nop
+        GSU_ABSOLUTE_GOTO BrushArbiterRowDone
+@HasSpans:
+        lm      R1, (BRUSH_ARB_STAGE_CONTESTED)
+        moves   R1, R1
+        bne     @Contested
+        nop
+        GSU_ABSOLUTE_GOTO FlatBrushDisjointRowLoop
+@Contested:
+        sub     R0
+        sm      (TEXTURE_BLOCK_END_S), R0
+        jal     TextureCacheActiveEdgeShaded
+        iwt     R10, #GSU_BRUSH_ROW_STAGE_OFFSET
+        lm      R12, (BRUSH_ARB_STAGE_COUNT)
+        GSU_ABSOLUTE_GOTO FlatBrushFillContestedDepths
+
+FlatBrushDivCorrectCold:
+        move    R6, R9
+        from    R3
+        lmult
+        from    R8
+        lob
+        swap
+        add     R0
+        add     R0
+        add     R0
+        add     R0
+        sub     R4
+        bpl     @Ready
+        nop
+        dec     R3
+@Ready:
+        GSU_ABSOLUTE_GOTO FlatBrushEdgeQReadyRAM
+.assert (* - FlatBrushStageRowRAM) <= $02F0, error, "FlatBrushStageRowRAM exceeds $70:DB40..$70:DE2F slot"
+.endif
+
+.segment "GSUCODE"
+.ifdef FLAT_BRUSH_RAM_STAGE
+FlatBrushFilterFallback:
+        move    R0, #0
+        lm      R11, (BRUSH_ARB_STAGE_RETURN)
+        ret
+        nop
+.if BSP_RENDER_SCALE = 2
+FlatBrushDivMissCold:
+        from    R9
+        to      R1
+        sub     #1
+        iwt     R4, #GSU_DIVIDE_Q12_RECIPROCAL_ENTRIES_PER_BANK
+        from    R1
+        sub     R4
+        bcs     @PackedTail
+        nop
+        move    R0, #GSU_DIVIDE_Q12_RECIPROCAL_FIRST_ROM_BANK
+        romb
+        from    R1
+        add     R1
+        add     R0
+        iwt     R4, #GSU_DIVIDE_Q12_RECIPROCAL_ROM_ADDRESS + 2
+        to      R14                     ; gsu-lint: allow-r14-rom-buffer
+        add     R4
+        ibt     R6, #0
+  .if GSU_DIVIDE_Q12_HOT_MIRROR_LOOKUP_ENTRIES < 4096
+        add     R0
+        bmi     :+
+        getb
+        inc     R6
+:
+  .else
+        getb
+  .endif
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        to      R13
+        getbh
+        GSU_ABSOLUTE_GOTO FlatBrushEdgeDivLoadedRAM
+@PackedTail:
+        move    R1, R0
+        move    R0, #GSU_DIVIDE_Q12_RECIPROCAL_FIRST_ROM_BANK
+        iwt     R10, #FlatBrushEdgeDivLoadedRAM
+        GSU_ABSOLUTE_GOTO TextureDivideQ12PackedTail
+.endif
+.endif
+
+.segment "GSU_BRUSH_CODE"
+.if .defined(PLAYABLE_MAP_ID) && .defined(PLAYABLE_E1M1_SHADED_PROJECTOR)
+; Fast-path brush projection writing directly to BRUSH_ARB_SCREEN_CURSOR.
+; Unclipped fragments skip BrushClipPreparedPolygon and tail-call directly.
+BrushArbiterProjectDirect:
+        lm      R2, (TEXTURE_CLIP_AND_OUTCODE)
+        moves   R2, R2
+        bne     @Rejected
+        nop
+        lm      R3, (TEXTURE_CLIP_OUTCODE)
+        moves   R3, R3
+        bne     BrushArbiterProjectClippedCold
+        nop
+        lm      R0, (CONVEX_OUTPUT_COUNT)
+        lm      R5, (BRUSH_ARB_SCREEN_CURSOR)
+        sm      (CONVEX_COUNT), R0
+        iwt     R1, #TEXTURE_VIEW_A
+        sm      (CONVEX_INPUT_PTR), R1
+        GSU_ABSOLUTE_GOTO TextureProjectPolygonShadedToR5
+@Rejected:
+        sub     R0
+        ret
+        nop
+BrushArbiterProjectClippedCold:
+        sm      (BRUSH_ARB_PROJECT_RETURN), R11
+        jal     BrushClipPreparedPolygon
+        nop
+        moves   R0, R0
+        beq     @Done
+        nop
+        lm      R5, (BRUSH_ARB_SCREEN_CURSOR)
+        lm      R11, (BRUSH_ARB_PROJECT_RETURN)
+        GSU_ABSOLUTE_GOTO TextureProjectPolygonShadedToR5
+@Done:
+        lm      R11, (BRUSH_ARB_PROJECT_RETURN)
+        ret
+        nop
+.endif

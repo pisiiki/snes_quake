@@ -2,16 +2,74 @@
 import struct
 
 from snes_tooling.quake.quake_alias_format import HEADER, SPRITE_DIRECTORY
-from snes_tooling.quake.quake_playable_layout import HALFBANK, gsu_offset
+from snes_tooling.quake.quake_playable_layout import (
+    GSU_ROM_BYTES, HALFBANK, Placement, RomAllocationError, gsu_address, gsu_offset,
+)
+from snes_tooling.quake.quake_playable_maps import id_for
 
 PREFIX = "BSP_ALIAS_"
 VIRTUAL_BANK = 0x80
 CACHE_BYTES = 0x600
 
 
+def cache_bytes(module):
+    return 0xe00 if module == id_for("e1m2") else CACHE_BYTES
+
+
 def source_spans(layout, module):
     return sorted((int(name[len(PREFIX):]), span) for (owner, name), span in layout.spans.items()
                   if owner == module and name.startswith(PREFIX) and name[len(PREFIX):].isdigit())
+
+
+def plan_castle_sprite_copies(layout, module, data):
+    """Prefer the Ogre running cycle over infrequent teleport effects."""
+    import json
+    from snes_tooling.quake.quake_grunt_assets import CASTLE_OGRE
+
+    aliases = json.loads((data / "QuakeBSPAliasAssets.json").read_bytes())
+    ogre = aliases["instrumentation"]["modelNames"].index("progs/ogre.mdl")
+    return plan_sprite_copies(layout, module, max_bytes=768,
+                              long_poses={(ogre, frame) for frame in CASTLE_OGRE[2]})
+
+
+def plan_sprite_copies(layout, module, *, max_bytes=224, long_poses=()):
+    """Fit complete small models and selected over-limit poses into free ROM gaps."""
+    spans = source_spans(layout, module)
+    control = spans[0][1].payload
+    header = HEADER.unpack_from(control)
+    models = {}
+    selected = []
+    for i in range(header[4]):
+        row = SPRITE_DIRECTORY.unpack_from(control, header[10] + i * SPRITE_DIRECTORY.size)
+        frame = gsu_offset(row[0], row[2]), row[3] * row[4]
+        models.setdefault(row[1], []).append(frame)
+        # Match SPRITE_WRAM_ADMISSION_BYTES. A demand miss won't keep this raster.
+        if (row[1], row[7]) in long_poses and frame[1] > 0x740:
+            selected.append(frame)
+    chunks = [(i, s.original_offset) for i, s in spans
+              if i and layout.placements[s.key].storage == "msu" and len(s.payload) == HALFBANK]
+    rasters = {}
+    for frames in models.values():
+        if all(0 < size <= max_bytes for _, size in frames):
+            selected.extend(frames)
+    for offset, size in selected:
+        for index, base in chunks:
+            if base <= offset and offset + size <= base + HALFBANK:
+                key = (module, index, offset - base)
+                if rasters.setdefault(key, size) != size:
+                    raise ValueError("inconsistent sprite raster sizes")
+                break
+    copies = {}
+    previous = layout.allocator.intervals.copy()
+    try:
+        for key in sorted(rasters, key=lambda k: (-rasters[k], k)):
+            size = rasters[key]
+            target = layout.allocator.allocate(size, ("sprite", *key), low=0, high=GSU_ROM_BYTES)
+            copies[key] = Placement(target, size, "gsu")
+    except RomAllocationError:
+        layout.allocator.intervals[:] = previous
+        return {}
+    return copies
 
 
 def pixel_mapper(layout, module):
@@ -41,7 +99,9 @@ def pixel_mapper(layout, module):
         if placement.storage == "msu":
             if not 1 <= index < VIRTUAL_BANK or len(span.payload) != HALFBANK:
                 raise ValueError("invalid virtual sprite pixel chunk")
-            return VIRTUAL_BANK + index, offset - span.original_offset
+            relative = offset - span.original_offset
+            copy = getattr(layout, "sprite_copies", {}).get((module, index, relative))
+            return gsu_address(copy.offset) if copy else (VIRTUAL_BANK + index, relative)
         if placement.storage != "gsu":
             raise ValueError("resident sprite pixel chunk must be GSU-readable")
         return layout.relocate(module, bank, address)
@@ -60,11 +120,12 @@ def stream_files(layout, module):
     if header[:3] != (b"QBA1", 6, HEADER.size) or header[8] != len(spans):
         raise ValueError("streamed sprite header disagrees with its source spans")
     mapper = pixel_mapper(layout, module)
+    capacity = cache_bytes(module)
     for sprite in range(header[4]):
         row = SPRITE_DIRECTORY.unpack_from(spans[0][1].payload, header[10] + sprite * SPRITE_DIRECTORY.size)
         bank, address = mapper(row[0], row[2])
         extent = len(tail[1]) if tail is not None and bank == VIRTUAL_BANK + len(spans) else HALFBANK
-        if bank >= VIRTUAL_BANK and (not 0 < row[3] * row[4] <= CACHE_BYTES
+        if bank >= VIRTUAL_BANK and (not 0 < row[3] * row[4] <= capacity
                                     or address + row[3] * row[4] > extent):
             raise ValueError("streamed sprite raster exceeds its fixed cache/source extent")
     table = bytearray()
@@ -85,6 +146,19 @@ def stream_files(layout, module):
         table += struct.pack("<I", seek)
     if tail is not None:
         table += struct.pack("<I", 64 + 2 * tail[0])
+    extra_files = {}
+    pose_include = ""
+    if module in getattr(layout, "castle_poses", {}):
+        from snes_tooling.quake.quake_playable_layout import gsu_address
+        poses, offset = layout.castle_poses[module]
+        if len(table) != poses.first_bank * 4:
+            raise ValueError("castle pose chunks must follow the base QBA tail")
+        for chunk in range(0, len(poses.pixels), HALFBANK):
+            table += struct.pack("<I", 64 + 2 * (offset + chunk))
+        bank, address = gsu_address(layout.castle_pose_address)
+        pose_include = (f"CASTLE_POSE_DIRECTORY_BANK = {bank}\n"
+                        f"CASTLE_POSE_DIRECTORY_ADDRESS = {address}\n")
+        extra_files["Data/PlayableCastlePoseRows.bin"] = poses.frames
     include = ("; Generated final-module sprite stream binding; source baselines omit it.\n"
         ".ifndef __QUAKE_PLAYABLE_SPRITE_STREAM_I__\n"
         "__QUAKE_PLAYABLE_SPRITE_STREAM_I__ = 1\n"
@@ -94,6 +168,7 @@ def stream_files(layout, module):
         +
         f"SPRITE_STREAM_BANK_COUNT = {len(table) // 4}\n"
         "SPRITE_STREAM_BANK_RECORD_BYTES = 4\n"
+        + pose_include +
         ".endif\n").encode("ascii")
-    return {"Data/QuakeBSPPlayableSpriteStream.i": include,
+    return {**extra_files, "Data/QuakeBSPPlayableSpriteStream.i": include,
             "Data/QuakeBSPPlayableSpriteStream.bin": bytes(table)}

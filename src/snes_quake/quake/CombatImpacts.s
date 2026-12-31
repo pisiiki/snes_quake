@@ -134,12 +134,25 @@ CombatImpactSpikeBlood:
         lda     f:nails+NAIL_DELTA+2*I,x
         sta     a:qce+QC_GRUNT_DROP+QC_FIELD_VELOCITY+2*I
         .endrepeat
+.ifdef QC_TRAP_WALL
+        jsl     QCSpikeDamage
+.else
         lda     #9*64
+.endif
         sta     a:qcg+8
         lda     #4096
         sta     z:qc_budget
+.ifdef QC_CASTLE_FOG_ROW
+        ; The new visual callback must not change subsequent castle shots or AI.
+        lda     a:shot_rng
+        pha
+.endif
         lda     #QC_NAIL_BLOOD
         jsr     QuakeCInvokeOuter
+.ifdef QC_CASTLE_FOG_ROW
+        pla
+        sta     a:shot_rng
+.endif
         plx
         rts
 .popseg
@@ -182,7 +195,11 @@ CombatImpactTick:
         lda     a:impact_active
         beq     @Done
         ldx     #0
-@Scan:  lda     a:impact_records+IMPACT_LIFE,x
+@Scan:
+.ifdef QC_CASTLE_EMITTERS
+        QC_YIELD_COORDINATE_STREAM
+.endif
+        lda     a:impact_records+IMPACT_LIFE,x
         beq     @Next
         dec     a:impact_records+IMPACT_LIFE,x
         beq     @Expired
@@ -231,7 +248,7 @@ CombatImpactStage:
         bne     :+
         jmp     @Next
 :
-        cpx     #GSU_ALIAS_LIVE_COUNT*GSU_GRUNT_POSE_BYTES
+        cpx     #GSU_ALIAS_TRANSIENT_COUNT*GSU_GRUNT_POSE_BYTES
         bcc     :+
         rtl
 :
@@ -242,7 +259,11 @@ CombatImpactStage:
         clc
         adc     a:impact_records+IMPACT_ROW,y
         sec
+.ifdef QC_CASTLE_FOG_ROW
+        sbc     #QC_CASTLE_FOG_ROW
+.else
         sbc     #QC_EXPLOSION_ROW
+.endif
         ora     #$fe00
         sta     f:GSU_LIVE_POSE_ADDRESS,x
         .repeat 3, I

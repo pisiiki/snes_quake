@@ -138,62 +138,69 @@ IndustrialBulkImage:
         mov     CPUIO0,CPUIO0
         mov     CPUIO1,CPUIO1
         call    !IndustrialReceiveByte            ; Snapshot ready, no payload consumed.
+        inc     x                                 ; X holds expected next token.
 @Chunk:
-        ; At most 84 complete packets fit before Y would wrap.
-        mov     a,transfer_count+1
-        bne     @FullChunk
+        ; At most 84 complete packets (252 bytes) fit in one wrap-to-zero Y pass.
         mov     a,transfer_count
+        mov     y,transfer_count+1
+        bne     @FullChunk
         cmp     a,#252
-        bcc     @TailChunk
+        bcs     @FullChunk
+        mov     transfer_count,#0
+        bra     @SetupChunk
 @FullChunk:
         setc
-        mov     a,transfer_count
         sbc     a,#252
         mov     transfer_count,a
         bcs     :+
         dec     transfer_count+1
-:       mov     transfer_mask,#84
-        bra     @BulkPacket
-@TailChunk:
-        push    x
-        mov     x,#3
-        div     ya,x                    ; Y begins at zero, and the length is divisible by three.
-        pop     x
+:       mov     a,#252
+@SetupChunk:
         mov     transfer_mask,a
-        mov     transfer_count,#0
+        eor     a,#$ff
+        inc     a                       ; a = 256 - chunk_len (4..253)
+        mov     y,a
+        clrc
+        mov     a,transfer_ptr
+        adc     a,transfer_mask         ; Advance ptr; lo(ptr+len) == lo(ptr-y).
+        mov     transfer_ptr,a
+        mov     @St0+1,a
+        mov     @St1+1,a
+        mov     @St2+1,a
+        mov     a,transfer_ptr+1
+        bcc     :+
+        inc     a
+:       mov     transfer_ptr+1,a
+        dec     a                       ; hi(ptr+len-256) == hi(ptr-y).
+        mov     @St0+2,a
+        mov     @St1+2,a
+        mov     @St2+2,a
 @BulkPacket:
         cmp     x,CPUIO3
-        beq     @BulkPacket
-        mov     x,CPUIO3
+        bne     @BulkPacket
         mov     a,CPUIO0
-        mov     [transfer_ptr]+y,a
+@St0:   mov     !$0000+y,a
         inc     y
         mov     a,CPUIO1
-        mov     [transfer_ptr]+y,a
+@St1:   mov     !$0000+y,a
         inc     y
         mov     a,CPUIO2
         mov     CPUIO3,x                 ; All lanes are latched once the echo is visible.
-        mov     [transfer_ptr]+y,a
+        inc     x
+@St2:   mov     !$0000+y,a
         inc     y
-        dbnz    transfer_mask,@BulkPacket
+        bne     @BulkPacket
         mov     a,transfer_count
         or      a,transfer_count+1
-        beq     @BulkEnd
-        clrc
-        mov     a,transfer_ptr
-        adc     a,#252
-        mov     transfer_ptr,a
-        bcc     :+
-        inc     transfer_ptr+1
-:       mov     y,#0
-        bra     @Chunk
+        bne     @Chunk
 @BulkEnd:
         ; The transfer loop leaves DSPADDR on KOF.
         mov     DSPDATA,#0
 @RestorePorts:
         cmp     x,CPUIO3
-        beq     @RestorePorts
-        mov     y,CPUIO3
+        bne     @RestorePorts
+        mov     a,x
+        mov     y,a
         mov     CPUIO0,#$a5
         pop     x
         mov     CPUIO1,x

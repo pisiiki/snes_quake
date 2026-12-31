@@ -1,7 +1,7 @@
-; Each soldier can drop one pack. Keep it in the unused end of that
-; soldier's edict; the original QuakeC fields end before byte 400.
+; A fallen actor can drop one pack. Its class determines the ammunition
+; type, so the shared native tail needs only one word for the amount.
 PACK_LIFE = 402
-PACK_SHELLS = 404
+PACK_AMMO = 404
 PACK_ORIGIN = 406
 PACK_VELOCITY = 412
 
@@ -9,6 +9,22 @@ BackpackSpawn:
         ; The stock DropBackpack has computed its payload and random toss
         ; by the time it calls setsize. Its shared VM edict is scratch.
         ldx     a:qcg+QC_GLOBAL_SELF
+.ifdef QC_CASTLE_PACK_COUNT
+        cpx     #QC_SOLDIER_FIRST
+        bcc     @Ignore
+        cpx     #QC_FIEND_FIRST
+        bcs     @Ignore
+        cpx     #QC_OGRE_FIRST
+        bcs     @Ogre
+        lda     a:qce+QC_GRUNT_DROP+QC_FIELD_AMMO_SHELLS
+        bra     @Store
+@Ignore:
+        rts
+@Ogre:  lda     a:qce+QC_GRUNT_DROP+QC_FIELD_AMMO_ROCKETS
+@Store: sta     a:qce+PACK_AMMO,x
+        lda     #120*64
+        sta     a:qce+PACK_LIFE,x
+.else
         cpx     #QC_GRUNT
         bcc     @Done
         cpx     #QC_DOG_FIRST
@@ -16,7 +32,8 @@ BackpackSpawn:
         lda     #120*64
         sta     a:qce+PACK_LIFE,x
         lda     a:qce+QC_GRUNT_DROP+QC_FIELD_AMMO_SHELLS
-        sta     a:qce+PACK_SHELLS,x
+        sta     a:qce+PACK_AMMO,x
+.endif
         .repeat 3, I
         lda     a:qce+QC_FIELD_ORIGIN+2*I,x
           .if I = 2
@@ -55,8 +72,16 @@ BackpackAdvance:
         ldx     a:gr_tick_actor
 @Touch:
         lda     a:shot_player+QC_FIELD_HEALTH
+.ifdef QC_CASTLE_PACK_COUNT
+        beq     @Blocked
+        bpl     :+
+@Blocked:
+        rts
+:
+.else
         beq     @Done
         bmi     @Done
+.endif
         ; FL_ITEM expands the horizontal extent by 15, and the linked
         ; player has a one-unit margin. The drop's stock box is
         ; (-16,-16,0)..(16,16,56), and the player is 32x32x56.
@@ -75,13 +100,28 @@ BackpackAdvance:
         bcs     @Done
         .endrepeat
         stz     a:qce+PACK_LIFE,x
+.ifdef QC_CASTLE_PACK_COUNT
+        cpx     #QC_OGRE_FIRST
+        bcc     @Shells
+        lda     #NOTICE_ROCKET_PACK
+        jsl     PickupNotify
+        lda     a:shot_player+QC_FIELD_AMMO_ROCKETS
+        clc
+        adc     a:qce+PACK_AMMO,x
+        cmp     #100*64
+        bcc     :+
+        lda     #100*64
+:       sta     a:shot_player+QC_FIELD_AMMO_ROCKETS
+        bra     @Sound
+@Shells:
+.endif
 .ifdef QC_PICKUP_NOTICES
         lda     #NOTICE_BACKPACK
         jsl     PickupNotify
 .endif
         lda     a:shot_player+QC_FIELD_AMMO_SHELLS
         clc
-        adc     a:qce+PACK_SHELLS,x
+        adc     a:qce+PACK_AMMO,x
         cmp     #100*64
         bcc     :+
         lda     #100*64
@@ -92,7 +132,8 @@ BackpackAdvance:
         cpx     #128
         bne     :++
 :       sta     a:shot_player+QC_FIELD_CURRENTAMMO
-:       inc     a:.loword(quakec_sounds)
+:
+@Sound: inc     a:.loword(quakec_sounds)
         lda     #1
         jsl     GameplayPlaySoundLong
 @Done:  rts
@@ -145,6 +186,14 @@ BackpackToss:
         stz     a:w_dot_high
         .repeat 3, I
         ldx     a:gr_tick_actor
+.ifdef QC_CASTLE_PACK_COUNT
+        ; Q4 to Q3 rounds up. On a negative face that can put the pack
+        ; inside the wall and block all later sweeps down to the floor.
+        lda     a:w_normal+2*I
+        bpl     :+
+        dec     a:qce+PACK_ORIGIN+2*I,x
+:
+.endif
         lda     a:qce+PACK_VELOCITY+2*I,x
         ldx     a:w_normal+2*I
         jsr     WalkMultiply
@@ -178,17 +227,27 @@ BackpackToss:
 
 BackpackStage:
         ldy     #QC_GRUNT
+.ifndef QC_CASTLE_PACK_COUNT
         ldx     #(GSU_BACKPACK_FIRST*GSU_GRUNT_POSE_BYTES)
+.endif
 @Next:
         lda     a:qce+PACK_LIFE,y
 .ifdef QC_GIB_FIRST_ROW
         bmi     @Skip
 .endif
         beq     @Skip
+.ifdef QC_CASTLE_PACK_COUNT
+        ; The campaign publishes active missiles first. Keep the hardware
+        ; limit even if an external fixture fills all projectile slots.
+        cpx     #GSU_ALIAS_TRANSIENT_COUNT*GSU_GRUNT_POSE_BYTES
+        bcc     :+
+        rts
+:
+.endif
 .ifdef QC_ARMOR_COUNT
         lda     a:.loword(armor_yaw)
 .else
-        lda     f:fly_alias_phase_q32+2
+        lda     f:live_alias_phase_q32+2
         xba
         and     #$ff
 .endif
@@ -215,10 +274,21 @@ BackpackStage:
         clc
         adc     #GSU_GRUNT_POSE_BYTES
         tax
-@Skip:  tya
+@Skip:
+.ifdef GR_NEXT
+        lda     a:qce+GR_NEXT,y
+.else
+        tya
         clc
         adc     #QC_ENTITY_STRIDE
+.endif
         tay
+.ifdef QC_CASTLE_PACK_COUNT
+        cmp     #QC_FIEND_FIRST
+        bcs     :+
+        jmp     @Next
+:       rts
+.else
         cmp     #QC_DOG_FIRST
         bcs     :+
         jmp     @Next
@@ -244,3 +314,4 @@ BackpackStage:
         .endrepeat
         sta     f:GSU_DATA_BASE+GSU_BACKPACK_TOKEN_COUNT
         rts
+.endif

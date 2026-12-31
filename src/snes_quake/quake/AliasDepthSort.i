@@ -9,8 +9,12 @@ AliasMergeAndSortPainterTokens:
         ; continuation so CACHE occupies that delay, while LINK still returns
         ; to the final NOP. No renderer or overlay address changes.
         link    #4
+.ifdef BRUSH_BATCH_FACING
+        GSU_ABSOLUTE_GOTO BrushClassifyFreshLinks, shared_delay
+.else
         GSU_ABSOLUTE_GOTO BrushMergePainterTokens, shared_delay
-        cache                           ; Target R15 selects CBR $9180.
+.endif
+        nop                             ; BrushMergePainterTokens activates CBR $9180 on traversal entry.
         nop
         lm      R0, (BRUSH_OVERFLOW)
         moves   R0, R0
@@ -29,6 +33,37 @@ AliasMergeSortReady:
 ; visibility remains indexed by the original ordinal stored in each tag.
 AliasSortMixedTokenSuffix:
         sm      (ALIAS_RENDER_SORT_RETURN), R11
+.if BSP_ALIAS_LIVE_POSES && PACKET_BATCH_SELECTOR
+        .assert GSU_GRUNT_POSE_BYTES = 8, error, "Packed pose stride changed"
+        .assert (BSP_NEAR_DEPTH << BSP_VIEW_FRACTION_BITS) < 128, error, "Live near test needs IWT"
+        ; The mixed list already reserved the complete suffix and checked
+        ; overflow. Discard precisely the live poses AliasProjectOrigin and
+        ; the pose loader would reject. Never renumber the QAV ordinals.
+        lm      R13, (ALIAS_TOKEN_COUNT)
+        iwt     R9, #GSU_ALIAS_RENDER_SORT_OFFSET
+        ibt     R8, #0
+        GSU_ABSOLUTE_GOTO AliasCollectLiveDepths
+        ; Leave the following texture helpers at their original addresses.
+.ifdef QC_NAIL_COUNT
+        .res $51 - (* - AliasSortMixedTokenSuffix), $01
+.else
+        .res $4A - (* - AliasSortMixedTokenSuffix), $01
+.endif
+AliasRenderDepthTrim:
+        cache
+        ; Preserve BRUSH_TOKEN_COUNT - ALIAS_TOKEN_COUNT (suffix base).
+        lm      R1, (BRUSH_TOKEN_COUNT)
+        with    R1
+        sub     R13
+        iwt     R0, #GSU_ALIAS_RENDER_SORT_OFFSET
+        from    R9
+        sub     R0
+        lsr
+        lsr
+        sm      (ALIAS_TOKEN_COUNT), R0
+        add     R1
+        sm      (BRUSH_TOKEN_COUNT), R0
+.else
         move    R0, #0
         sm      (ALIAS_CURRENT_CURSOR), R0
 AliasRenderDepthCollectLoop:
@@ -62,60 +97,59 @@ AliasRenderDepthCollectLoop:
         sm      (ALIAS_CURRENT_CURSOR), R5
         bra     AliasRenderDepthCollectLoop
         nop
+.endif
 
 AliasRenderDepthSort:
-        lm      R8, (ALIAS_TOKEN_COUNT)
-        moves   R8, R8
+        ; Stable descending insertion. Shift both words only when the previous
+        ; depth is strictly nearer, preserving the later-token-wins tie rule.
+        lm      R2, (ALIAS_TOKEN_COUNT)
+        moves   R2, R2
         beq     AliasRenderDepthRewrite
         nop
-        dec     R8
+        dec     R2
         beq     AliasRenderDepthRewrite
         nop
-AliasRenderDepthSortPass:
-        move    R7, R8
-        move    R9, #0
-        iwt     R10, #GSU_ALIAS_RENDER_SORT_OFFSET
-AliasRenderDepthSortPair:
+        .assert GSU_ALIAS_RENDER_SORT_RECORD_BYTES = 4, error, "Alias sort record changed"
+        iwt     R13, #.loword(@Shift)
+        iwt     R10, #GSU_ALIAS_RENDER_SORT_OFFSET+4
+        ibt     R3, #1
+@Insert:
+        move    R12, R3                 ; Number of sorted predecessors.
         movew   R4, (R10)
-        move    R6, R10
-        with    R6
-        add     #GSU_ALIAS_RENDER_SORT_RECORD_BYTES
-        movew   R5, (R6)
-        ; Swap only when the left depth is strictly nearer. Equal-depth
-        ; records retain ascending original ordinal and therefore preserve
-        ; the established later-token-wins tie after painting.
-        with    R4
-        cmp     R5
-        bcc     AliasRenderDepthSortSwap
-        nop
-        bra     AliasRenderDepthSortNext
-        nop
-AliasRenderDepthSortSwap:
-        movew   (R10), R5
-        movew   (R6), R4
-        move    R1, R10
-        with    R1
-        add     #2
-        move    R2, R6
-        with    R2
-        add     #2
-        movew   R4, (R1)
-        movew   R5, (R2)
-        movew   (R1), R5
-        movew   (R2), R4
-        move    R9, #1
-AliasRenderDepthSortNext:
-        with    R10
-        add     #GSU_ALIAS_RENDER_SORT_RECORD_BYTES
-        dec     R7
-        bne     AliasRenderDepthSortPair
-        nop
-        moves   R9, R9
-        beq     AliasRenderDepthRewrite
-        nop
+        move    R9, R10
+        inc     R10
+        inc     R10
+        movew   R5, (R10)
+        inc     R10
+@Shift:
+        from    R9
+        to      R8
+        sub     #4
+        ldw     (R8)
+        cmp     R4
+        bcs     @Place
+        inc     R8
+        stw     (R9)
+        inc     R8
+        inc     R9
+        inc     R9
+        ldw     (R8)
+        stw     (R9)
         dec     R8
-        bne     AliasRenderDepthSortPass
+        dec     R8
+        move    R9, R8
+        loop
         nop
+@Place:
+        movew   (R9), R4
+        inc     R9
+        inc     R9
+        movew   (R9), R5
+        inc     R3
+        dec     R2
+        bne     @Insert
+        inc     R10
+        .res $4E - (* - AliasRenderDepthSort), $01
 
 AliasRenderDepthRewrite:
         lm      R8, (ALIAS_TOKEN_COUNT)
@@ -151,6 +185,7 @@ AliasRenderDepthDone:
         ret
         nop
 
+.if !(BSP_ALIAS_LIVE_POSES && PACKET_BATCH_SELECTOR)
 ; Return one flattened token's clamped entity-origin depth Q6 in R4. The
 ; shared suffix is the sole transform/sort authority; dynamic opaque-depth
 ; ranks reverse-copy those records instead of recomputing them.
@@ -231,5 +266,6 @@ AliasRenderDepthReady:
         lm      R11, (ALIAS_RENDER_DEPTH_RETURN)
         ret
         nop
+.endif
 
 .segment "GSU_BRUSH_CODE"

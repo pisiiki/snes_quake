@@ -62,24 +62,31 @@ FootingBandLookup:
         and     #$00ff
         tay
         inx
+        ; Endpoints and the X cell are bytes. Keep the 16-bit index.
+        sep     #$20
+        .a8
+        lda     z:support_y
 @Run:
-        lda     f:FootingBandData,x
-        and     #$00ff
-        cmp     z:support_y
-        beq     @Found
-        bcs     @Miss
-        lda     f:FootingBandData,x
-        xba
-        and     #$00ff
-        cmp     z:support_y
-        bcs     @Found
+        cmp     f:FootingBandData,x
+        bcc     @Miss8
+        cmp     f:FootingBandData+1,x
+        bcc     @Found8
+        beq     @Found8
         inx
         inx
         inx
         inx
         dey
         bne     @Run
-        bra     @Miss
+@Miss8:
+        rep     #$20
+        .a16
+        clc
+        rtl
+@Found8:
+        .a8
+        rep     #$20
+        .a16
 @Found:
         lda     f:FootingBandData+2,x
         pha

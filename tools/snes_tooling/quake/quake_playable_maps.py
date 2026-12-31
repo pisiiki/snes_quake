@@ -50,10 +50,21 @@ def default_map_for_count(count: int, *, tape_boot: TapeBoot | None = None) -> s
     return DEFAULT_MAP if DEFAULT_MAP in MAP_NAMES[:count] else MAP_NAMES[0]
 
 
-def right_menu_path(count: int, target: str) -> tuple[str, ...]:
+MENU_ORDER = ("start", "e1m1", "e1m2", "e1m3", "e1m4")
+SORTED_MENU_SYMBOL = "PlayableMenuNextMapById"
+
+
+def menu_map_names(count: int, *, sorted_menu: bool = True) -> tuple[str, ...]:
+    """Installed map names in LEVEL order, or registry order for historical ROMs."""
+    default_map_for_count(count)
+    installed = MAP_NAMES[:count]
+    return tuple(name for name in MENU_ORDER if name in installed) if sorted_menu else installed
+
+
+def right_menu_path(count: int, target: str, *, sorted_menu: bool = True) -> tuple[str, ...]:
     """Cold map followed by each native Right transition through the target."""
     default = default_map_for_count(count)
-    names = MAP_NAMES[:count]
+    names = menu_map_names(count, sorted_menu=sorted_menu)
     first = names.index(default)
     if target not in names:
         raise ValueError(f"playable package does not contain {target}")
@@ -63,7 +74,7 @@ def right_menu_path(count: int, target: str) -> tuple[str, ...]:
 
 def config_for(name: str) -> str:
     id_for(name)
-    return f"fly-{name}.json"
+    return f"map-{name}.json"
 
 
 def native_constants(count=len(MAP_NAMES), *, tape_boot: TapeBoot | None = None) -> str:

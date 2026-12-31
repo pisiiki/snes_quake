@@ -507,50 +507,80 @@ def _fragment_banks(
     return tuple(chunks), descriptor_banks, vertex_banks
 
 
+def _pack_fragment_runs(runs, width, overlap):
+    """Reuse whole contiguous sequences, including matching ends of moving brushes."""
+    storage = bytearray()
+    offsets = {}
+    if not overlap:
+        for run in dict.fromkeys(runs):
+            offsets[run] = len(storage) // width
+            storage.extend(run)
+        return storage, offsets
+
+    from snes_tooling.quake.quake_bsp_brush_visual_states import _intern_records
+
+    # Start with long runs to absorb contained ones. Chain each free suffix
+    # to the longest matching prefix, without rotating or reordering a face.
+    order = sorted(set(runs), key=lambda row: (-len(row), row))
+    prefixes = {}
+    for run in reversed(order):
+        for size in range(width, len(run) + 1, width):
+            prefixes.setdefault(run[:size], []).append(run)
+    for run in order:
+        if run in offsets:
+            continue
+        _intern_records(run, storage, offsets, width)
+        while True:
+            for size in range(len(run) - width, 0, -width):
+                candidates = prefixes.get(bytes(storage[-size:]))
+                while candidates and candidates[-1] in offsets:
+                    candidates.pop()
+                if candidates:
+                    run = candidates.pop()
+                    offsets[run] = (len(storage) - size) // width
+                    storage.extend(run[size:])
+                    break
+            else:
+                break
+    for run, index in offsets.items():
+        if storage[index * width:index * width + len(run)] != run:
+            raise AssertionError("shared brush run changed its record sequence")
+    return storage, offsets
+
+
 def _share_fragment_payloads(
-    buckets: bytes, descriptors: bytes, vertices: bytes
+    buckets: bytes, descriptors: bytes, vertices: bytes, *, overlap: bool = False
 ) -> tuple[bytes, bytes, bytes, dict[int, int]]:
-    """Intern exact polygons and whole leaf runs; preserve every traversal order."""
-    vertex_storage = bytearray()
-    vertex_offsets: dict[bytes, int] = {}
-    remapped = []
-    for face, start, count, flags in FRAGMENT_RECORD.iter_unpack(descriptors):
-        payload = vertices[
-            start * VERTEX_RECORD_BYTES : (start + count) * VERTEX_RECORD_BYTES
-        ]
+    """Intern exact polygons and whole leaf runs, preserving every traversal order."""
+    faces = list(FRAGMENT_RECORD.iter_unpack(descriptors))
+    polygons = []
+    for _, start, count, _ in faces:
+        payload = vertices[start * VERTEX_RECORD_BYTES:(start + count) * VERTEX_RECORD_BYTES]
         if len(payload) != count * VERTEX_RECORD_BYTES:
             raise ValueError("brush fragment vertex range escapes the source table")
-        if payload not in vertex_offsets:
-            vertex_offsets[payload] = len(vertex_storage) // VERTEX_RECORD_BYTES
-            vertex_storage.extend(payload)
-        remapped.append(
-            FRAGMENT_RECORD.pack(face, vertex_offsets[payload], count, flags)
-        )
-    descriptor_storage = bytearray()
-    descriptor_offsets: dict[bytes, int] = {}
-    fragment_indices: dict[int, int] = {}
-    bucket_storage = bytearray()
-    for leaf, start, count, flags, parent in BUCKET_RECORD.iter_unpack(buckets):
+        polygons.append(payload)
+    vertex_storage, vertex_offsets = _pack_fragment_runs(polygons, VERTEX_RECORD_BYTES, overlap)
+    remapped = [
+        FRAGMENT_RECORD.pack(face, vertex_offsets[polygon], count, flags)
+        for (face, _, count, flags), polygon in zip(faces, polygons, strict=True)
+    ]
+    leaves = list(BUCKET_RECORD.iter_unpack(buckets))
+    runs = []
+    for _, start, count, _, _ in leaves:
         if start + count > len(remapped):
             raise ValueError("brush leaf run escapes the source descriptor table")
-        payload = b"".join(remapped[start : start + count])
-        if payload not in descriptor_offsets:
-            descriptor_offsets[payload] = (
-                len(descriptor_storage) // FRAGMENT_RECORD.size
-            )
-            descriptor_storage.extend(payload)
-        first = descriptor_offsets[payload]
+        runs.append(b"".join(remapped[start:start + count]))
+    descriptor_storage, descriptor_offsets = _pack_fragment_runs(runs, FRAGMENT_RECORD.size, overlap)
+    fragment_indices: dict[int, int] = {}
+    bucket_storage = bytearray()
+    for (leaf, start, count, flags, parent), run in zip(leaves, runs, strict=True):
+        first = descriptor_offsets[run]
         bucket_storage.extend(BUCKET_RECORD.pack(leaf, first, count, flags, parent))
         for offset in range(count):
             fragment_indices[start + offset] = first + offset
     if len(fragment_indices) != len(remapped):
         raise ValueError("brush sharing found a descriptor outside every leaf run")
-    return (
-        bytes(bucket_storage),
-        bytes(descriptor_storage),
-        bytes(vertex_storage),
-        fragment_indices,
-    )
+    return bytes(bucket_storage), bytes(descriptor_storage), bytes(vertex_storage), fragment_indices
 
 
 def build_fragment_assets(
@@ -562,6 +592,7 @@ def build_fragment_assets(
     first_bank: int,
     maximum_bank_count: int,
     platform_bottoms: dict[int, int] | None = None,
+    moving_models: tuple[int, ...] = (),
 ) -> FragmentAssetBuild:
     """Pack the selected camera-independent sparse-leaf fragment design."""
 
@@ -594,6 +625,12 @@ def build_fragment_assets(
         platform_levels[model] = {source.vertices[v][2] for face in source.faces[first:first + count]
                                   for v in _face_vertex_ids(source, face)}
     secret_axes = {}
+    local_axes = {}
+    for model in moving_models:
+        first, count = source.models[model][14:16]
+        coords = [source.vertices[v] for face in source.faces[first:first + count]
+                  for v in _face_vertex_ids(source, face)]
+        local_axes[model] = tuple({v[axis] for v in coords} for axis in range(3))
     if platform_bottoms:
         from snes_tooling.quake.quake_e1m1_secret_doors import SECRET_DOOR_MODELS
         for model in (*SECRET_DOOR_MODELS, 17, 19, 38):
@@ -748,7 +785,16 @@ def build_fragment_assets(
                                 )
                             )
                     axes = secret_axes.get(inline_model)
-                    if axes and all(not shift or vertex[axis] - shift in axes[axis]
+                    moving = local_axes.get(inline_model)
+                    if moving and all(not shift or (shift % 4 == 0 and vertex[i] - shift in moving[i])
+                                      for i, shift in enumerate(origin)):
+                        # Only share exact Q2 corners. Points cut by the world BSP
+                        # stay in world space, including cuts along the moving axis.
+                        local = tuple(q - int(s / 4) for q, s in zip(vertex_q2, origin, strict=True))
+                        packed = bytearray(bsp_tools.pack_q2_world_vertex(local))
+                        packed[3] |= 0xc0
+                        vertices.extend(packed)
+                    elif axes and all(not shift or vertex[axis] - shift in axes[axis]
                                     for axis, shift in enumerate(origin[:2])):
                         # Keep panel corners in brush-local coordinates. BSP intersection
                         # points which stay on the wall retain the existing world encoding.
@@ -840,10 +886,10 @@ def build_fragment_assets(
         raise ValueError("brush fragment package contains no lightmapped face")
     unshared_descriptor_bytes, unshared_vertex_bytes = len(descriptors), len(vertices)
     buckets, descriptors, vertices, shared_indices = _share_fragment_payloads(
-        bytes(buckets), bytes(descriptors), bytes(vertices)
+        bytes(buckets), bytes(descriptors), bytes(vertices), overlap=bool(moving_models)
     )
     unshared_bucket_bytes = len(buckets)
-    if platform_bottoms:
+    if platform_bottoms or moving_models:
         from snes_tooling.quake.quake_bsp_brush_visual_states import _pack_record_streams
         runs = tuple(buckets[r["firstBucket"] * BUCKET_RECORD.size:
                              (r["firstBucket"] + r["bucketCount"]) * BUCKET_RECORD.size]

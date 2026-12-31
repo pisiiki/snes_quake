@@ -25,10 +25,6 @@ def pictures(archive):
             wad[b"NUM_COLON"], wad[b"NUM_SLASH"], *(wad[f"NUM_{n}".encode()] for n in range(10))]
 
 
-def source_graphics(archive):
-    return b"QIM1" + b"".join(pack("<HH", w, h) + pixels for w, h, pixels in pictures(archive))
-
-
 def planar_stream(archive, palette):
     pics = pictures(archive)
     tilemap = [v for (v,) in iter_unpack("<H", texture_tilemap_bytes())]

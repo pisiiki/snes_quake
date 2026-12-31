@@ -7,8 +7,8 @@
         bne     @SpillNode
   .endif
         lda     f:WalkHullData+6,x
-  ; E1M1 point X and Y nodes commonly select the front child.
-  .if (.defined(WALK_TRACE_AXIS_X_END) .and (((axis = 0) .and !.defined(POINT_SHOT)) .or (axis = 2))) .or (WALK_LATE_PACKED_PLANE .and (axis = 0))
+  ; Test the common side first. E1M1 point traces favor back on Y.
+  .if (WALK_CACHED_MOVER_AXES .and (axis <> 4)) .or (.defined(WALK_TRACE_AXIS_X_END) .and ((axis = 0) .or (axis = 2))) .or (.defined(POINT_SHOT) .and .defined(WALK_TRACE_STATIC_Z_END) .and (axis = 0))
         cmp     w_biased_to_fast+axis      ; Unsigned maximum endpoint.
         bcs     front
         cmp     w_biased_from_fast+axis    ; Unsigned minimum endpoint.
@@ -30,7 +30,7 @@
   .endif
 .endmacro
 .macro WALK_MOVING_CLASSIFY_AXIAL back, front
-  .ifdef PLAYABLE_E1M1_TRACE_LAYOUT
+  .ifdef ::WALK_BIAS_DP
         tyx
         cmp     z:w_biased_from_dp,x
         bcs     :+
@@ -52,7 +52,7 @@
 .endif
 .if !.definedmacro(WALK_PACKED_AXIAL_DENOMINATOR)
 .macro WALK_PACKED_AXIAL_DENOMINATOR
-  .ifdef PLAYABLE_E1M1_TRACE_LAYOUT
+  .ifdef ::WALK_BIAS_DP
         tyx
         lda     z:w_biased_to_dp,x
         sec
@@ -65,7 +65,18 @@
         sta     z:w_denominator
 .endmacro
 .macro WALK_PACKED_AXIAL_FRONT_NUM back_label
-  .ifdef PLAYABLE_E1M1_TRACE_LAYOUT
+  .if WALK_CACHED_MOVER_AXES .and .defined(POINT_SHOT)
+        ; Carry selects a strictly greater reversed start. Equality stays front.
+        lda     a:w_from,y
+        eor     #$7fff
+        clc
+        sbc     z:w_d0
+        bcs     back_label
+        eor     #$ffff
+    .ifdef ::WALK_BIAS_DP
+        ldx     z:w_node                ; Denominator used X to read both endpoints.
+    .endif
+  .elseif .defined(::WALK_BIAS_DP)
         lda     a:w_from,x
         eor     #$7fff
         cmp     z:w_biased_from_dp,x
@@ -85,7 +96,12 @@
   .endif
 .endmacro
 .macro WALK_PACKED_AXIAL_BACK_NUM
-  .ifdef PLAYABLE_E1M1_TRACE_LAYOUT
+  .if WALK_CACHED_MOVER_AXES .and .defined(POINT_SHOT)
+        inc                             ; Undo the extra borrow above.
+    .ifdef ::WALK_BIAS_DP
+        ldx     z:w_node                ; Denominator used X to read both endpoints.
+    .endif
+  .elseif .defined(::WALK_BIAS_DP)
         lda     z:w_biased_to_dp,x
         sec
         sbc     z:w_d0
@@ -105,15 +121,15 @@
         lda     a:w_from+axis
         eor     #$7fff
 .if WALK_CACHE_AXIAL_SPLIT
-  .ifdef PLAYABLE_MAP_ID
+  .if .defined(PLAYABLE_MAP_ID) .and .defined(PLAYABLE_E1M1_TRACE_LAYOUT)
         sta     z:w_axial_start+axis
   .else
         sta     a:w_axial_start+axis
   .endif
-.elseif !.defined(PLAYABLE_E1M1_TRACE_LAYOUT)
+.elseif !.defined(::WALK_BIAS_DP)
         sta     a:w_biased_from+axis
 .endif
-  .ifdef PLAYABLE_E1M1_TRACE_LAYOUT
+  .ifdef ::WALK_BIAS_DP
         sta     z:w_biased_from_dp+axis
   .endif
         tay
@@ -121,35 +137,35 @@
         eor     #$7fff
         cmp     w_biased_from_fast+axis
         bcs     @Ordered
-.if !WALK_CACHE_AXIAL_SPLIT .and !.defined(PLAYABLE_E1M1_TRACE_LAYOUT)
+.if (WALK_CACHE_AXIAL_SPLIT = 0) .and (.defined(::WALK_BIAS_DP) = 0)
         sta     a:w_biased_from+axis
 .endif
-  .ifdef PLAYABLE_E1M1_TRACE_LAYOUT
+  .ifdef ::WALK_BIAS_DP
         sta     z:w_biased_from_dp+axis
   .endif
         tya
-.if WALK_CACHE_AXIAL_SPLIT .or (.defined(WALK_TRACE_EXIT_GUARD) .and WALK_TRACE_OBLIQUE_BOUND)
+.if WALK_CACHE_AXIAL_SPLIT .or ((.defined(WALK_TRACE_EXIT_GUARD) .or .defined(PLAYABLE_E1M2_OBLIQUE_OPT)) .and WALK_TRACE_OBLIQUE_BOUND)
         sec
 .endif
 @Ordered:
-.if !WALK_CACHE_AXIAL_SPLIT .and !.defined(PLAYABLE_E1M1_TRACE_LAYOUT)
+.if (WALK_CACHE_AXIAL_SPLIT = 0) .and (.defined(::WALK_BIAS_DP) = 0)
         sta     a:w_biased_to+axis
 .endif
-  .ifdef PLAYABLE_E1M1_TRACE_LAYOUT
+  .ifdef ::WALK_BIAS_DP
         sta     z:w_biased_to_dp+axis
   .endif
-.if WALK_CACHE_AXIAL_SPLIT .or (.defined(WALK_TRACE_EXIT_GUARD) .and WALK_TRACE_OBLIQUE_BOUND)
+.if WALK_CACHE_AXIAL_SPLIT .or ((.defined(WALK_TRACE_EXIT_GUARD) .or .defined(PLAYABLE_E1M2_OBLIQUE_OPT)) .and WALK_TRACE_OBLIQUE_BOUND)
         ; Reverse bias preserves the unsigned gap between signed endpoints.
         sbc     w_biased_from_fast+axis
   .if WALK_CACHE_AXIAL_SPLIT
-    .ifdef PLAYABLE_MAP_ID
+    .if .defined(PLAYABLE_MAP_ID) .and .defined(PLAYABLE_E1M1_TRACE_LAYOUT)
         sta     z:w_axial_span+axis
     .else
         sta     a:w_axial_span+axis
     .endif
   .endif
 .endif
-.if .defined(WALK_TRACE_EXIT_GUARD) .and WALK_TRACE_OBLIQUE_BOUND
+.if (.defined(WALK_TRACE_EXIT_GUARD) .or .defined(PLAYABLE_E1M2_OBLIQUE_OPT)) .and WALK_TRACE_OBLIQUE_BOUND
   .if first
         sta     z:w_oblique_negative_bound
   .else
@@ -159,7 +175,7 @@
 @BiasNext:
   .endif
 .endif
-.if .defined(POINT_SHOT) .and .defined(PLAYABLE_E1M1_TRACE_LAYOUT) .and .defined(PLAYABLE_MAP_ID)
+.if WALK_CACHE_AXIAL_SPLIT .and .defined(PLAYABLE_MAP_ID) .and !(WALK_Z_CUTS .and (axis = 4))
         ; A already holds w_axial_span+axis across the oblique-bound update.
         ; ceil(span / 4) without overflowing for spans at the word limit.
         ; A zero span has no packed split, so its threshold is unused.
@@ -167,7 +183,11 @@
         lsr
         lsr
         inc
+  .ifdef PLAYABLE_E1M1_TRACE_LAYOUT
         sta     z:w_axial_quarter+axis
+  .else
+        sta     a:w_axial_quarter+axis
+  .endif
 .endif
 .endmacro
 @Bias:
@@ -183,15 +203,15 @@
         lda     a:w_from,x
         eor     #$7fff
 .if WALK_CACHE_AXIAL_SPLIT
-  .ifdef PLAYABLE_MAP_ID
+  .if .defined(PLAYABLE_MAP_ID) .and .defined(PLAYABLE_E1M1_TRACE_LAYOUT)
         sta     z:w_axial_start,x
   .else
         sta     a:w_axial_start,x
   .endif
-.elseif !.defined(PLAYABLE_E1M1_TRACE_LAYOUT)
+.elseif !.defined(::WALK_BIAS_DP)
         sta     a:w_biased_from,x
 .endif
-  .ifdef PLAYABLE_E1M1_TRACE_LAYOUT
+  .ifdef ::WALK_BIAS_DP
         sta     z:w_biased_from_dp,x
   .endif
         lda     a:w_to,x
@@ -199,41 +219,41 @@
         cmp     w_biased_from_fast,x
         bcs     :+
         ldy     w_biased_from_fast,x
-.if !WALK_CACHE_AXIAL_SPLIT .and !.defined(PLAYABLE_E1M1_TRACE_LAYOUT)
+.if (WALK_CACHE_AXIAL_SPLIT = 0) .and (.defined(::WALK_BIAS_DP) = 0)
         sta     a:w_biased_from,x
 .endif
-  .ifdef PLAYABLE_E1M1_TRACE_LAYOUT
+  .ifdef ::WALK_BIAS_DP
         sta     z:w_biased_from_dp,x
   .endif
         tya
-.if WALK_CACHE_AXIAL_SPLIT .or (.defined(WALK_TRACE_EXIT_GUARD) .and WALK_TRACE_OBLIQUE_BOUND)
+.if WALK_CACHE_AXIAL_SPLIT .or ((.defined(WALK_TRACE_EXIT_GUARD) .or .defined(PLAYABLE_E1M2_OBLIQUE_OPT)) .and WALK_TRACE_OBLIQUE_BOUND)
         sec
 .endif
 :
-.if !WALK_CACHE_AXIAL_SPLIT .and !.defined(PLAYABLE_E1M1_TRACE_LAYOUT)
+.if (WALK_CACHE_AXIAL_SPLIT = 0) .and (.defined(::WALK_BIAS_DP) = 0)
         sta     a:w_biased_to,x
 .endif
-  .ifdef PLAYABLE_E1M1_TRACE_LAYOUT
+  .ifdef ::WALK_BIAS_DP
         sta     z:w_biased_to_dp,x
   .endif
-.if WALK_CACHE_AXIAL_SPLIT .or (.defined(WALK_TRACE_EXIT_GUARD) .and WALK_TRACE_OBLIQUE_BOUND)
+.if WALK_CACHE_AXIAL_SPLIT .or ((.defined(WALK_TRACE_EXIT_GUARD) .or .defined(PLAYABLE_E1M2_OBLIQUE_OPT)) .and WALK_TRACE_OBLIQUE_BOUND)
         ; Reverse bias preserves the unsigned gap between signed endpoints.
         sbc     w_biased_from_fast,x
   .if WALK_CACHE_AXIAL_SPLIT
-    .ifdef PLAYABLE_MAP_ID
+    .if .defined(PLAYABLE_MAP_ID) .and .defined(PLAYABLE_E1M1_TRACE_LAYOUT)
         sta     z:w_axial_span,x
     .else
         sta     a:w_axial_span,x
     .endif
   .endif
 .endif
-.if .defined(WALK_TRACE_EXIT_GUARD) .and WALK_TRACE_OBLIQUE_BOUND
+.if (.defined(WALK_TRACE_EXIT_GUARD) .or .defined(PLAYABLE_E1M2_OBLIQUE_OPT)) .and WALK_TRACE_OBLIQUE_BOUND
         cmp     z:w_oblique_negative_bound
         bcc     @BiasNext
         sta     z:w_oblique_negative_bound
 @BiasNext:
 .endif
-.if .defined(POINT_SHOT) .and .defined(PLAYABLE_E1M1_TRACE_LAYOUT) .and .defined(PLAYABLE_MAP_ID)
+.if .defined(POINT_SHOT) .and (.defined(PLAYABLE_E1M1_TRACE_LAYOUT) .or .defined(QC_E1M2_Q4_BYTES)) .and .defined(PLAYABLE_MAP_ID)
         ; A already holds w_axial_span,x across the oblique-bound update.
         ; ceil(span / 4) without overflowing for spans at the word limit.
         ; A zero span has no packed split, so its threshold is unused.
@@ -241,7 +261,11 @@
         lsr
         lsr
         inc
+  .ifdef PLAYABLE_E1M1_TRACE_LAYOUT
         sta     z:w_axial_quarter,x
+  .else
+        sta     a:w_axial_quarter,x
+  .endif
 .endif
 .else
         lda     a:w_from,x
@@ -255,8 +279,17 @@
         dex
         bpl     @Bias
 .endif
-.if .defined(WALK_TRACE_EXIT_GUARD) .and WALK_TRACE_OBLIQUE_BOUND
+.if (.defined(WALK_TRACE_EXIT_GUARD) .or .defined(PLAYABLE_E1M2_OBLIQUE_OPT)) .and WALK_TRACE_OBLIQUE_BOUND
         lda     z:w_oblique_negative_bound
+  .if WALK_KEEP_SKIN_SPAN
+        ; The point-trace span scratch is idle during a player sweep.
+        ; Keep the largest unsigned endpoint gap before scaling the bound.
+    .ifdef PLAYABLE_E1M1_TRACE_LAYOUT
+        sta     z:w_axial_span
+    .else
+        sta     a:w_axial_span
+    .endif
+  .endif
         cmp     #$5553                 ; 3*M+7 fits a word through $5552.
         bcs     @DisableObliqueBound    ; Also excludes signed delta wrapping.
         asl                            ; <= $5552 leaves carry clear.
@@ -278,22 +311,47 @@
         sta     z:w_oblique_negative_bound
 .endif
 
+.if .defined(POINT_SHOT) .and .defined(SHOT_ACTOR_LIMIT) .and WALK_CACHE_AXIAL_SPLIT .and .defined(PLAYABLE_MAP_ID) .and .defined(::WALK_BIAS_DP)
+        lda     a:w_safe_t
+        cmp     #WALK_T_ONE
+        bcs     @FullActorBounds
+        jsl     ShotClipActorBounds
+@FullActorBounds:
+.endif
+
 .if WALK_Z_CUTS
-        ; T[i] = min(i,8)*floor(span/8). No addition carries, even at $ffff.
+        ; In descending reverse-biased Z use k = (span-1)/8 rounded down.
+        ; Thus 8*k < span, so equality at a split stays on the exact path.
+        ; Other directions use k=0 and retain the full endpoint range.
         .assert WALK_T_ONE = 4096, error, "Z cuts need Q12 trace intervals"
-        lda     z:w_axial_span+4
+        lda     z:w_biased_from_dp+4
+        sta     z:w_z_low
+.if .defined(POINT_SHOT) .and .defined(SHOT_ACTOR_LIMIT) .and WALK_CACHE_AXIAL_SPLIT .and .defined(PLAYABLE_MAP_ID) .and .defined(::WALK_BIAS_DP)
+        bcs     @FullZCut
+        lda     #0
+        bra     @StoreZCutStep
+@FullZCut:
+.endif
+        lda     z:w_axial_start+4
+        sec
+        sbc     z:w_z_low
+        beq     @StoreZCutStep
+        dec
         lsr
         lsr
         lsr
-        stz     z:w_z_cuts
-        sta     z:w_z_cuts+2
-        clc
-        .repeat 7, I
-        adc     z:w_z_cuts+2
-        sta     z:w_z_cuts+4+2*I
+@StoreZCutStep:
+        sta     z:w_z_padding
+        lda     z:w_biased_to_dp+4
+        sta     z:w_z_high
+        sta     z:w_z_cuts
+        ; T[i] = high - min(i,8)*k. Every subtraction keeps carry set.
+        sec
+        .repeat 8, I
+        sbc     z:w_z_padding
+        sta     z:w_z_cuts+2+2*I
         .endrepeat
         sta     z:w_z_cuts+18
-        stz     z:w_z_low
-        lda     #$ffff
-        sta     z:w_z_high
+        sbc     z:w_z_low
+        sta     z:w_z_padding
 .endif

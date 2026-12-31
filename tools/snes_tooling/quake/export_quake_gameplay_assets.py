@@ -1,7 +1,7 @@
 """Build small immutable gameplay inputs directly from the original Quake PAK.
 
-This uses production data compilers and the exact SNES billboard package,
-without copying evolving emulator state or rebaking model sprites.
+Keep the production billboard package intact. Bake extra desktop scenery
+separately so scripted comparisons can still use the exact SNES data.
 """
 
 from __future__ import annotations
@@ -101,6 +101,48 @@ def brush_record(brush: BrushEntityState) -> dict:
     )
 
 
+def castle_flames(archive, bsp, entities, models, emitters):
+    from snes_tooling.quake.quake_start_torches import CASTLE_FLAMES, torch_roster
+
+    actors = torch_roster(archive, bsp, entities, models, families=CASTLE_FLAMES)
+    fires = sorted(tuple(e["origin"]) for e in emitters if e["sound"] == "ambience/fire1.wav")
+    if fires != sorted(tuple(a["origin"]) for a in actors):
+        raise ValueError("E1M2 visual flames disagree with fire emitters")
+    families = []
+    for _, model, *_ in CASTLE_FLAMES:
+        group = [a for a in actors if a["model"] == model]
+        families.append(dict(
+            model=model, animationFrames=group[0]["animationFrames"],
+            animationEndTicks=group[0]["animationEndTicks"],
+            actors=[dict(entityNumber=a["entityNumber"], renderOriginQ2=a["renderOriginQ2"])
+                    for a in group],
+        ))
+    return families
+
+
+def bake_castle_flames(archive, families, density):
+    from snes_tooling.quake.quake_assets import parse_mdl
+    from snes_tooling.quake.quake_billboard_assets import rasterize_model_variants
+    from snes_tooling.quake.quake_mdl_bakes import MdlBakeContext
+
+    context = MdlBakeContext.from_palette(archive.read("gfx/palette.lmp"))
+    pixels = bytearray()
+    for index, family in enumerate(families):
+        variants = tuple((frame, 0) for frame in family["animationFrames"])
+        sprites = rasterize_model_variants((
+            parse_mdl(archive.read(family["model"])), index, density, variants, context,
+        ))
+        family["poses"] = []
+        for sprite in sprites:
+            family["poses"].append(dict(
+                width=sprite.width, height=sprite.height, left=sprite.left, top=sprite.top,
+                worldWidth=sprite.projected_width, worldHeight=sprite.projected_height,
+                frame=sprite.frame,
+            ))
+            pixels.extend(sprite.encoded_pixels)
+    return bytes(pixels)
+
+
 def build_map(
     archive: PakArchive, name: str, source: Path
 ) -> tuple[dict, dict[Path, bytes]]:
@@ -141,12 +183,15 @@ def build_map(
         from snes_tooling.quake.quake_e1m2_machinery import e1m2_signon_brushes
         brushes = e1m2_signon_brushes(brushes, metadata["stockExitMachinery"])
     if name == "e1m1":
-        from snes_tooling.quake.quakec_health_pickups import health_include, stock_health_boxes
+        from snes_tooling.quake.quakec_health_pickups import stock_health_boxes
         health = stock_health_boxes(archive, bsp, entities, models)
         metadata["stockHealth"] = {"boxes": health}
+    if "stockHealth" in metadata:
+        from snes_tooling.quake.quakec_health_pickups import health_include
+        health = metadata["stockHealth"]["boxes"]
         shells = metadata["stockShells"]["boxes"]
         nails = metadata["stockNailgun"]["boxes"]
-        boxes = [metadata["stockExplobox"]]
+        boxes = [metadata["stockExplobox"]] if "stockExplobox" in metadata else []
         entity_order = sorted(box["entityNumber"] for box in (*shells, *health, *nails, *boxes))
         include += health_include(shells, health, entity_order, nails=nails, boxes=boxes)
     from snes_tooling.quake.quake_start_hub import (
@@ -199,8 +244,9 @@ def build_map(
     if name == "e1m1":
         from snes_tooling.quake.quake_grunt_assets import actor_frame_rows
         outputs[Path("QuakeBSPGruntFrames.bin")] = actor_frame_rows(bool(metadata.get("stockDogs")))
-    if name in ("e1m1", "e1m4"):
-        from snes_tooling.quake.quake_intermission import FILE, source_graphics
+    if name in ("e1m1", "e1m2", "e1m4"):
+        from snes_tooling.quake.quake_intermission import FILE
+        from snes_tooling.quake.quake_native_panel import source_graphics
         outputs[Path(FILE)] = source_graphics(archive)
     palette = archive.read("gfx/palette.lmp")
     outputs[Path("QuakeBSPTexturePalette.bin")] = b"".join(
@@ -245,6 +291,10 @@ def build_map(
             cameraTablesSha256=sha256(angles_path.read_bytes()).hexdigest(),
         ),
     )
+    if name == "e1m2":
+        manifest["referenceFlames"] = castle_flames(
+            archive, bsp, entities, models, metadata["castleEmitters"],
+        )
     return manifest, outputs
 
 
@@ -269,6 +319,10 @@ def export_map(
         outputs[path] = payload
     manifest["referenceData"] = "."
     manifest["billboards"] = contract
+    if "referenceFlames" in manifest:
+        outputs[Path("QuakeBSPCastleFlames.bin")] = bake_castle_flames(
+            archive, manifest["referenceFlames"], contract["mdlWorldUnitsPerTexel"],
+        )
     destination = output / name
     destination.mkdir(parents=True, exist_ok=True)
     for relative, payload in outputs.items():

@@ -4,7 +4,7 @@ from collections import Counter, defaultdict
 from dataclasses import replace
 
 
-def pair_alias_snapshots(rows, fly_rows):
+def pair_alias_snapshots(rows, view_rows):
     """Reindex demo states so two snapshots share their common contiguous bytes.
 
     Group tokens are remapped without changing their draw order. Fly rows keep
@@ -12,9 +12,9 @@ def pair_alias_snapshots(rows, fly_rows):
     Each returned blob is immutable, and each snapshot remains one contiguous
     read. No decompression, extra indirection or runtime work is introduced.
     """
-    if not 0 <= fly_rows <= len(rows):
-        raise ValueError("fly suffix length is outside the alias row sequence")
-    demo_end = len(rows) - fly_rows
+    if not 0 <= view_rows <= len(rows):
+        raise ValueError("view suffix length is outside the alias row sequence")
+    demo_end = len(rows) - view_rows
     sequences = list(
         dict.fromkeys(
             tuple(s.packed() for s in row.dynamic_states) for row in rows[:demo_end]

@@ -22,7 +22,11 @@ FlatProjectComponent:
         lm      R12, (TEXTURE_RECIPROCAL_HIGH)
         lm      R13, (TEXTURE_RECIPROCAL_LOW)
         move    R7, R11
+.if .defined(QUAKE_CACHED_LIGHTMAP_BLOCK8) && (BSP_RENDER_SCALE = 2)
         jal     TextureDivideQ12LoadedCold
+.else
+        jal     TextureDivideQ12LoadedCached
+.endif
         nop
         move    R11, R7
         move    R0, R3

@@ -14,6 +14,9 @@ BRUSH_CURRENT_SOURCE_FACE      = BRUSH_RASTER_STATE + $10
 BRUSH_CURRENT_LOCAL_FACE       = BRUSH_RASTER_STATE + $12
 BRUSH_FRAGMENT_FIRST_VERTEX_LO = CLIP_EDGE_Y
 BRUSH_FRAGMENT_FIRST_VERTEX_HI = CLIP_I0_X
+.ifdef BRUSH_SINGLE_BANK_STREAMS
+BRUSH_CURRENT_SLOT_MOVING      = BRUSH_CURRENT_ENTITY ; Bit 15 until metadata insertion.
+.endif
 BRUSH_FRAGMENT_VERTEX_COUNT    = CLIP_I0_Y
 BRUSH_WORLD_ACTIVE_TEXTURE     = TRI_RETURN
 BRUSH_VERTEX_X_Q2              = BRUSH_RASTER_STATE + $1E
@@ -49,57 +52,80 @@ BRUSH_CLIP_RETURN              = BRUSH_COORD_RETURN
 .assert BRUSH_RASTER_RETURN = BRUSH_RASTER_STATE, error, "Sky owner probe moved away from the brush raster return"
 
 BrushRenderMixedTokens:
-.if .defined(PLAYABLE_RESIDENT_WORLD) && (BSP_RENDER_SCALE = 2)
-        move    R0, #0
+.if .defined(PLAYABLE_RESIDENT_WORLD) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_RESIDENT_WORLD_X3))
+        sub     R0
 BrushRenderMixedTokensAtCursor:
 .endif
         sm      (BRUSH_RASTER_RETURN), R11
-        ; StageSkyCommand clears this word before every command. Publishing
-        ; the ordinary mixed-walker return therefore doubles as sky ownership
-        ; without another call or flag update in no-sky frames.
-.if !(.defined(PLAYABLE_RESIDENT_WORLD) && (BSP_RENDER_SCALE = 2))
+        ; StageSkyCommand clears this word, so saving the return doubles as sky ownership.
+.if !(.defined(PLAYABLE_RESIDENT_WORLD) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_RESIDENT_WORLD_X3)))
+  .if PACKET_BATCH_SELECTOR
+        sub     R0
+  .else
         move    R0, #0
+  .endif
 .endif
         sm      (BRUSH_TOKEN_CURSOR), R0
         iwt     R1, #FACES
         sm      (BRUSH_WORLD_FACE_POINTER), R1
-        iwt     R1, #$FFFF
+        ibt     R1, #$FF
         sm      (BRUSH_WORLD_ACTIVE_TEXTURE), R1
+.if PACKET_BATCH_SELECTOR
+        ; All real tokens use at most one tag bit. At capacity the terminator
+        ; reuses the expired build return, which is dead after publication.
+        .assert BRUSH_TOKENS + 2 * GSU_BRUSH_MIXED_TOKEN_CAPACITY = BRUSH_BUILD_RETURN, error, "Mixed terminator has no scratch word"
+        lm      R10, (BRUSH_TOKEN_COUNT)
+        with    R10
+        add     R10
+        iwt     R2, #BRUSH_TOKENS
+        with    R10
+        add     R2
+        movew   (R10), R1
+BrushMixedTokenLoop:
+        add     R0
+BrushMixedTokenPresent:
+.else
         bra     BrushMixedTokenLoop
         nop
 BrushMixedTokenPresent:
+.endif
         iwt     R10, #BRUSH_TOKENS
-        with    R10
+        with    R10                     ; Singleton check needs this marker's address.
         add     R0
         movew   R3, (R10)
+        iwt     R1, #$E000
         from    R3
-        add     R3                      ; C = bit 15 (Fragment), N = bit 14 (LeafMarker), R3 preserved.
-        bcs     BrushMixedFragment
-        nop
-        bmi     BrushMixedLeafMarker
-        add     R0                      ; Delay slot: N = bit 13 (Alias); harmless if LeafMarker taken.
-        bmi     BrushMixedAlias
-        nop
+        and     R1
+        bne     BrushMixedSpecial
 .if .defined(QUAKE_MSU_WORLD_KEEP) && (BSP_RENDER_SCALE = 2)
+        nop
         sm      (BRUSH_CURRENT_TOKEN), R3
         jal     MsuMixedWorldGateThunk
 .elseif .defined(PLAYABLE_EMPTY_COMPOSED) && !.defined(QUAKE_MSU_CACHE) && (BSP_COMPOSED_CACHE_SELECTED_FACE_COUNT = 0)
+        link    #4
   .if .defined(PLAYABLE_FLAT_MONOTONE_RASTER) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_FLAT_X3_CODE))
         .export FlatMixedWorldFaceTarget, FlatMixedWorldFaceFullTarget
 FlatMixedWorldFaceFullTarget = BrushRenderWorldFace
-FlatMixedWorldFaceTarget = *+2
+FlatMixedWorldFaceTarget = *+1
   .endif
-        jal     BrushRenderWorldFace
+        GSU_ABSOLUTE_GOTO BrushRenderWorldFace
 .else
+        link    #4
   .if .defined(PLAYABLE_FLAT_MONOTONE_RASTER) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_FLAT_X3_CODE))
         .export FlatMixedWorldFaceTarget, FlatMixedWorldFaceFullTarget
 FlatMixedWorldFaceFullTarget = BrushTryRenderComposedWorldFace
-FlatMixedWorldFaceTarget = *+2
+FlatMixedWorldFaceTarget = *+1
   .endif
-        jal     BrushTryRenderComposedWorldFace
+        GSU_ABSOLUTE_GOTO BrushTryRenderComposedWorldFace
 .endif
 BrushMixedTokenAdvance:
         lm      R0, (BRUSH_TOKEN_CURSOR)
+.if PACKET_BATCH_SELECTOR
+        inc     R0
+        sm      (BRUSH_TOKEN_CURSOR), R0
+        bra     BrushMixedTokenPresent
+        add     R0
+.else
         lm      R1, (BRUSH_TOKEN_COUNT)
         inc     R0
         sm      (BRUSH_TOKEN_CURSOR), R0
@@ -107,19 +133,61 @@ BrushMixedTokenCheck:
         cmp     R1
         bne     BrushMixedTokenPresent
         add     R0                      ; Delay slot: 2*cursor (harmless if done).
+.endif
 BrushRenderMixedDone:
         lm      R11, (BRUSH_RASTER_RETURN)
         ret
         nop
+.if !PACKET_BATCH_SELECTOR
 BrushMixedTokenLoop:
         lm      R1, (BRUSH_TOKEN_COUNT)
         bra     BrushMixedTokenCheck
         nop
+.endif
+BrushMixedSpecial:
+.if PACKET_BATCH_SELECTOR
+        sub     R1                      ; Only the terminator has all three bits.
+        beq     BrushRenderMixedDone
+        nop
+.endif
+        from    R3
+        add     R3                      ; C = bit 15 (Fragment), N = bit 14 (LeafMarker), R3 preserved.
+        bcs     BrushMixedFragment
+        nop
+.if PACKET_BATCH_SELECTOR
+        bpl     BrushMixedAlias
+        inc     R10                     ; Marker fallthrough advances toward the next token.
+.else
+        bmi     BrushMixedLeafMarker
+        nop
+        bra     BrushMixedAlias
+        nop
+.endif
 BrushMixedLeafMarker:
+.if PACKET_BATCH_SELECTOR
+        ; The published $FFFF sentinel becomes zero, while a fragment
+        ; ($8000..$83FF) stays negative. Stop at the first non-fragment.
+        ; Empty groups have no work. A lone fragment can take the direct
+        ; mixed-token path. Keep the marker pointer for contested groups.
+        .assert BRUSH_LINK_INDEX_MASK <= $03FF, error, "Mixed link field grew"
+        inc     R10
+        ldw     (R10)
+        inc     R0
+        bpl     BrushMixedTokenAdvance
+        inc     R10
+        inc     R10
+        ldw     (R10)
+        inc     R0
+        bpl     BrushMixedTokenAdvance
+        dec     R10
+        with    R10
+        sub     #3
+.else
         iwt     R1, #BRUSH_TRAVERSAL_NODE_MASK
         from    R3
         and     R1
         sm      (BRUSH_CURRENT_LEAF_KEY), R0
+.endif
         jal     BrushRenderLeafGroup
         ibt     R0, #$FF
         sm      (BRUSH_WORLD_ACTIVE_TEXTURE), R0
@@ -134,8 +202,6 @@ BrushMixedAlias:
         nop
         sm      (BRUSH_CURRENT_TOKEN), R3
         jal     AliasRenderBillboard
-        ibt     R0, #$FF
-        sm      (BRUSH_WORLD_ACTIVE_TEXTURE), R0
         bra     BrushMixedTokenAdvance
         nop
 BrushMixedFragment:
@@ -148,13 +214,41 @@ BrushMixedFragment:
         sm      (BRUSH_WORLD_ACTIVE_TEXTURE), R0
         bra     BrushMixedTokenAdvance
         nop
-        .res (GSU_T4_BRUSH_FRAGMENT_OFFSET - $2D) - GSU_BRUSH_CODE_OFFSET - (* - DynamicBrushOverlayStart), $01 ; Unreachable; preserve GSU_T4_BRUSH_FRAGMENT_OFFSET.
+BrushLoadCheckBackfacing:
+        bpl     BrushLoadCurrentFragmentStoreRet
+        nop
+        jmp     R11
+        sub     R0
+BrushRenderFragmentDone:
+        lm      R11, (BRUSH_FRAGMENT_RETURN)
+        ret
+.ifdef BRUSH_BATCH_FACING
+        nop
+.if .defined(PLAYABLE_MAP_ID) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_E1M1_X3_WORLD_CLIP))
+BRUSH_BATCH_FACE_ONLY = 1
+.endif
+BrushClassifyFreshLinks:
+        sm      (BRUSH_MERGE_RETURN), R11
+        lm      R0, (BRUSH_LINK_COUNT)
+.ifdef BRUSH_BATCH_FACE_ONLY
+        add     R0
+        add     R0
+        iwt     R10, #BRUSH_LINKS
+        with    R10
+        add     R0
+        iwt     R11, #BrushBatchFacingNext
+        jmp     R11
+        cache                           ; CBR $95A0 covers the loop and the shared plane test.
+.else
+        GSU_ABSOLUTE_GOTO BrushBatchFacing, shared_delay
+        add     R0
+.endif
+.endif
+        .res (GSU_T4_BRUSH_FRAGMENT_OFFSET - $27) - GSU_BRUSH_CODE_OFFSET - (* - DynamicBrushOverlayStart), $01 ; Unreachable; preserve GSU_T4_BRUSH_FRAGMENT_OFFSET.
 
 BrushRenderFragment:
         sm      (BRUSH_FRAGMENT_RETURN), R11
-        jal     BrushLoadCurrentFragment
-        nop
-        jal     BrushFaceLazyFacing
+        jal     BrushLoadCurrentFragmentR0
         nop
         moves   R0, R0
         beq     BrushRenderFragmentDone
@@ -190,129 +284,20 @@ FlatBrushDirectBuildTarget = *+2
   .endif
         jal     BrushBuildFragmentView
 .endif
-        nop
         lm      R11, (BRUSH_FRAGMENT_RETURN)
         GSU_ABSOLUTE_GOTO BrushRasterPreparedPolygon
-BrushRenderFragmentDone:
-        lm      R11, (BRUSH_FRAGMENT_RETURN)
-        ret
-        nop
-        .res ($9560 - 15) - GSU_BRUSH_CODE_OFFSET - (* - DynamicBrushOverlayStart), $01
-
-; Resolve the link, runtime slot identity, and banked fragment descriptor.
-; Both the direct renderer and the row-local depth arbiter share this cold
-; setup, while all established world and standalone texture kernels remain
-; byte-identical.
-BrushLoadCurrentFragment:
-        lm      R0, (BRUSH_CURRENT_LINK)
-        sm      (BRUSH_FRAGMENT_LOAD_RETURN), R11
-        add     R0
-        add     R0
-        iwt     R10, #BRUSH_LINKS
-        with    R10
-        add     R0
-        movew   R1, (R10)
-BrushLoadCurrentFragmentLinked:
-.if .defined(PLAYABLE_MAP_ID) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_E1M1_X3_WORLD_CLIP))
-        .assert (.loword(BrushLoadCurrentFragmentLinked) & $0F) = 0, lderror, "BrushLoadCurrentFragmentLinked drifted off 16-byte cache line"
-        cache
+.ifdef BRUSH_BATCH_FACE_ONLY
+BrushBatchFacingDone:
+        GSU_ABSOLUTE_GOTO BrushMergeWithSavedReturn
 .endif
-        inc     R10
-        inc     R10
-        movew   R0, (R10)
-        sm      (BRUSH_CURRENT_FRAGMENT_ID), R1
-        hib
-        lsr
-        move    R5, R0
-        add     R0
-        add     R0
-        add     R0                      ; 8s.
-        iwt     R10, #BRUSH_SLOT_TABLE+BRUSH_SLOT_ENTITY
-        with    R10
-        add     R0
-        movew   R3, (R10)
+        .res ($9560 - 17) - GSU_BRUSH_CODE_OFFSET - (* - DynamicBrushOverlayStart), $01
 
-        ; Keep the raw link word in R1 until the descriptor decode.
-        ; Descriptor records are eight-byte aligned and cannot cross banks.
-.ifndef BRUSH_SINGLE_BANK_STREAMS
-        move    R0, R1
-        ; Word0 retains the facing bit for the cheap predicate below. Strip
-        ; it from the descriptor bank; the low12 address mask already does so.
-        hib
-        lsr
-        lsr
-        lsr
-        lsr
-.if BSP_BRUSH_TEN_BIT_LINKS
-        and     #1                      ; Exclude packed next-high bit13.
-.else
-        and     #3
-.endif
-        iwt     R2, #BSP_BRUSH_FRAGMENT_DESCRIPTORS_FIRST_BANK
-        add     R2
-        romb
-        move    R0, R1
-.else
-        move    R0, #BSP_BRUSH_FRAGMENT_DESCRIPTORS_FIRST_BANK
-        romb
-        move    R0, R1
-.endif
-        iwt     R1, #$0FFF
-        and     R1
-        add     R0
-        add     R0
-        add     R0
-        iwt     R4, #BSP_BRUSH_FRAGMENT_DESCRIPTORS_ROM_ADDRESS
-        lm      R11, (BRUSH_FRAGMENT_LOAD_RETURN)
-        to      R14                      ; gsu-lint: allow-r14-rom-buffer
-        add     R4
-        ; Interleave RAM descriptor stores into ROM-buffer refill shadows.
-        sm      (BRUSH_CURRENT_SLOT), R5
-        to      R1
-        getb
-        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
-        sm      (BRUSH_CURRENT_ENTITY), R3
-        with    R1
-        getbh
-        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
-        sm      (BRUSH_CURRENT_PACKED_FACE), R1
-        to      R2
-        getb
-        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
-        with    R2
-        getbh
-        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
-        sm      (BRUSH_FRAGMENT_FIRST_VERTEX_LO), R2
-        to      R3
-        getb
-        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
-        with    R3
-        getbh
-        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
-        sm      (BRUSH_FRAGMENT_FIRST_VERTEX_HI), R3
-        getb
-        sm      (BRUSH_FRAGMENT_VERTEX_COUNT), R0
-        ret
-
-; Keep the public call slot and lazy facing inside BrushLoadCurrentFragmentLinked's
-; $9560..$95BF six-line cache span while preserving BrushFaceFrontFacing at $95FA.
-BrushFaceAdmittedFacing:
-BrushFaceLazyFacing:
-        lm      R0, (BRUSH_CURRENT_FRAGMENT_ID)
-        moves   R0, R0
-        bmi     BrushFaceLazyHit
-        add     R0                      ; Delay slot shifts BACK bit14 -> sign; R0 dead on miss.
-        GSU_ABSOLUTE_GOTO BrushFaceLazyMiss
-BrushFaceLazyHit:
-        bmi     BrushFaceLazyHitDone
-        sub     R0                      ; Single-byte delay clears either result.
-        inc     R0
-BrushFaceLazyHitDone:
-        ret
-.if .defined(PLAYABLE_E1M1_SHADED_PROJECTOR) && .defined(BSP_WORLD_LIGHTMAP_CLOSED_GRID_PROVEN)
+.include "quake/BrushLoadFragment.i"
+.if .defined(PLAYABLE_E1M1_SHADED_PROJECTOR) && .defined(BRUSH_SINGLE_BANK_STREAMS) && .defined(BSP_WORLD_LIGHTMAP_CLOSED_GRID_PROVEN)
   .if BSP_WORLD_LIGHTMAP_CLOSED_GRID_PROVEN
 ; Fast bank-$70 RAM world-endpoint proof (part 2/3): check S/T non-saturation
 ; and height bound before entering the cached polygon-vertex loop.
+        .align  GSU_CACHE_LINE_BYTES, $01
 TextureEndpointValidateWorldFastT:
         lm      R0, (LIGHTMAP_MIN_BLOCK_S)
         lob
@@ -340,133 +325,119 @@ TextureEndpointValidateWorldFastT:
 @Slow:  GSU_ABSOLUTE_GOTO TextureEndpointValidateWorldSlowROM
   .endif
 .endif
-        .res $95FA - GSU_BRUSH_CODE_OFFSET - (* - DynamicBrushOverlayStart), $01
-.assert .loword(BrushFaceFrontFacing) = $95FA, lderror, "Facing arithmetic entry moved"
-
-; Return one when the camera is on the visible side of the source face plane.
-; QBSA stores Q6 planes in baseline Q2 world space. Variant origin is exact
-; Q3 Quake translation; round it to the Q2 geometry domain before testing.
-BrushFaceFrontFacing:
-        lm      R0, (BRUSH_CURRENT_PACKED_FACE)
-        move    R1, R0
+.ifdef BRUSH_LINK_MIN_DEPTH
+; Only successfully projected opaque links reach this leaf. Keep the
+; facing tags and slot intact for subsequent material and alias reads.
+BrushSaveMinimumDepth:
+        moves   R2, R2
+        bmi     @Done
+        nop
+        from    R8
+        add     R8
         add     R0
+        iwt     R10, #BRUSH_LINKS
+        with    R10
+        add     R0
+        ldw     (R10)
+        iwt     R1, #BRUSH_LINK_MIN_DEPTH
+        or      R1
+        stw     (R10)
+        inc     R10
+        inc     R10
+        from    R2
+        hib
+        stb     (R10)
+@Done:  ret
+        nop
+.endif
+        .assert BRUSH_CAMERA_Q2_Y = BRUSH_CAMERA_Q2_X + 2, error, "Brush camera Q2 Y must follow X"
+        .assert BRUSH_CAMERA_Q2_Z = BRUSH_CAMERA_Q2_X + 4, error, "Brush camera Q2 Z must follow Y"
+        .res $9600 - GSU_BRUSH_CODE_OFFSET - (* - DynamicBrushOverlayStart), $01
+.assert .loword(BrushFaceLazyMiss) = $9600, lderror, "BrushFaceLazyMiss drifted off $9600 cache line"
+
+; Compute exact 32-bit front-facing test for an unknown fragment and cache the
+; result in link bits 15..14. Recover the slot origin and link pointer here.
+BrushFaceLazyMiss:
+.ifdef BRUSH_SINGLE_BANK_STREAMS
+        from    R2
+        to      R3
+        sub     #BRUSH_SLOT_ENTITY
+        dec     R10
+        dec     R10
+BrushFaceTestPlane:
+        move    R0, #BSP_BRUSH_PLANES_BANK
+        romb
+        from    R4
+        add     R4
+        add     R0
+        add     R4                       ; 5 * packed face.
+.else
+        from    R10
+        to      R3
+        sub     #BRUSH_SLOT_ENTITY
+        move    R10, R7
+        move    R0, #BSP_BRUSH_PLANES_BANK
+        romb
+        from    R1
+        add     R1                       ; 2f.
         add     R0                       ; 4f.
         add     R1                       ; 5f.
-        move    R4, #BSP_BRUSH_PLANES_BANK
-        from    R4
-        romb
+.endif
         iwt     R4, #BSP_BRUSH_PLANES_ADDRESS
         to      R14                      ; gsu-lint: allow-r14-rom-buffer
         add     R4
-        lm      R0, (BRUSH_CURRENT_SLOT)
-        add     R0
-        add     R0
-        add     R0                       ; 8s.
-        to      R7
-        getbs
-        inc     R14                      ; gsu-lint: allow-r14-rom-buffer
-        iwt     R3, #BRUSH_SLOT_TABLE+BRUSH_SLOT_ORIGIN_X_Q3
-        with    R3
-        add     R0
-        to      R8
-        getbs
-        inc     R14                      ; gsu-lint: allow-r14-rom-buffer
-        sm      (BRUSH_FACE_CULL_RETURN), R11
-        to      R9
-        getbs
-        inc     R14                      ; gsu-lint: allow-r14-rom-buffer
+        iwt     R7, #BRUSH_CAMERA_Q2_X
         move    R5, #16
-        move    R12, #0
-        move    R11, #0
+        move    R8, #0                   ; Signed 32-bit accumulator low.
+        move    R9, #0                   ; Signed 32-bit accumulator high.
+        move    R12, #3
+        iwt     R13, #@AxisLoop
+@AxisLoop:
+        to      R6
+        getbs
+        moves   R6, R6
+        beq     @AxisSkip
+        inc     R14                      ; gsu-lint: allow-r14-rom-buffer
+        movew   R0, (R3)
+        add     R5
+        asr
+        asr
+        asr
+        asr
+        asr
+        movew   R1, (R7)
+        from    R1
+        sub     R0
+        lmult
+        with    R8
+        add     R4
+        with    R9
+        adc     R0
+@AxisSkip:
+        inc     R3
+        inc     R3
+        inc     R7
+        loop
+        inc     R7
+        ; Subtract the signed Q6 plane distance in full 32-bit precision.
         getb
         inc     R14                      ; gsu-lint: allow-r14-rom-buffer
         move    R2, #0
-        to      R10
         getbh
-
-        moves   R6, R7
-        beq     BrushFaceSkipX
-        nop
-        movew   R0, (R3)
-        add     R5
-        asr
-        asr
-        asr
-        asr
-        asr
-        lm      R1, (BRUSH_CAMERA_Q2_X)
-        from    R1
-        sub     R0
-        lmult
-        move    R12, R4                 ; Signed 32-bit accumulator low.
-        move    R11, R0                 ; Signed 32-bit accumulator high.
-
-BrushFaceSkipX:
-        inc     R3
-        inc     R3
-        moves   R6, R8
-        beq     BrushFaceSkipY
-        nop
-        movew   R0, (R3)
-        add     R5
-        asr
-        asr
-        asr
-        asr
-        asr
-        lm      R1, (BRUSH_CAMERA_Q2_Y)
-        from    R1
-        sub     R0
-        lmult
-        with    R12
-        add     R4
-        with    R11
-        adc     R0
-
-BrushFaceSkipY:
-        inc     R3
-        inc     R3
-        moves   R6, R9
-        beq     BrushFaceSkipZ
-        nop
-        movew   R0, (R3)
-        add     R5
-        asr
-        asr
-        asr
-        asr
-        asr
-        lm      R1, (BRUSH_CAMERA_Q2_Z)
-        from    R1
-        sub     R0
-        lmult
-        with    R12
-        add     R4
-        with    R11
-        adc     R0
-
-BrushFaceSkipZ:
-        ; Subtract the signed Q6 plane distance in full 32-bit precision.
-        ; R2 was initialized to 0 during the dist_hi ROM fetch.
-        moves   R10, R10
-        bpl     BrushFaceDistanceHighReady
+        moves   R0, R0
+        bpl     @DistPos
         nop
         dec     R2
-BrushFaceDistanceHighReady:
-        with    R12
-        sub     R10
-        with    R11
+@DistPos:
+        with    R8
+        sub     R0
+        with    R9
         sbc     R2
-        bpl     BrushFaceBackFacing
-        sub     R0                      ; Clears R0 on both paths.
+        bpl     @Back
+        sub     R0                       ; Clears R0 on both paths.
         inc     R0
-BrushFaceBackFacing:
-        lm      R11, (BRUSH_FACE_CULL_RETURN)
-        ret
-BrushFaceLazyMiss:
-        sm      (BRUSH_FACING_LAZY_RETURN), R11
-        jal     BrushFaceFrontFacing
-        move    R3, R0                   ; Exact 0/1 survives pointer reconstruction.
+@Back:
+        move    R3, R0                   ; Exact 0/1 survives tag writeback.
         .assert BRUSH_LINK_KNOWN_TAG = $8000, error, "BrushFaceLazyMiss expects KNOWN bit 15"
         .assert BRUSH_LINK_BACKFACING_TAG = $4000, error, "BrushFaceLazyMiss expects BACKFACING bit 14"
         ibt     R0, #3
@@ -475,22 +446,93 @@ BrushFaceLazyMiss:
         ror
         ror
         ; Miss only occurs when KNOWN=0, where BACK is guaranteed clear.
-        lm      R1, (BRUSH_CURRENT_FRAGMENT_ID)
-        to      R1
+        movew   R1, (R10)
         or      R1
-        sm      (BRUSH_CURRENT_FRAGMENT_ID), R1
+        stw     (R10)
+        move    R0, R3
+        ret
+BrushFaceLazyEnd:
+.assert .loword(BrushFaceLazyEnd) <= ((.loword(BrushLoadCurrentFragmentLinked) & $FFF0) + GSU_CACHE_BYTES), lderror, "BrushFaceLazyMiss left the fragment loader cache window"
+.ifdef PLAYABLE_MAP_ID
+; Mark an opaque frustum/projection-culled link as backfacing (tag 11) so the
+; alias-visibility mask skips it for every alias without re-transforming it.
+BrushMarkCurrentLinkCulled:
         lm      R0, (BRUSH_CURRENT_LINK)
         add     R0
         add     R0
         iwt     R10, #BRUSH_LINKS
         with    R10
         add     R0
-        movew   (R10), R1
-        move    R0, R3
-        lm      R11, (BRUSH_FACING_LAZY_RETURN)
-        ret
-BrushFaceLazyEnd:
-.assert .loword(BrushFaceLazyEnd) <= ((.loword(BrushLoadCurrentFragmentLinked) & $FFF0) + GSU_CACHE_BYTES), lderror, "BrushFaceLazyMiss left the fragment loader cache window"
+        movew   R1, (R10)
+        iwt     R0, #(BRUSH_LINK_KNOWN_TAG | BRUSH_LINK_BACKFACING_TAG)
+        or      R1
+        movew   (R10), R0
+        jmp     R11
+        sub     R0
+.endif
+.if .defined(PLAYABLE_E1M1_SHADED_PROJECTOR) && .defined(PLAYABLE_COMPACT_Q12_RECIPROCALS)
+; Once-per-polygon straight-line firstY/lastY clamp evicted from
+; TextureShadeProjectLoopCache ($D890..$DA8F) into the $968C..$96D9 slack
+; reclaimed by compacting BrushFaceLazyMiss. Runs 100% uncached (CBR=$D890).
+  .if BSP_RENDER_SCALE = 3
+TextureShadeProjectFinalizeColdWithEndPtr:
+        sm      (CONVEX_SCREEN_END_PTR), R5
+  .endif
+TextureShadeProjectFinalizeCold:
+  .if BSP_RENDER_SCALE = 3
+TextureShadeProjectEndPtrReady:
+  .endif
+        lm      R0, (CONVEX_FORWARD_PTR)
+        sm      (CONVEX_REVERSE_PTR), R0
+        ibt     R1, #63
+        from    R2
+        add     R1
+        bpl     TextureShadeRasterFirstYPositive
+        add     R0
+        sub     R0
+TextureShadeRasterFirstYPositive:
+        hib
+        move    R2, R0
+        move    R1, #BSP_VIEW_HEIGHT
+        sub     R1
+        bcs     TextureShadeProjectRejected
+        dec     R1
+TextureShadeRasterFirstYReady:
+        sm      (CONVEX_RASTER_Y), R2
+        ibt     R3, #65
+        from    R8
+        sub     R3
+        bmi     TextureShadeProjectRejected
+        add     R0
+TextureShadeRasterLastYPositive:
+        hib
+        ; Reject inverted rows before clamping. The first is in range.
+        sub     R2
+        bmi     TextureShadeProjectRejected
+        add     R2
+        sub     R1
+        bcc     TextureShadeRasterLastYReady
+        add     R1
+TextureShadeClampLastY:
+        move    R0, R1
+TextureShadeRasterLastYReady:
+TextureShadeRasterRowsReady:
+        lm      R11, (TEXTURE_PROJECT_RETURN)
+        sm      (CONVEX_TOP_PTR), R0
+        sub     R0
+        jmp     R11
+        inc     R0
+TextureShadeProjectRejected:
+        lm      R11, (TEXTURE_PROJECT_RETURN)
+        jmp     R11
+        sub     R0
+        ; Preserve the following brush-facing cache origin at both scales.
+  .if BSP_RENDER_SCALE = 3
+        .res 66 - (BSP_VIEW_HEIGHT = 67) - (* - TextureShadeProjectFinalizeColdWithEndPtr), $01
+  .else
+        .res 66 - (BSP_VIEW_HEIGHT = 67) - (* - TextureShadeProjectFinalizeCold), $01
+  .endif
+.endif
 
 .macro BrushPrepareWorldGeometry
         ; The mixed world subsequence is byte-for-byte the selector's painter
@@ -515,14 +557,71 @@ BrushFaceLazyEnd:
         sm      (CONVEX_INDEX_PTR), R0
 .endmacro
 
-.ifdef BSP_WORLD_SLIPGATE_FRAME_0
-        .res ($96D5 + 5 - $95FA) - (* - BrushFaceFrontFacing), $01 ; Unreachable; preserve GSU_T4_BRUSH_WORLD_OFFSET.
+.ifdef BRUSH_BATCH_FACING
+.ifdef BRUSH_BATCH_FACE_ONLY
+; Fresh links need only the slot origin and packed face. The shared plane
+; test stamps both facing bits and returns with R10 still at the link.
+BrushBatchFacing:
+        umult   #8
+        iwt     R3, #BRUSH_SLOT_TABLE
+        with    R3
+        add     R0
+        dec     R10
+        dec     R10
+        move    R0, #BSP_BRUSH_FRAGMENT_DESCRIPTORS_FIRST_BANK
+        romb
+        ldw     (R10)
+        add     R0                      ; Scaling discards the next-link bit.
+        add     R0
+        add     R0
+        iwt     R4, #BSP_BRUSH_FRAGMENT_DESCRIPTORS_ROM_ADDRESS
+        to      R14                     ; gsu-lint: allow-r14-rom-buffer
+        add     R4
+        getb
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        to      R4
+        getbh
+        GSU_ABSOLUTE_GOTO BrushFaceTestPlane
+.assert .loword(*) <= (.loword(BrushBatchFacingNext) + GSU_CACHE_BYTES), lderror, "Fresh-facing loop crosses cache window"
 .else
-        .res ($96D8 + 5 - $95FA) - (* - BrushFaceFrontFacing), $01 ; Unreachable; preserve GSU_T4_BRUSH_WORLD_OFFSET.
+; Run fresh links through the normal facing test while the fragment loader
+; stays cached. The miss path returns the link address in R10 and preserves
+; R11. Traversal then emits only front-facing fragments in their original order.
+BrushBatchFacing:
+        add     R0
+        iwt     R10, #BRUSH_LINKS
+        with    R10
+        add     R0
+        iwt     R11, #BrushBatchFacingNext
+BrushBatchFacingNext:
+        iwt     R0, #BRUSH_LINKS
+        cmp     R10
+        beq     @Done
+        nop
+        with    R10
+        sub     #4
+        movew   R1, (R10)
+        GSU_ABSOLUTE_GOTO BrushLoadCurrentFragmentLinked
+@Done:
+        GSU_ABSOLUTE_GOTO BrushMergeWithSavedReturn
+.endif
+.endif
+.if .defined(BSP_WORLD_SLIPGATE_FRAME_0) || .defined(PLAYABLE_CASTLE_ANIM)
+        .res ($96D5 + 5 - $9600) - (* - BrushFaceLazyMiss), $01 ; Unreachable; preserve GSU_T4_BRUSH_WORLD_OFFSET.
+.else
+        .res ($96D8 + 5 - $9600) - (* - BrushFaceLazyMiss), $01 ; Unreachable; preserve GSU_T4_BRUSH_WORLD_OFFSET.
 .endif
 BrushRenderWorldFace:
-        ; Batch all four RAM reads from BRUSH_WORLD_FACE_POINTER before the
-        ; return/source/geometry sm burst to eliminate sm->lm/moveb stalls.
+        ; Batch all 4 RAM reads before the sm burst to hide RAM stalls.
+  .if PACKET_DRAW_FACE_BYTES = 4
+        lm      R10, (BRUSH_WORLD_FACE_POINTER)
+        PACKET_LOAD_DRAW_FACE R1
+        sm      (BRUSH_TOKEN_RETURN), R11
+        inc     R10
+        inc     R10
+        sm      (CONVEX_FACE_VERTICES), R1
+        sm      (CONVEX_INDEX_PTR), R0
+  .else
         lm      R10, (BRUSH_WORLD_FACE_POINTER)
         moveb   R6, (R10)
         inc     R10
@@ -532,20 +631,32 @@ BrushRenderWorldFace:
         inc     R10
         moveb   R1, (R10)
         sm      (BRUSH_TOKEN_RETURN), R11
-        sm      (PACKET_SOURCE_INDEX), R3
-        sm      (CONVEX_FACE_VERTICES), R1
         with    R10
         add     #(BSP_FACE_RECORD_BYTES - 2)
-        sm      (BRUSH_WORLD_FACE_POINTER), R10
+        sm      (CONVEX_FACE_VERTICES), R1
         add     R0
         iwt     R1, #INDICES
         add     R1
         sm      (CONVEX_INDEX_PTR), R0
+  .endif
 
+.if .defined(PLAYABLE_LIGHTMAP_AT_RASTER) && .defined(PLAYABLE_WORLD_COORDINATE_STREAM)
+        ; Stream-only indices are resolved by TextureStreamWorldIndex.
+        move    R0, #WORLD_TEXTURE_AUX_ROM_BANK
+        romb
+        sm      (BRUSH_WORLD_FACE_POINTER), R10
+        iwt     R4, #BSP_WORLD_FACE_TEXTURE_ID_GSU_ROM_ADDRESS
+        sm      (PACKET_SOURCE_INDEX), R3
+.if .defined(BSP_WORLD_SLIPGATE_FRAME_0) || .defined(PLAYABLE_CASTLE_ANIM)
+        with    R4
+        add     R3
+.endif
+.else
         ; Source face record supplies the absolute world texture-coordinate
         ; cursor; packet face records deliberately retain only raster fields.
         move    R0, #WORLD_FACES_ROM_BANK
         romb
+        sm      (BRUSH_WORLD_FACE_POINTER), R10
         from    R3
         add     R3                       ; 2f.
         to      R1
@@ -554,9 +665,10 @@ BrushRenderWorldFace:
         iwt     R4, #WORLD_FACES_ROM_ADDRESS
         to      R14                      ; gsu-lint: allow-r14-rom-buffer
         add     R4
+        sm      (PACKET_SOURCE_INDEX), R3
         ; Global packed texture identity address computed during ROM fetch.
         iwt     R4, #BSP_WORLD_FACE_TEXTURE_ID_GSU_ROM_ADDRESS
-.ifdef BSP_WORLD_SLIPGATE_FRAME_0
+.if .defined(BSP_WORLD_SLIPGATE_FRAME_0) || .defined(PLAYABLE_CASTLE_ANIM)
         with    R4
         add     R3
 .endif
@@ -567,10 +679,10 @@ BrushRenderWorldFace:
         sm      (TEXTURE_WORLD_INDEX), R0
         from    R2
         romb
-.ifdef BSP_WORLD_SLIPGATE_FRAME_0
+.endif
+.if .defined(BSP_WORLD_SLIPGATE_FRAME_0) || .defined(PLAYABLE_CASTLE_ANIM)
         link    #4
         GSU_ABSOLUTE_GOTO LoadAnimatedStartWorldTextureId
-        sm      (TEXTURE_ID), R0
         inc     R0
         lob
         beq     BrushRenderWorldFaceDone
@@ -582,7 +694,6 @@ BrushRenderWorldFace:
         add     R4
         lm      R1, (BRUSH_WORLD_ACTIVE_TEXTURE)
         getb
-        sm      (TEXTURE_ID), R0
         inc     R0
         lob
         beq     BrushRenderWorldFaceDone
@@ -591,20 +702,30 @@ BrushRenderWorldFace:
         cmp     R1
         beq     BrushWorldTextureReady
         nop
+        sm      (TEXTURE_ID), R0
         sm      (BRUSH_WORLD_ACTIVE_TEXTURE), R0
         move    R1, R0
+.ifdef PLAYABLE_CASTLE_ANIM
+        ; The animated world button crosses into the brush texture banks.
+        jal     BrushLoadPackedTextureFromR1
+.else
         jal     BrushLoadWorldTextureNoBank
+.endif
         jal     TextureSelectSampleRoutine
+.if .defined(PLAYABLE_LIGHTMAP_AT_RASTER) && .defined(PLAYABLE_WORLD_COORDINATE_STREAM)
+        bra     BrushWorldTextureReady
+        nop
+        .res GSU_T4_BRUSH_WORLD_OFFSET - GSU_BRUSH_CODE_OFFSET - (* - DynamicBrushOverlayStart), $01
+.endif
 BrushWorldTextureReady:
         lm      R0, (TEXTURE_RENDER_MODE)
         dec     R0
         bne     BrushWorldNotLightmapped
         nop
         TexturePrepareWorldLightmap
-        jal     TextureRenderConvexFaceShaded
-        bra     BrushRenderWorldFaceDone
-        nop
-        .res 1, $01
+        lm      R11, (BRUSH_TOKEN_RETURN)
+        GSU_ABSOLUTE_GOTO TextureRenderConvexFaceShaded
+        .res 2, $01
         TextureWorldLightmapDispatchPadding
 BrushWorldNotLightmapped:
         lm      R11, (BRUSH_TOKEN_RETURN)
@@ -615,6 +736,7 @@ BrushArbiterPrepareCandidateSpanPublish:
         jal     BrushArbiterPrepareCandidateSpan
         sm      (TEXTURE_SPAN_X), R1
         sm      (TEXTURE_SPAN_END_X), R3
+        sm      (CONVEX_MAX_X), R7
         lm      R11, (TEXTURE_SPAN_RETURN)
         moves   R0, R0
         jmp     R11
@@ -632,14 +754,17 @@ BrushRenderWorldFaceDone:
 BrushLoadPackedTexture:
         lm      R1, (TEXTURE_ID)
 BrushLoadPackedTextureFromR1:
+.if BSP_WORLD_TEXTURE_COUNT < 128
+        ibt     R0, #BSP_WORLD_TEXTURE_COUNT
+.else
         iwt     R0, #BSP_WORLD_TEXTURE_COUNT
+.endif
         from    R1
         to      R2
         sub     R0
         bpl     BrushLoadExtraTexture
         nop
-        move    R3, #WORLD_TEXTURE_AUX_ROM_BANK
-        from    R3
+        ibt     R0, #WORLD_TEXTURE_AUX_ROM_BANK
         romb
 BrushLoadWorldTextureNoBank:
         iwt     R4, #BSP_WORLD_TEXTURE_DIRECTORY_GSU_ROM_ADDRESS
@@ -688,8 +813,7 @@ BrushLoadTextureDirectoryReady:
         nop
 BrushLoadExtraTexture:
         move    R1, R2
-        move    R3, #BSP_BRUSH_TEXDIR_BANK
-        from    R3
+        ibt     R0, #BSP_BRUSH_TEXDIR_BANK
         romb
         iwt     R4, #BSP_BRUSH_TEXDIR_ADDRESS
         bra     BrushLoadTextureDirectoryReady
@@ -714,23 +838,21 @@ BrushSelectTextureSampleRoutineTextured:
 .endif
 BrushLoadFaceMaterial:
         ; Leaf routine: R11 is untouched across the 16-byte material record read.
+        move    R0, #BSP_BRUSH_FRAGMENT_FACES_BANK
+        romb
         lm      R0, (BRUSH_CURRENT_PACKED_FACE)
   .repeat 4
         add     R0
   .endrepeat
         iwt     R4, #BSP_BRUSH_FRAGMENT_FACES_ADDRESS
-        with    R4
-        add     R0
-        move    R0, #BSP_BRUSH_FRAGMENT_FACES_BANK
-        romb
-        GSU_SET_ROM_BUFFER_ADDRESS R4
+        to      R14                      ; gsu-lint: allow-r14-rom-buffer
+        add     R4
         ; Skip unused source texinfo (+2..+3) and repeated packed face (+4..+5).
-        with    R4
-        add     #6
         getb
         inc     R14                      ; gsu-lint: allow-r14-rom-buffer
         getbh
-        GSU_SET_ROM_BUFFER_ADDRESS R4
+        with    R14                      ; gsu-lint: allow-r14-rom-buffer
+        add     #5
         sm      (BRUSH_CURRENT_SOURCE_FACE), R0
         getb
         inc     R14                      ; gsu-lint: allow-r14-rom-buffer
@@ -750,12 +872,13 @@ BrushLoadFaceMaterial:
         inc     R14                      ; gsu-lint: allow-r14-rom-buffer
         getbh
         inc     R14                      ; gsu-lint: allow-r14-rom-buffer
+        inc     R14                      ; gsu-lint: allow-r14-rom-buffer (skip unused inline model +13; sm hides +14 fetch).
         sm      (BRUSH_FACE_T_OFFSET), R0
-        inc     R14                      ; gsu-lint: allow-r14-rom-buffer (skip unused inline model +13).
         getb
         sm      (BRUSH_CURRENT_LOCAL_FACE), R0
         ret
         nop
+        .res    4, $01 ; Preserve downstream cache-line alignments.
 
 
 ; Inline overrides precede external-BSP overrides. Ordinary brushes stop at
@@ -764,6 +887,66 @@ BrushResolveTextureOverride:
 .if .defined(PLAYABLE_MAP_ID)
 .if BSP_BRUSH_VTEX_COUNT = 0
         ret
+        nop
+.elseif .defined(PLAYABLE_CASTLE_ANIM)
+        ; E1M2 face records name a fixed representative of each family.
+        ; The S-CPU freezes each material alongside the moving brush poses.
+        lm      R0, (TEXTURE_ID)
+        ibt     R1, #38
+        cmp     R1
+        beq     @Button
+        nop
+        ibt     R1, #40
+        cmp     R1
+        beq     @Floor
+        nop
+        ibt     R1, #44
+        cmp     R1
+        beq     @Shoot
+        nop
+        ibt     R1, #58
+        cmp     R1
+        beq     @MedSide
+        nop
+        ibt     R1, #59
+        cmp     R1
+        beq     @Med
+        nop
+        ret
+        nop
+@Button:
+        lm      R0, (GSU_CASTLE_TEXTURES)
+        bra     @Store
+        nop
+@Floor: lm      R0, (GSU_CASTLE_TEXTURES+2)
+        bra     @Store
+        nop
+@Shoot: lm      R0, (GSU_CASTLE_TEXTURES+4)
+        bra     @Store
+        nop
+@MedSide:
+        lm      R0, (GSU_CASTLE_TEXTURES+6)
+        bra     @Store
+        nop
+@Med:   lm      R0, (GSU_CASTLE_TEXTURES+8)
+@Store: sm      (TEXTURE_ID), R0
+.if .defined(PLAYABLE_RESIDENT_WORLD) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_RESIDENT_WORLD_X3))
+        sm      (GSU_CASTLE_TEXTURES+12), R1 ; Nonzero material in the resident image.
+.endif
+        ret
+        nop
+LoadAnimatedStartWorldTextureId:
+        GSU_SET_ROM_BUFFER_ADDRESS R4
+        BSP_ROM_LOAD_BYTE R0
+        ibt     R1, #26
+        cmp     R1
+        bne     @Done
+        nop
+        lm      R0, (GSU_CASTLE_TEXTURES+10)
+.if .defined(PLAYABLE_RESIDENT_WORLD) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_RESIDENT_WORLD_X3))
+        sm      (GSU_CASTLE_TEXTURES+12), R1
+.endif
+@Done:  ret
         nop
 .else
 .ifdef PLAYABLE_BRUSH_OVERRIDE_SLOT_MASK
@@ -786,6 +969,25 @@ BrushResolveTextureOverride:
 @CheckSlot:
         lsr
         bcc     @NoOverride
+        nop
+.elseif .defined(PLAYABLE_BRUSH_OVERRIDE_MAX_SLOT)
+        ; Exact per-slot override membership table in BSP_GSU_ROM2_BANK skips
+        ; the cached VTEX linear scan on every non-overridden brush slot.
+        lm      R2, (BRUSH_CURRENT_SLOT)
+        iwt     R0, #PLAYABLE_BRUSH_OVERRIDE_MAX_SLOT + 1
+        from    R2
+        sub     R0
+        bcs     @NoOverride
+        nop
+        move    R0, #BSP_GSU_ROM2_BANK
+        romb
+        iwt     R4, #.loword(PlayableBrushOverrideFaceMasks)
+        from    R4
+        to      R14                     ; gsu-lint: allow-r14-rom-buffer
+        add     R2
+        getb
+        moves   R0, R0
+        beq     @NoOverride
         nop
 .endif
         ; Keep the immutable row window and the requested material in
@@ -848,6 +1050,14 @@ BrushResolveTextureOverride:
         .assert BSP_BRUSH_VTEX_RECORD_BYTES = 3, error, "Brush texture override record changed"
         .assert BSP_EXTERNAL_BSP_ENTITY_SLOT_FIRST <= $0100, error, "Brush override slot exceeds its byte domain"
         .assert BSP_BRUSH_VTEX_ADDRESS + BSP_BRUSH_VTEX_COUNT * 3 <= $10000, lderror, "Brush texture overrides cross their ROM bank"
+.ifdef PLAYABLE_BRUSH_OVERRIDE_MAX_SLOT
+.pushseg
+.segment "GSU_SKY_ROM_CODE"
+PlayableBrushOverrideFaceMasks:
+        .incbin "Data/PlayableBrushOverrideMasks.bin"
+.assert * - PlayableBrushOverrideFaceMasks = PLAYABLE_BRUSH_OVERRIDE_MAX_SLOT + 1, error, "Brush override face mask length changed"
+.popseg
+.endif
         .res $7C - (* - BrushResolveTextureOverride), $01
 .else
         sm      (BRUSH_TEXTURE_LOAD_RETURN), R11
@@ -921,26 +1131,22 @@ BrushLoadFaceLightmapToPool:
         with    R9
         add     #4
 BrushLoadFaceLightmapDirectory:
-        lm      R3, (BRUSH_CURRENT_PACKED_FACE)
-        move    R1, R3
-        with    R1
-        add     R1
-        with    R1
-        add     R1
-        with    R1
-        add     R1
-        with    R1
-        sub     R3                       ; 7f.
-        iwt     R4, #BSP_BRUSH_LIGHTDIR_ADDRESS
-        with    R4
-        add     R1
         move    R0, #BSP_BRUSH_LIGHTDIR_BANK
         romb
-        GSU_SET_ROM_BUFFER_ADDRESS R4
+        lm      R3, (BRUSH_CURRENT_PACKED_FACE)
+        from    R3
+        add     R3
+        add     R0
+        add     R0
+        sub     R3                       ; 7f.
+        iwt     R4, #BSP_BRUSH_LIGHTDIR_ADDRESS
+        to      R14                      ; gsu-lint: allow-r14-rom-buffer
+        add     R4
         BSP_ROM_LOAD_SIGNED_BYTE R0
         move    R7, R0
         sm      (LIGHTMAP_ROM_BANK), R0
         BSP_ROM_LOAD_WORD R0
+        move    R4, R0
         sm      (LIGHTMAP_ROM_ADDRESS), R0
         BSP_ROM_LOAD_BYTE R0
         sm      (LIGHTMAP_WIDTH), R0
@@ -956,14 +1162,10 @@ BrushLoadFaceLightmapDirectory:
         nop
         GSU_ABSOLUTE_GOTO BrushLoadFaceLightmapDone
 :
-        lm      R4, (LIGHTMAP_ROM_ADDRESS)
         GSU_SET_ROM_BUFFER_ADDRESS R4
         QuakeLightmapSampleCount
         move    R12, R0
-        ; Material prepass callers supply the sample address immediately after
-        ; their pending four-byte pool header. If the complete grid fits, load
-        ; ROM straight there; arbitrary fly-camera overflow keeps the existing
-        ; fixed-cache fallback and will publish an unpacked material reference.
+; Keep lightmap pool header + unpacked grid aligned inside BRUSH_ARB_POOL.
         moves   R9, R9
         beq     BrushLoadLightmapFixedDestination
         nop
@@ -990,11 +1192,10 @@ BrushLoadFaceLightmapDone:
         lm      R11, (BRUSH_TEXTURE_LOAD_RETURN)
         ret
         nop
+        .res    9, $01 ; Preserve downstream cache-line alignments.
 
-; Stream one polygon's contiguous QBSF occurrence records directly from ROM.
-; R13 retains the current ROM bank and R9 the output cursor across the transform,
-; classifier, and coordinate helpers. Records are four-byte aligned, so the six
-; known 32 KiB crossings occur exactly between vertices.
+; Stream one polygon's contiguous QBSF occurrence records from ROM.
+; R13=ROM bank, R9=output cursor. Four-byte alignment keeps bank wraps between vertices.
 .if .defined(PLAYABLE_FLAT_BRUSH_MATERIAL) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_E1M1_X3_WORLD_CLIP))
         .export BrushBuildFragmentView
 .endif
@@ -1004,24 +1205,22 @@ BrushBuildFragmentView:
         jal     BrushPrepareFragmentAffine
         nop
 .endif
-        ; Resolve the first occurrence's bank/address once. Subsequent records
-        ; advance R14 sequentially until its exact zero wrap selects a new bank.
         lm      R3, (BRUSH_FRAGMENT_FIRST_VERTEX_LO)
 .ifdef BRUSH_SINGLE_BANK_STREAMS
         iwt     R13, #BSP_BRUSH_FRAGMENT_VERTICES_FIRST_BANK
 .else
         from    R3
         hib
-  .repeat 4
+        .repeat 4
         lsr
-  .endrepeat
+        .endrepeat
         to      R1
         lsr
         lm      R0, (BRUSH_FRAGMENT_FIRST_VERTEX_HI)
         and     #1
-  .repeat 3
+        .repeat 3
         add     R0
-  .endrepeat
+        .endrepeat
         with    R1
         add     R0
         iwt     R2, #BSP_BRUSH_FRAGMENT_VERTICES_FIRST_BANK
@@ -1031,7 +1230,6 @@ BrushBuildFragmentView:
 .endif
         move    R0, R13
         romb
-
 .ifndef BRUSH_SINGLE_BANK_STREAMS
         iwt     R5, #$1FFF
         with    R3
@@ -1044,8 +1242,12 @@ BrushBuildFragmentView:
         with    R4
         add     R0
         GSU_SET_ROM_BUFFER_ADDRESS R4
-
         iwt     R9, #TEXTURE_VIEW_A
+.if .defined(PLAYABLE_MAP_ID) && .defined(PLAYABLE_BRUSH_FRAGMENT_AFFINE) && (((BSP_RENDER_SCALE = 2) && .defined(PLAYABLE_BRUSH_VERTEX_TWO_PASS_X2)) || ((BSP_RENDER_SCALE = 3) && .defined(PLAYABLE_BRUSH_VERTEX_TWO_PASS_X3) && .defined(PLAYABLE_E1M1_X3_WORLD_CLIP)))
+BRUSH_VERTEX_TWO_PASS_ACTIVE = 1
+        lm      R12, (BRUSH_FRAGMENT_VERTEX_COUNT)
+        sm      (CONVEX_OUTPUT_COUNT), R12
+.else
         move    R0, #0
         sm      (TEXTURE_CLIP_OUTCODE), R0
         move    R0, #15
@@ -1053,141 +1255,17 @@ BrushBuildFragmentView:
         lm      R0, (BRUSH_FRAGMENT_VERTEX_COUNT)
         sm      (CONVEX_OUTPUT_COUNT), R0
         sm      (CONVEX_EDGE_COUNT), R0
-.if .defined(PLAYABLE_BRUSH_FRAGMENT_AFFINE) && (((BSP_RENDER_SCALE = 2) && .defined(PLAYABLE_BRUSH_VERTEX_TWO_PASS_X2)) || ((BSP_RENDER_SCALE = 3) && .defined(PLAYABLE_BRUSH_VERTEX_TWO_PASS_X3) && .defined(PLAYABLE_E1M1_X3_WORLD_CLIP)))
+.endif
+.if .defined(QC_E1M2_MOTION) && .defined(BRUSH_SINGLE_BANK_STREAMS)
+        lm      R13, (BRUSH_CURRENT_SLOT_MOVING) ; Bit 15 flags moving origin.
+.endif
+.ifdef BRUSH_VERTEX_TWO_PASS_ACTIVE
+        .align  GSU_CACHE_LINE_BYTES, $01
         cache
 .endif
-BrushFragmentVertexLoop:
-        BSP_ROM_LOAD_WORD R4
-        BSP_ROM_LOAD_WORD R7
-        ; BSP_ROM_LOAD_WORD ends with INC R14, leaving Z set only at $0000.
-        move    R1, R4
-.ifndef BRUSH_SINGLE_BANK_STREAMS
-        bne     BrushFragmentVertexAddressReady
-        nop
-        inc     R13
-        move    R0, R13
-        romb
-        iwt     R0, #BSP_BRUSH_FRAGMENT_VERTICES_ROM_ADDRESS
-        GSU_SET_ROM_BUFFER_ADDRESS R0
-BrushFragmentVertexAddressReady:
-.endif
-.ifdef GSU_PLATFORM_HEIGHTS
-        moves   R0, R7
-        bmi     BrushFragmentResolvePlatform
-        add     R0
-        bpl     BrushFragmentPlatformDone
-        nop
-BrushFragmentResolvePlatform:
-        jal     BrushResolvePlatformVertex
-BrushFragmentPlatformDone:
-.endif
-        ; Decode signed-byte bases plus two residual bits per axis exactly once.
-.if (.defined(PLAYABLE_MAP_ID) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_E1M1_X3_WORLD_CLIP))) || .defined(GSU_PLATFORM_HEIGHTS)
-        ; Immediate signed multiply reads the low byte and emits signed Q2.
-        with    R1
-        mult    #4
-        from    R4
-        to      R2
-        hib
-        with    R2
-        mult    #4
-        from    R7
-        to      R3
-        mult    #4
-        from    R7
-        hib
-        move    R7, R0
-        and     #3
-        with    R1
-        add     R0
-        from    R7
-        lsr
-        lsr
-        move    R7, R0
-        and     #3
-        with    R2
-        add     R0
-        from    R7
-        lsr
-        lsr
-        and     #3
-        with    R3
-        add     R0
-.else
-        with    R1
-        sex
-        move    R2, R4
-        with    R2
-        hib
-        with    R2
-        sex
-        move    R3, R7
-        with    R3
-        sex
-        with    R7
-        hib
-        with    R1
-        add     R1
-        with    R1
-        add     R1
-        move    R0, R7
-        and     #3
-        with    R1
-        add     R0
-        with    R2
-        add     R2
-        with    R2
-        add     R2
-        move    R0, R7
-  .repeat 2
-        lsr
-  .endrepeat
-        and     #3
-        with    R2
-        add     R0
-        with    R3
-        add     R3
-        with    R3
-        add     R3
-        move    R0, R7
-  .repeat 4
-        lsr
-  .endrepeat
-        and     #3
-        with    R3
-        add     R0
-.endif
-        sm      (BRUSH_VERTEX_X_Q2), R1
-        sm      (BRUSH_VERTEX_Y_Q2), R2
-        sm      (BRUSH_VERTEX_Z_Q2), R3
+.include "quake/BrushFragmentVertexLoop.i"
 
-.if .defined(PLAYABLE_BRUSH_FRAGMENT_AFFINE) && (((BSP_RENDER_SCALE = 2) && .defined(PLAYABLE_BRUSH_VERTEX_TWO_PASS_X2)) || ((BSP_RENDER_SCALE = 3) && .defined(PLAYABLE_BRUSH_VERTEX_TWO_PASS_X3) && .defined(PLAYABLE_E1M1_X3_WORLD_CLIP)))
-        movew   (R9), R1
-        inc     R9
-        inc     R9
-        movew   (R9), R2
-        inc     R9
-        inc     R9
-        movew   (R9), R3
-        inc     R9
-        inc     R9
-        jal     BrushComputeFragmentCoordinates
-        nop
-        lm      R0, (TEXTURE_CUR_S)
-        movew   (R9), R0
-        inc     R9
-        inc     R9
-        lm      R0, (TEXTURE_CUR_T)
-        movew   (R9), R0
-        inc     R9
-        inc     R9
-
-        lm      R0, (CONVEX_EDGE_COUNT)
-        dec     R0
-        sm      (CONVEX_EDGE_COUNT), R0
-        bne     BrushFragmentVertexLoop
-        nop
-
+.ifdef BRUSH_VERTEX_TWO_PASS_ACTIVE
 BrushFragmentTransformPass:
         sm      (CONVEX_OUTPUT_CURSOR), R9
         move    R13, R9
@@ -1195,6 +1273,15 @@ BrushFragmentTransformPass:
         iwt     R9, #TEXTURE_VIEW_A
 .ifdef PACKET_DEPTH_INLINE_RIGHT
         GSU_ABSOLUTE_GOTO BrushFragmentTransformLoopCached
+  .if .defined(BRUSH_SINGLE_BANK_STREAMS) && (.defined(GSU_PLATFORM_HEIGHTS) || .defined(QC_E1M2_MOTION))
+BrushFragmentResolvePlatform:
+    .ifdef QC_E1M2_MOTION
+        moves   R0, R13
+        bpl     BrushFragmentPlatformDone
+        nop
+    .endif
+        GSU_ABSOLUTE_GOTO BrushFragmentResolvePlatformCold
+  .endif
 .else
 BrushFragmentTransformLoop:
         movew   R1, (R9)
@@ -1244,7 +1331,19 @@ BrushFragmentVertexDone:
         sm      (TEXTURE_CLIP_AND_OUTCODE), R0
         lm      R11, (BRUSH_VERTEX_RETURN)
         ret
+.if .defined(BRUSH_SINGLE_BANK_STREAMS) && .defined(BRUSH_VERTEX_TWO_PASS_ACTIVE) && (.defined(GSU_PLATFORM_HEIGHTS) || .defined(QC_E1M2_MOTION)) && !.defined(PACKET_DEPTH_INLINE_RIGHT)
+BrushFragmentResolvePlatform:
+  .ifdef QC_E1M2_MOTION
+        moves   R0, R13
+        bpl     BrushFragmentPlatformDone
+        nop
+  .endif
+        GSU_ABSOLUTE_GOTO BrushFragmentResolvePlatformCold
+.endif
 .else
+        sm      (BRUSH_VERTEX_X_Q2), R1
+        sm      (BRUSH_VERTEX_Y_Q2), R2
+        sm      (BRUSH_VERTEX_Z_Q2), R3
         jal     ClipTransformQ2Registers
         nop
 .ifdef PLAYABLE_MAP_ID
@@ -1309,7 +1408,7 @@ BrushReuseFragmentProjectionThunk:
         ljmp    R12
         nop
 .endif
-.if .defined(PLAYABLE_E1M1_SHADED_PROJECTOR) && .defined(BSP_WORLD_LIGHTMAP_CLOSED_GRID_PROVEN)
+.if .defined(PLAYABLE_E1M1_SHADED_PROJECTOR) && .defined(BRUSH_SINGLE_BANK_STREAMS) && .defined(BSP_WORLD_LIGHTMAP_CLOSED_GRID_PROVEN)
   .if BSP_WORLD_LIGHTMAP_CLOSED_GRID_PROVEN
 ; Fast bank-$70 RAM world-endpoint proof (part 3/3): prove all CONVEX_SCREEN_COUNT
 ; polygon vertices lie inside [minS..maxS] x [minT..maxT] (guarantees every
@@ -1353,7 +1452,7 @@ BrushReuseFragmentProjectionThunk:
         ljmp    R12
         nop
   .endif
-  .if .defined(PLAYABLE_E1M1_SHADED_PROJECTOR) && .defined(BSP_WORLD_LIGHTMAP_CLOSED_GRID_PROVEN)
+  .if .defined(PLAYABLE_E1M1_SHADED_PROJECTOR) && .defined(BRUSH_SINGLE_BANK_STREAMS) && .defined(BSP_WORLD_LIGHTMAP_CLOSED_GRID_PROVEN)
     .if BSP_WORLD_LIGHTMAP_CLOSED_GRID_PROVEN
 TextureEndpointValidateWorldLoopRAM:
         iwt     R10, #TEXTURE_SCREEN+4
@@ -1391,6 +1490,42 @@ BrushComputeFragmentCoordinates:
 .endif
 .if .defined(PLAYABLE_MAP_ID) && .defined(PLAYABLE_BRUSH_FRAGMENT_AFFINE) && ((BSP_RENDER_SCALE = 2) || .defined(PLAYABLE_E1M1_X3_WORLD_CLIP))
 .include "quake/BrushFragmentAffine.sgs"
+  .if .defined(PLAYABLE_AXIAL_NODE_RECORDS) && ((PLAYABLE_MAP_ID = PLAYABLE_START_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M1_MAP_ID) || (PLAYABLE_MAP_ID = PLAYABLE_E1M2_MAP_ID))
+; Relocated out of BrushMergePainterTokens ($02C3) into the affine tail gap so
+; BrushRasterPreparedCulled stays in branch range of BrushRasterPreparedPolygon.
+BrushMergePainterAppendAliases:
+        ; AliasRenderDepthRewriteLoop will fill the suffix in sorted order.
+        ; Reserve the entire range now, retaining the per-token overflow flag.
+        lm      R0, (BRUSH_TOKEN_COUNT)
+        lm      R1, (ALIAS_TOKEN_COUNT)
+        add     R1
+        iwt     R2, #GSU_BRUSH_MIXED_TOKEN_CAPACITY+1
+        cmp     R2
+        bcs     @Overflow
+        nop
+        sm      (BRUSH_TOKEN_COUNT), R0
+        GSU_ABSOLUTE_GOTO BrushMergePainterDone
+@Overflow:
+        dec     R2
+        sm      (BRUSH_TOKEN_COUNT), R2
+        lm      R0, (BRUSH_OVERFLOW)
+        or      #BRUSH_OVERFLOW_TOKENS
+        sm      (BRUSH_OVERFLOW), R0
+        GSU_ABSOLUTE_GOTO BrushMergePainterDone
+  .endif
+  .if .defined(BRUSH_SINGLE_BANK_STREAMS) && .defined(BRUSH_VERTEX_TWO_PASS_ACTIVE) && (.defined(GSU_PLATFORM_HEIGHTS) || .defined(QC_E1M2_MOTION))
+BrushFragmentResolvePlatformCold:
+        jal     BrushResolvePlatformVertex
+        move    R1, R4
+        with    R1
+        mult    #4
+        from    R4
+        to      R2
+        hib
+        with    R2
+        mult    #4
+        GSU_ABSOLUTE_GOTO BrushFragmentPlatformDone
+  .endif
         .res $CC - (* - BrushComputeFragmentCoordinates), $01
 .else
 .ifdef BSP_BRUSH_ROTATED_YZ
@@ -1612,23 +1747,25 @@ BrushCoordinateSignReady:
 ; intersections created by another half-space remain inside every skipped
 ; linear half-space.
 BrushClipPreparedPolygon:
-        sm      (BRUSH_CLIP_RETURN), R11
-        lm      R0, (TEXTURE_CLIP_AND_OUTCODE)
-        moves   R0, R0
+        ; Batch all RAM reads before stores and keep R11 live across fast paths
+        ; (rejected and unclipped polygons skip BRUSH_CLIP_RETURN and CONVEX_OUTPUT_PTR).
+        lm      R2, (TEXTURE_CLIP_AND_OUTCODE)
+        moves   R2, R2
         bne     BrushClipPreparedRejected
         nop
-        iwt     R0, #TEXTURE_VIEW_A
-        sm      (CONVEX_INPUT_PTR), R0
-        iwt     R0, #TEXTURE_VIEW_B
-        sm      (CONVEX_OUTPUT_PTR), R0
         lm      R0, (CONVEX_OUTPUT_COUNT)
+        lm      R3, (TEXTURE_CLIP_OUTCODE)
         sm      (CONVEX_COUNT), R0
-        lm      R0, (TEXTURE_CLIP_OUTCODE)
-        moves   R0, R0
-        beq     BrushClipPreparedDone
+        iwt     R1, #TEXTURE_VIEW_A
+        sm      (CONVEX_INPUT_PTR), R1
+        moves   R3, R3
+        beq     BrushClipPreparedFastReturn
         nop
+        iwt     R1, #TEXTURE_VIEW_B
+        sm      (CONVEX_OUTPUT_PTR), R1
         move    R0, #0
         sm      (CONVEX_PLANE), R0
+        sm      (BRUSH_CLIP_RETURN), R11
 BrushClipPreparedPlaneLoop:
         lm      R0, (TEXTURE_CLIP_OUTCODE)
         lsr
@@ -1661,14 +1798,49 @@ BrushClipPreparedPlaneNext:
         nop
 BrushClipPreparedDone:
         lm      R0, (CONVEX_COUNT)
-        bra     BrushClipPreparedReturn
-        nop
-BrushClipPreparedRejected:
-        move    R0, #0
 BrushClipPreparedReturn:
         lm      R11, (BRUSH_CLIP_RETURN)
         ret
         nop
+BrushClipPreparedRejected:
+        move    R0, #0
+BrushClipPreparedFastReturn:
+        ret
+        nop
+.ifdef PLAYABLE_MAP_ID
+BrushRasterPreparedCulled:
+        lm      R11, (BRUSH_POLYGON_RETURN)
+        GSU_ABSOLUTE_GOTO BrushMarkCurrentLinkCulled
+.endif
+.if .defined(OCCLUSION_MASK_RAM_BRUSH_SCAN) || .defined(BRUSH_DEPTH_VIEW_CACHED)
+        ; Keep both link-scanner exits below CBR so the 15B loop occupies one
+        ; 16-byte cache line ($9C00..$9C0E) with zero extra line fills on exit.
+BrushMaskRunAdmitLocal:
+        sm      (OCCLUSION_MASK_LINK), R5
+        GSU_ABSOLUTE_GOTO BrushMaskRunAdmit
+BrushMaskRunDoneLocal:
+        sm      (OCCLUSION_MASK_LINK), R5
+        GSU_ABSOLUTE_GOTO BrushMaskCallROMReturn
+        .align  GSU_CACHE_LINE_BYTES, $01
+BrushMaskRunLoopPos:
+        .assert (.loword(BrushMaskRunLoopPos) & $0F) = 0, lderror, "BrushMaskRunLoopPos drifted off 16-byte cache line"
+        .assert .loword(BrushMaskRunDoneLocal) < .loword(BrushMaskRunLoopPos), lderror, "BrushMaskRunDoneLocal must stay below CBR"
+        cache
+BrushMaskRunLoopPosBody:
+        movew   R1, (R7)
+        from    R1
+        add     R1
+        bpl     BrushMaskRunAdmitLocal
+        nop
+        with    R7
+        add     R4
+        loop
+        inc     R5
+        bra     BrushMaskRunDoneLocal
+        nop
+BrushMaskRunLoopPosEnd:
+        .assert (BrushMaskRunLoopPosEnd - BrushMaskRunLoopPos) <= GSU_CACHE_LINE_BYTES, error, "BrushMaskRunLoopPos exceeded one cache line"
+.endif
         .res GSU_T4_BRUSH_RASTER_OFFSET - GSU_BRUSH_CODE_OFFSET - $1D - (* - DynamicBrushOverlayStart), $01 ; Unreachable; preserve GSU_T4_BRUSH_RASTER_OFFSET.
 
 BrushRasterPreparedPolygon:
@@ -1676,14 +1848,24 @@ BrushRasterPreparedPolygon:
         jal     BrushClipPreparedPolygon
         nop
         moves   R0, R0
+.ifdef PLAYABLE_MAP_ID
+        beq     BrushRasterPreparedCulled
+        nop
+.else
         beq     BrushRasterPreparedDone
         nop
+.endif
         jal     TextureProjectPolygonShaded
 BrushRasterPreparedProjected:
         nop
         moves   R0, R0
+.ifdef PLAYABLE_MAP_ID
+        beq     BrushRasterPreparedCulled
+        nop
+.else
         beq     BrushRasterPreparedDone
         nop
+.endif
         lm      R0, (TEXTURE_RENDER_MODE)
 BrushRasterPreparedLightmap:
         move    R1, #2

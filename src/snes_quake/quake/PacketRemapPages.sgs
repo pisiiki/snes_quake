@@ -1,6 +1,26 @@
 ; The two exclusion words cover all full pages. Capacity retries admit
 ; a subset of the same PVS, so their reachable vertices obey the same mask.
 PACKET_REMAP_PAGE_SIZE = BSP_WORLD_VERTEX_COUNT / 32
+.if PACKET_BATCH_SELECTOR
+; The first nonempty batch determines the clearing strategy. Once a packet
+; spans batches, keep admitted local IDs until the next PacketBegin.
+PacketBatchDispatch:
+        lm      R0, (PACKET_BATCH_READ_PTR)
+        moves   R0, R0
+        bne     @Continue
+        nop
+        lm      R0, (PACKET_BATCH_RESUME_ID)
+        iwt     R1, #BSP_WORLD_FACE_COUNT
+        cmp     R1
+        bne     @Several
+        nop
+        GSU_ABSOLUTE_GOTO PacketBatchProjectSingle
+@Continue:
+        GSU_ABSOLUTE_GOTO PacketBatchProjectBegin
+@Several:
+        sm      (PACKET_BATCH_READ_PTR), R1
+        GSU_ABSOLUTE_GOTO PacketClearRemapPages ; Skip cache alignment fill.
+.endif
 GSU_CACHE_KERNEL_BEGIN PacketClearRemapPages
         iwt     R10, #WORLD_VERTEX_REMAP+1
         iwt     R13, #PacketClearRemap
@@ -47,5 +67,9 @@ PacketRemapTail:
         loop
         inc     R10
 .endif
+.if PACKET_BATCH_SELECTOR
+        GSU_ABSOLUTE_GOTO PacketBatchProjectBegin
+.else
         GSU_ABSOLUTE_GOTO PacketRemapDone
+.endif
 GSU_CACHE_KERNEL_END PacketClearRemapPages

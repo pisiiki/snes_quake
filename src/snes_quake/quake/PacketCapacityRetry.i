@@ -56,35 +56,30 @@ PacketCapacityBeginCommon:
         move    R0, #WORLD_VERTICES_ROM_BANK
         romb
         GSU_SET_ROM_BUFFER_ADDRESS R4
-        ; Interleave the 4 ROM vertex byte loads with camera loads and mult #4
-        ; to hide the 5-cycle SuperFX ROM buffer fetch latency on every byte.
+        ; The ROM buffer has already latched R4. Use it as the signed
+        ; byte multiplier, then as the two-bit residual mask.
+        ibt     R4, #4
         lm      R5, (PACKET_CAMERA_Q2_X)
-        to      R1
         getb
         inc     R14                     ; gsu-lint: allow-r14-rom-buffer
-        with    R1
-        mult    #4
-        with    R1
+        mult    R4
+        to      R1
         sub     R5
         lm      R5, (PACKET_CAMERA_Q2_Y)
-        to      R2
         getb
         inc     R14                     ; gsu-lint: allow-r14-rom-buffer
-        with    R2
-        mult    #4
-        with    R2
+        mult    R4
+        to      R2
         sub     R5
         lm      R5, (PACKET_CAMERA_Q2_Z)
-        to      R3
         getb
         inc     R14                     ; gsu-lint: allow-r14-rom-buffer
-        with    R3
-        mult    #4
-        with    R3
+        mult    R4
+        to      R3
         sub     R5
+        dec     R4
         getb
         ; Add the packed two-bit Q2 residuals: (base*4 - cam) + rem == (base*4 + rem) - cam.
-        ibt     R4, #3
         to      R5
         and     R4
         with    R1

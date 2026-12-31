@@ -1,8 +1,17 @@
-"""Stock overkill callbacks and fixed-point bindings for E1M1."""
+"""Stock overkill callbacks and fixed-point bindings for live monsters."""
 from snes_tooling.quake.quakec_grunt import GRUNT_SLOT, GruntReference
 
 MODELS = ("progs/h_guard.mdl", "progs/h_dog.mdl", "progs/gib1.mdl", "progs/gib2.mdl", "progs/gib3.mdl")
 DEATH_SOUND = "player/udeath.wav"
+CASTLE_DEATHS = (
+    ("knight_die", -40, "progs/h_knight.mdl", MODELS[2:]),
+    ("army_die", -35, MODELS[0], MODELS[2:]),
+    ("ogre_die", -80, "progs/h_ogre.mdl", (MODELS[4],) * 3),
+    ("demon_die", -80, "progs/h_demon.mdl", (MODELS[2],) * 3),
+    ("wiz_die", -40, "progs/h_wizard.mdl", (MODELS[3],) * 3),
+)
+CASTLE_MODELS = tuple(row[2] for row in CASTLE_DEATHS) + MODELS[2:]
+CASTLE_GIB_TRACK = 46
 
 # Edict positions, linear velocity and angular velocity use signed Q3.
 # Scalar damage, random fractions, time and the three damage multipliers stay Q6.
@@ -35,12 +44,13 @@ def trace_death(program, models, archive, name, health, random):
     return vm
 
 
-def cover_overkill(trace, program, models, archive):
+def cover_overkill(trace, program, models, archive, *, castle=False):
     contracts = []
-    for name, head, fragments in (
-        ("army_die", MODELS[0], MODELS[2:]), ("dog_die", MODELS[1], (MODELS[4],) * 3),
-    ):
-        for health in (-36, -50, -199, -200):
+    actors = CASTLE_DEATHS if castle else (
+        ("army_die", -35, MODELS[0], MODELS[2:]), ("dog_die", -35, MODELS[1], (MODELS[4],) * 3),
+    )
+    for name, limit, head, fragments in actors:
+        for health in ((limit - 1, -99, -199, -200) if castle else (-36, -50, -199, -200)):
             vm = trace_death(program, models, archive, name, health, 0.75)
             pieces = range(GRUNT_SLOT, GRUNT_SLOT + 4)
             if tuple(vm.get(i, "model") for i in pieces) != (head, *fragments):
@@ -50,5 +60,8 @@ def cover_overkill(trace, program, models, archive):
             trace.pcs.update(vm.pcs)
             trace.stats.update(vm.stats)
             trace.builtins.update(vm.builtins)
-        contracts.append(dict(function=name, head=head, fragments=list(fragments), sound=DEATH_SOUND))
+        contract = dict(function=name, head=head, fragments=list(fragments), sound=DEATH_SOUND)
+        if castle:
+            contract["belowHealth"] = limit
+        contracts.append(contract)
     return contracts

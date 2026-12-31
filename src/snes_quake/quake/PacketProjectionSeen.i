@@ -37,6 +37,7 @@ PacketProjectWorldVertexRestore:
         lm      R13, (PACKET_FAN_VALID)
         bra     PacketFanClassify
         nop
+        .byte   0                       ; Keep PacketBasisDX even-aligned without executing a NOP.
 PacketProjectionLoadLocal:
         ; Keep the hot valid packet-local vertex lookup inside the 512B cache window.
         iwt     R10, #VALID

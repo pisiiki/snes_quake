@@ -123,17 +123,24 @@ def refine_world_face_edges(
     }
 
 
-PACKED_AFFINE_REFINEMENT_POLICY = "existing-eligible-q2-edge-endpoints-exact-affine-q4-v1"
+PACKED_AFFINE_REFINEMENT_POLICY = "existing-eligible-q2-edge-endpoints-exact-affine-q4-v2"
+
+
+def _interpolate_st(first, last, parameter):
+    return tuple(Fraction(a) + (b - a) * parameter
+                 for a, b in zip(first, last, strict=True))
 
 
 def packed_world_edge_candidates(packed_q2_vertices, contours, eligible, *,
-                                 source_vertices=None, extra_contours=()):
+                                 source_vertices=None, extra_contours=(), coordinates_q4=None):
     """Return exact interior endpoints shared with eligible encoded edge lines.
 
     This second stage concerns encoded geometry only: a source-collinear point
     can quantize off its source line, and conversely a source junction can pack
     exactly onto a neighboring edge. No position moves or vertex is created.
-    Texture interpolation is checked separately before any candidate is used.
+    A source-only endpoint becomes a shared packed endpoint once an eligible
+    edge accepts it with exact Q4 texture coordinates. Each receiving edge
+    still checks its own interpolation before emitting the vertex.
     """
     if len(contours) != len(eligible):
         raise ValueError("contour and eligibility counts differ")
@@ -168,6 +175,24 @@ def packed_world_edge_candidates(packed_q2_vertices, contours, eligible, *,
                 old = extra_points[key].get(parameter)
                 if old is None or vertex < old:
                     extra_points[key][parameter] = vertex
+    # Collect accepted donor points before visiting receivers. Splitting a
+    # straight edge cannot introduce a new line, so one pass closes the set.
+    if extra_contours and coordinates_q4 is not None:
+        for (face, edge), key in keys.items():
+            if key is None:
+                continue
+            ids, st = contours[face], coordinates_q4[face]
+            end = (edge + 1) % len(ids)
+            first, last = ids[edge], ids[end]
+            aa, bb = (_dot(key[0], packed_q2_vertices[v]) for v in (first, last))
+            for parameter, vertex in extra_points[key].items():
+                if parameter in line_points[key] or not min(aa, bb) < parameter < max(aa, bb):
+                    continue
+                if not _interior(source[vertex], source[first], source[last]):
+                    continue
+                exact = _interpolate_st(st[edge], st[end], Fraction(parameter - aa, bb - aa))
+                if all(value.denominator == 1 for value in exact):
+                    line_points[key][parameter] = vertex
     candidates = []
     for face, ids in enumerate(contours):
         edges = []
@@ -211,8 +236,7 @@ def refine_packed_face_coordinates(contour, coordinates_q4, candidates):
             if not previous < parameter < 1:
                 raise ValueError("packed junction parameters must be strictly ordered interior points")
             previous = parameter
-            exact = tuple(Fraction(a) + (b - a) * parameter
-                          for a, b in zip(first_st, last_st, strict=True))
+            exact = _interpolate_st(first_st, last_st, parameter)
             item = {"edge": edge, "from": first, "to": contour[(edge + 1) % len(contour)],
                     "inserted": vertex, "parameter": str(parameter),
                     "exactST": [str(value) for value in exact]}

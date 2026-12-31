@@ -111,8 +111,7 @@ void GameplaySession::Impl::ordinary_doors_tick()
                 const auto selector = metadata().at("stockExitMachinery").at("movers").size() + i;
                 if (vertical_pusher_blocked(eye, door, selector, ordinary_offset[i], current))
                 {
-                    field(512, "HEALTH") = gw(gs(player("HEALTH")) - environmental_damage(door.at("damage").get<int>()));
-                    damage_flash = 4;
+                    apply_environmental_damage(door.at("damage").get<int>());
                     motion = outward ? 3 : 1;
                     hydraulic_reversal(door, !outward, previous, age, ordinary_wait[i]);
                     ++sounds;

@@ -1,0 +1,52 @@
+.pushseg
+.segment "GSU_SKY_ROM_CODE"
+; A second sprite can ask the same visibility question before the end
+; of the pass. Identical bounds and depth preserve both the completed
+; mask and its remaining-pixel count, including streamed prechecks.
+BrushTryMask:
+        lm      R0, (CLIP_DEPTH)
+        lm      R1, (OCCLUSION_MASK_DEPTH)
+        cmp     R1
+        bne     BrushRepeatMiss
+        nop
+        lm      R0, (ALIAS_DEST_Y)
+        lm      R1, (OCCLUSION_MASK_FIRST_Y)
+        cmp     R1
+        bne     BrushRepeatMiss
+        nop
+        ; Stream prechecks run before ALIAS_DEST_X is initialized.
+        lm      R0, (ALIAS_FIRST_X)
+        moves   R0, R0
+        bpl     @Left
+        nop
+        sub     R0
+@Left:
+        lm      R1, (OCCLUSION_MASK_RECT_FIRST_X)
+        cmp     R1
+        bne     BrushRepeatMiss
+        nop
+        lm      R0, (ALIAS_LAST_X)
+        ibt     R1, #BSP_VIEW_WIDTH-1
+        cmp     R1
+        bcc     :+
+        nop
+        move    R0, R1
+:       lm      R1, (OCCLUSION_MASK_RECT_LAST_X)
+        cmp     R1
+        bne     BrushRepeatMiss
+        nop
+        lm      R0, (ALIAS_LAST_Y)
+        ibt     R1, #BSP_VIEW_HEIGHT-1
+        cmp     R1
+        bcc     :+
+        nop
+        move    R0, R1
+:       lm      R1, (OCCLUSION_MASK_RECT_LAST_Y)
+        cmp     R1
+        bne     BrushRepeatMiss
+        nop
+BrushRepeatHit:
+        GSU_ABSOLUTE_GOTO .loword(BrushMaskRead)
+BrushRepeatMiss:
+        GSU_ABSOLUTE_GOTO .loword(WorldBoundsReady)
+.popseg

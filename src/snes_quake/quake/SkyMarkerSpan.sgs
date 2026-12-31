@@ -116,7 +116,7 @@ SkyMarkerSpanPlotBegin:
         nop
         iwt     R0, #BSP_SKY_TOKEN_START
         color
-        moveb   R1, (R10)
+        movew   R1, (R10)
         plot
         inc     R10
         dec     R12
@@ -128,7 +128,7 @@ SkyMarkerSpanPlotBegin:
 SkyMarkerSpanPixel:
         ; Only the full row owns delimiters; neither vertical chunks nor
         ; perspective8/32-pixel boundaries introduce a token transition.
-        moveb   R1, (R10)
+        movew   R1, (R10)
         plot
         loop
         inc     R10
@@ -140,7 +140,7 @@ SkyMarkerSpanSingle:
         iwt     R0, #BSP_SKY_TOKEN_SINGLE
 SkyMarkerSpanFinal:
         color
-        moveb   R1, (R10)
+        movew   R1, (R10)
         plot
         sm      (TEXTURE_SPAN_X), R9
         lm      R11, (TEXTURE_SPAN_RETURN)

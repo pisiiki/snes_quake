@@ -144,8 +144,8 @@ def ambient_alias_outputs(archive, bsp, config, camera_hash, actors, *, extra_mo
     target = configured_mesen_target(config)
     include = alias.render_include(row_count=len(rows), sprite_count=len(sprites), static_count=0,
         chunk_count=count, row_directory=rowdir, sprite_directory=directory, static_states=st.static_location,
-        fly_facing=st.fly_facing_location, fly_facing_count=len(states), max_dynamic=len(states),
-        max_visible=len(states), max_groups=len(groups), fly_row=0, fly_row_count=8, mesen_target=target,
+        facing_table=st.facing_location, facing_count=len(states), max_dynamic=len(states),
+        max_visible=len(states), max_groups=len(groups), view_row=0, view_row_count=8, mesen_target=target,
         rotation=st.rotation_location, physical_halfbanks=halfbanks)
     if animated:
         include += f"BSP_START_AMBIENT_COUNT = {len(actors)}\nBSP_START_ZOMBIE_COUNT = 9\n".encode()
@@ -177,8 +177,8 @@ def ambient_alias_outputs(archive, bsp, config, camera_hash, actors, *, extra_mo
             actualMaxGsuRomBank=max(st.packer.location(i, 32767).bank for i in range(count)),
             chunkCount=count, chunkBytes=32768, storagePhysicalHalfbanks=halfbanks[:limit],
             spriteDirectoryRecordCount=len(sprites), flyFacingCapacity=128, flyFacingRecordCount=len(states),
-            flyFacingPackageOffset=st.fly_facing_location.flat_offset, flyFacingBank=st.fly_facing_location.bank,
-            flyFacingAddress=st.fly_facing_location.address),
+            flyFacingPackageOffset=st.facing_location.flat_offset, flyFacingBank=st.facing_location.bank,
+            flyFacingAddress=st.facing_location.address),
         outputs={path.name: dict(bytes=len(blob), sha256=sha256(blob).hexdigest()) for path, blob in outputs.items()})
     if animated:
         metadata["frameFamilies"] = [dict(model=name, frames=list(frames), views=views)

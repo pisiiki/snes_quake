@@ -59,7 +59,8 @@ class VisibilityStream:
         groups, tail = divmod(self.row_bytes + (4 if data else 0), 4)
         banks = 2 if self.liquid_planes else 1
         if (self.sparse or self.stride != 1024 or len(self.payload) != banks * self.row_count * self.stride
-                or tail != 1 or 6 + 5 * groups > self.stride):
+                or self.row_bytes <= 0 or self.row_count <= 0 or self.row_count * 2 > 0x2000
+                or tail not in (0, 1) or 6 + 5 * groups > self.stride):
             raise ValueError("invalid sparse visibility dimensions")
         page_sets = _vertex_pages(data, self.row_bytes) if data else None
         output = bytearray(len(self.payload))
@@ -69,7 +70,7 @@ class VisibilityStream:
             if page_sets:
                 row = _unused_pages(row, page_sets) + row
             output[start:body] = self.payload[start:body]
-            output[body] = row[-1]
+            output[body] = row[-1] if tail == 1 else 0
             cursor = body + 2
             for index in range(groups):
                 group = row[4 * index:4 * index + 4]

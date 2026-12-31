@@ -25,32 +25,13 @@ struct FullPrecisionReplay
 
     std::vector<Row> rows;
     SourceEntityTransforms static_entities;
-    SourceEntityTransforms baselines;
     std::vector<std::vector<int>> packed_alias_ids;
 
-    [[nodiscard]] const SourceEntityTransform* last_observed(std::size_t pose, int id) const
-    {
-        for (std::size_t end = pose + 1; end != 0; --end)
-        {
-            const auto& entities = rows.at(end - 1).entities;
-            if (const auto found = entities.find(id); found != entities.end())
-                return &found->second;
-        }
-        return nullptr;
-    }
-
-    [[nodiscard]] const SourceEntityTransform* entity(std::size_t pose, int id, bool is_static, bool fly) const
+    [[nodiscard]] const SourceEntityTransform* entity(std::size_t pose, int id, bool is_static) const
     {
         const auto& entities = is_static ? static_entities : rows.at(pose).entities;
         if (const auto found = entities.find(id); found != entities.end())
             return &found->second;
-        if (fly && !is_static)
-        {
-            if (const auto found = baselines.find(id); found != baselines.end())
-                return &found->second;
-            if (const auto found = static_entities.find(id); found != static_entities.end())
-                return &found->second;
-        }
         return nullptr;
     }
 };
@@ -109,7 +90,6 @@ load_full_precision_replay(const fs::path& path, const fs::path& track, const Br
         );
     }
     result.static_entities = entities(document.at("staticEntities"));
-    result.baselines = entities(document.at("baselines"));
     return result;
 }
 

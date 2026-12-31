@@ -4,7 +4,7 @@
 .assert BSP_TURBULENCE_CYCLE = 128, error, "Turbulence phase mask requires 128 entries"
 .assert BSP_TURBULENCE_PHASE_RECORD_BYTES = 3, error, "Turbulence staging requires packed LE24 Q16 phases"
 .assert BSP_TURBULENCE_PHASE_POSE_COUNT = BSP_DEMO_PRECISE_TRACK_POSE_COUNT, error, "Turbulence phase count must match the precise demo track"
-.assert BSP_TURBULENCE_FLY_CLOCK_FRACTION_BITS = 8, error, "Fly turbulence residual must remain Q8"
+.assert BSP_TURBULENCE_LIVE_CLOCK_FRACTION_BITS = 8, error, "Live turbulence residual must remain Q8"
 .assert BSP_TURBULENCE_PHASE_GSU_ROM_BANK = BSP_TURBULENCE_PHASE_EXPECTED_ROM_BANK, error, "Turbulence phase identity disagrees with its assigned bank"
 .assert ((BSP_TURBULENCE_PHASE_GSU_ROM_BANK < $40) .and (BSP_TURBULENCE_PHASE_GSU_ROM_ADDRESS >= $8000)) .or ((BSP_TURBULENCE_PHASE_GSU_ROM_BANK >= $40) .and (BSP_TURBULENCE_PHASE_GSU_ROM_BANK < $70) .and (BSP_TURBULENCE_PHASE_GSU_ROM_ADDRESS >= 0)), error, "Turbulence phase table escaped GSU ROM"
 .assert BSP_TURBULENCE_PHASE_GSU_ROM_END_ADDRESS <= $10000, error, "Turbulence phase table crosses its GSU ROM bank"
@@ -12,10 +12,10 @@
 .segment "CODE"
 InitTurbulenceClock:
         RW_assume a16i16
-        stz     fly_turbulence_phase_q16
-        stz     fly_turbulence_phase_q16+2
-        stz     fly_turbulence_phase_fraction_q8
-        stz     fly_turbulence_clock_revision
+        stz     live_turbulence_phase_q16
+        stz     live_turbulence_phase_q16+2
+        stz     live_turbulence_phase_fraction_q8
+        stz     live_turbulence_clock_revision
         stz     render_turbulence_phase_q16
         stz     render_turbulence_phase_q16+2
         stz     render_turbulence_present
@@ -30,57 +30,56 @@ InitTurbulenceClock:
         stz     presented_turbulence_phase_q16+2
         rts
 
-; Advance the fly clock from unpaused NTSC VBlank. The generated residual
+; Advance the live clock from unpaused NTSC VBlank. The generated residual
 ; schedule tracks Quake's 20-Hz phase without tying animation to render FPS.
-UpdateFlyTurbulenceClock:
+UpdateLiveTurbulenceClock:
         RW_assume a16i16
 .ifndef PLAYABLE_MAP_ID
         lda     runtime_menu_open
         bne     @Return
 .endif
 .ifdef PLAYABLE_MAP_ID
-        lda     fly_turbulence_phase_fraction_q8
+        lda     live_turbulence_phase_fraction_q8
         clc
-        adc     #BSP_TURBULENCE_FLY_CLOCK_FRACTION_STEP_Q8
+        adc     #BSP_TURBULENCE_LIVE_CLOCK_FRACTION_STEP_Q8
         cmp     #$0100
         and     #$00FF
-        sta     fly_turbulence_phase_fraction_q8
+        sta     live_turbulence_phase_fraction_q8
         ; The comparison's carry is the fractional phase rollover.
-        lda     fly_turbulence_phase_q16
-        adc     #BSP_TURBULENCE_FLY_CLOCK_PHASE_STEP_Q16
+        lda     live_turbulence_phase_q16
+        adc     #BSP_TURBULENCE_LIVE_CLOCK_PHASE_STEP_Q16
 .else
-        lda     fly_turbulence_phase_fraction_q8
+        lda     live_turbulence_phase_fraction_q8
         clc
-        adc     #BSP_TURBULENCE_FLY_CLOCK_FRACTION_STEP_Q8
+        adc     #BSP_TURBULENCE_LIVE_CLOCK_FRACTION_STEP_Q8
         cmp     #$0100
         bcc     @BaseStep
         and     #$00FF
-        sta     fly_turbulence_phase_fraction_q8
-        lda     #BSP_TURBULENCE_FLY_CLOCK_PHASE_STEP_Q16+1
+        sta     live_turbulence_phase_fraction_q8
+        lda     #BSP_TURBULENCE_LIVE_CLOCK_PHASE_STEP_Q16+1
         bra     @AddPhase
 @BaseStep:
-        sta     fly_turbulence_phase_fraction_q8
-        lda     #BSP_TURBULENCE_FLY_CLOCK_PHASE_STEP_Q16
+        sta     live_turbulence_phase_fraction_q8
+        lda     #BSP_TURBULENCE_LIVE_CLOCK_PHASE_STEP_Q16
 @AddPhase:
         clc
-        adc     fly_turbulence_phase_q16
+        adc     live_turbulence_phase_q16
 .endif
-        sta     fly_turbulence_phase_q16
-        lda     fly_turbulence_phase_q16+2
+        sta     live_turbulence_phase_q16
+        lda     live_turbulence_phase_q16+2
         adc     #0
         and     #$007F
-        sta     fly_turbulence_phase_q16+2
-        inc     fly_turbulence_clock_revision
+        sta     live_turbulence_phase_q16+2
+        inc     live_turbulence_clock_revision
 @Return:
         rts
 
 ; Publish one coherent integer phase after the owning render command is
-; sampled. Demo phases originate in renderer server time; fly phases originate
-; in the independent VBlank clock above. Revision retry closes an NMI race.
+; sampled. Retry if an NMI advanced the VBlank clock during the read.
 StageTurbulenceCommand:
         RW_assume a16i16
 @Retry:
-        lda     fly_turbulence_clock_revision
+        lda     live_turbulence_clock_revision
         pha
         lda     #GSU_TURBULENCE_TABLE_OFFSET
         sta     f:GSU_DATA_BASE+GSU_TURBULENCE_TABLE_BASE_OFFSET
@@ -92,27 +91,9 @@ StageTurbulenceCommand:
         bcc     @Ready
         cmp     #$0005
         bcs     @Ready
-        lda     render_demo_pose
-        cmp     #$FFFF
-        beq     @FlyPhase
-        asl
-        clc
-        adc     render_demo_pose
-        tax
-        RW      a8
-        lda     f:QuakeBSPTurbulencePhases+0,x
+        lda     live_turbulence_phase_q16+0
         sta     render_turbulence_phase_q16+0
-        lda     f:QuakeBSPTurbulencePhases+1,x
-        sta     render_turbulence_phase_q16+1
-        lda     f:QuakeBSPTurbulencePhases+2,x
-        sta     render_turbulence_phase_q16+2
-        stz     render_turbulence_phase_q16+3
-        RW      a16
-        bra     @Publish
-@FlyPhase:
-        lda     fly_turbulence_phase_q16+0
-        sta     render_turbulence_phase_q16+0
-        lda     fly_turbulence_phase_q16+2
+        lda     live_turbulence_phase_q16+2
         and     #$007F
         sta     render_turbulence_phase_q16+2
 @Publish:
@@ -123,7 +104,7 @@ StageTurbulenceCommand:
         sta     f:GSU_DATA_BASE+GSU_TURBULENCE_TABLE_BASE_OFFSET
 @Ready:
         pla
-        cmp     fly_turbulence_clock_revision
+        cmp     live_turbulence_clock_revision
         beq     :+
         jmp     @Retry
 :
@@ -139,9 +120,9 @@ PresentTurbulenceStateFromSlot:
         rts
 
 .segment "LORAM"
-fly_turbulence_phase_q16: .res 4
-fly_turbulence_phase_fraction_q8: .res 2
-fly_turbulence_clock_revision: .res 2
+live_turbulence_phase_q16: .res 4
+live_turbulence_phase_fraction_q8: .res 2
+live_turbulence_clock_revision: .res 2
 render_turbulence_phase_q16: .res 4
 render_turbulence_present: .res 2
 staging_turbulence_phase_q16: .res 4

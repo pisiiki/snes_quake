@@ -27,17 +27,17 @@ TURBULENCE_PHASE_FRACTION_BITS = 16
 TURBULENCE_PHASE_MASK = (TURBULENCE_CYCLE << 16) - 1
 TURBULENCE_PHASE_RECORD_BYTES = 3
 SNES_NTSC_FRAMES_PER_SECOND = 60.0988138974405
-FLY_CLOCK_FRACTION_BITS = 8
-FLY_CLOCK_FRACTION_DENOMINATOR = 1 << FLY_CLOCK_FRACTION_BITS
-FLY_CLOCK_STEP_Q24 = round(
+LIVE_CLOCK_FRACTION_BITS = 8
+LIVE_CLOCK_FRACTION_DENOMINATOR = 1 << LIVE_CLOCK_FRACTION_BITS
+LIVE_CLOCK_STEP_Q24 = round(
     TURBULENCE_SPEED
     * (1 << TURBULENCE_PHASE_FRACTION_BITS)
-    * FLY_CLOCK_FRACTION_DENOMINATOR
+    * LIVE_CLOCK_FRACTION_DENOMINATOR
     / SNES_NTSC_FRAMES_PER_SECOND
 )
-FLY_CLOCK_PHASE_STEP_Q16 = FLY_CLOCK_STEP_Q24 >> FLY_CLOCK_FRACTION_BITS
-FLY_CLOCK_FRACTION_STEP_Q8 = FLY_CLOCK_STEP_Q24 & (
-    FLY_CLOCK_FRACTION_DENOMINATOR - 1
+LIVE_CLOCK_PHASE_STEP_Q16 = LIVE_CLOCK_STEP_Q24 >> LIVE_CLOCK_FRACTION_BITS
+LIVE_CLOCK_FRACTION_STEP_Q8 = LIVE_CLOCK_STEP_Q24 & (
+    LIVE_CLOCK_FRACTION_DENOMINATOR - 1
 )
 
 # round(128*sin(i*pi/64)), i=0..32, frozen so generation never depends on a
@@ -215,18 +215,18 @@ def advance_fly_clock(
 
     if not 0 <= phase_q16 <= TURBULENCE_PHASE_MASK:
         raise TurbulenceError("fly turbulence phase escapes unsigned low-23 storage")
-    if not 0 <= fraction_q8 < FLY_CLOCK_FRACTION_DENOMINATOR:
+    if not 0 <= fraction_q8 < LIVE_CLOCK_FRACTION_DENOMINATOR:
         raise TurbulenceError("fly turbulence residual escapes unsigned Q8 storage")
     if not isinstance(ticks, int) or ticks < 0:
         raise TurbulenceError("fly turbulence ticks must be a nonnegative integer")
     accumulator = (
-        (phase_q16 << FLY_CLOCK_FRACTION_BITS)
+        (phase_q16 << LIVE_CLOCK_FRACTION_BITS)
         + fraction_q8
-        + ticks * FLY_CLOCK_STEP_Q24
-    ) % ((TURBULENCE_PHASE_MASK + 1) << FLY_CLOCK_FRACTION_BITS)
+        + ticks * LIVE_CLOCK_STEP_Q24
+    ) % ((TURBULENCE_PHASE_MASK + 1) << LIVE_CLOCK_FRACTION_BITS)
     return (
-        accumulator >> FLY_CLOCK_FRACTION_BITS,
-        accumulator & (FLY_CLOCK_FRACTION_DENOMINATOR - 1),
+        accumulator >> LIVE_CLOCK_FRACTION_BITS,
+        accumulator & (LIVE_CLOCK_FRACTION_DENOMINATOR - 1),
     )
 
 
@@ -280,6 +280,6 @@ def table_contract_bytes() -> bytes:
         TURBULENCE_TEXTURE_SIZE,
         TURBULENCE_COORD_FRACTION_BITS,
         TURBULENCE_PHASE_FRACTION_BITS,
-        FLY_CLOCK_PHASE_STEP_Q16,
-        FLY_CLOCK_FRACTION_STEP_Q8,
+        LIVE_CLOCK_PHASE_STEP_Q16,
+        LIVE_CLOCK_FRACTION_STEP_Q8,
     ) + build_turbulence_table()

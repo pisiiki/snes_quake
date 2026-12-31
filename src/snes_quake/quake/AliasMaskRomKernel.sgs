@@ -1,0 +1,510 @@
+; Cached GSU ROM kernels for alias occlusion mask polygons.
+;
+; BrushVisibility.sgs:BrushMaskRow pre-classifies vertex depth extrema in bank
+; $70 before LJMP so behind brushes exit with zero cache flushes and each class
+; enters its dedicated single <= 512-byte cache window directly:
+; 1. All-behind world kernel (ROM0 bank PLAYABLE_MAP_ID):
+;      - Claims OCCLUSION_MASK_WORLD_BITS at 8 pixels/byte with X-only linear
+;        edge interpolation, inline reciprocal lookup (<= 8192) and compact
+;        inline 1-step forward/reverse edge advance.
+; 2. Straddling kernel on E1M2 X2 (ROM0 bank PLAYABLE_MAP_ID):
+;      - Exact perspective (X, Z) edge interpolation without dead S/T math.
+;      - All-behind and all-in-front rows stay 100% inside the 512B cache window
+;        via a unified 8-pixel/byte mask loop.
+;      - Rare mixed-depth rows hand off cleanly to BrushMaskStraddleMixedRAM and
+;        re-enter AliasMaskStraddleReenterROM on the following scanline.
+; 3. All-in-front kernel on E1M2 X2 (GSU_BRUSH_STAGE_ROM_CODE, bank $6F):
+;      - Receives pre-computed R2=min_z and R4=max_z from BrushMaskRow, inlines
+;        hot-mirror edge reciprocal lookup + slot writeback, and keeps
+;        non-raising rows 100% cached.
+
+.pushseg
+.segment "GSU_ALIAS_MASK_ROM_CODE"
+.align 16, $01
+AliasMaskRomWindowStart:
+
+; Entered via LJMP from BrushMaskRow for all-behind world polygons only
+; (0 <= OCCLUSION_MASK_DEPTH < min_v_depth, OCCLUSION_MASK_LINK < 0,
+; RAMB = 1, ROMB = BSP_GSU_ROM2_BANK).
+AliasMaskPolygonEntryROM:
+.if (BSP_RENDER_SCALE = 3) && (!ALIAS_MASK_HAS_INFRONT_BANK)
+        cache
+        move    R0, #1
+        ramb
+        lm      R1, (OCCLUSION_MASK_DEPTH)
+        moves   R1, R1
+        bmi     @X3EntryBail
+        nop
+        iwt     R9, #TEXTURE_SCREEN + 8
+        lm      R12, (CONVEX_SCREEN_COUNT)
+        iwt     R13, #.loword(@X3DepthLoop)
+@X3DepthLoop:
+        movew   R0, (R9)
+        moves   R0, R0
+        bmi     @X3EntryBail
+        nop
+        from    R1
+        cmp     R0
+        bcs     @X3EntryBail
+        nop
+        with    R9
+        add     #TEXTURE_SHADE_SCREEN_RECORD_BYTES
+        loop
+        nop
+        lm      R0, (OCCLUSION_MASK_LINK)
+        moves   R0, R0
+        bmi     @X3BehindWorld
+        nop
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskDoneCold)
+@X3EntryBail:
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskBailCold)
+@X3BehindWorld:
+        move    R0, #BSP_GSU_ROM2_BANK
+        romb
+.endif
+AliasMaskRowLoopROM:
+        lm      R0, (OCCLUSION_MASK_Y)
+        BSP_SCALE_LOGICAL_TO_Q7 R0
+        ibt     R1, #64
+        add     R1
+        sm      (CONVEX_SAMPLE_Y), R0
+        ; Forward edge walk (wrap at CONVEX_SCREEN_END_PTR).
+.if (BSP_RENDER_SCALE = 2) || ALIAS_MASK_HAS_INFRONT_BANK
+        ibt     R6, #1
+.endif
+        lm      R10, (CONVEX_FORWARD_PTR)
+        lm      R1, (CONVEX_SCREEN_END_PTR)
+@FwdNext:
+        to      R9
+        from    R10
+        add     #TEXTURE_SHADE_SCREEN_RECORD_BYTES
+        from    R9
+        cmp     R1
+        bne     @FwdPtrReady
+        nop
+        iwt     R9, #TEXTURE_SCREEN
+@FwdPtrReady:
+        from    R9
+        to      R8
+        add     #2
+        movew   R3, (R8)
+        to      R2
+        sub     R3
+        bmi     AliasMaskFwdReadyROM
+        nop
+.if (BSP_RENDER_SCALE = 2) || ALIAS_MASK_HAS_INFRONT_BANK
+        dec     R6
+        bmi     @FwdCold
+        nop
+        move    R10, R9
+        sm      (CONVEX_FORWARD_PTR), R10
+        bra     @FwdNext
+        nop
+@FwdCold:
+.endif
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskFwdStepCold)
+AliasMaskFwdReadyROM:
+        iwt     R13, #GSU_TEXTURE_EDGE_DIVIDE_CACHE_OFFSET
+        link    #4
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskEdgeXROM)
+        sm      (CONVEX_MIN_X), R0
+        ; Reverse edge walk.
+.if (BSP_RENDER_SCALE = 2) || ALIAS_MASK_HAS_INFRONT_BANK
+        ibt     R6, #1
+.endif
+        lm      R10, (CONVEX_REVERSE_PTR)
+        iwt     R1, #TEXTURE_SCREEN
+@RevNext:
+        move    R9, R10
+        from    R10
+        cmp     R1
+        bne     @RevPtrSub
+        nop
+        lm      R9, (CONVEX_SCREEN_END_PTR)
+@RevPtrSub:
+        with    R9
+        sub     #TEXTURE_SHADE_SCREEN_RECORD_BYTES
+        from    R9
+        to      R8
+        add     #2
+        movew   R3, (R8)
+        lm      R0, (CONVEX_SAMPLE_Y)
+        to      R2
+        sub     R3
+        bmi     AliasMaskRevReadyROM
+        nop
+.if (BSP_RENDER_SCALE = 2) || ALIAS_MASK_HAS_INFRONT_BANK
+        dec     R6
+        bmi     @RevCold
+        nop
+        move    R10, R9
+        sm      (CONVEX_REVERSE_PTR), R10
+        bra     @RevNext
+        nop
+@RevCold:
+.endif
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskRevStepCold)
+AliasMaskRevReadyROM:
+        iwt     R13, #GSU_TEXTURE_EDGE_DIVIDE_CACHE_OFFSET + GSU_TEXTURE_EDGE_DIVIDE_CACHE_ENTRY_BYTES
+        link    #4
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskEdgeXROM)
+
+        ; Order X endpoints into R6=min, R7=max and match BrushArbiterXOrderReady.
+        move    R7, R0
+        lm      R6, (CONVEX_MIN_X)
+        sub     R6
+        bpl     @XOrdered
+        nop
+        move    R0, R6
+        move    R6, R7
+        move    R7, R0
+@XOrdered:
+        ibt     R0, #59
+        add     R6
+        bpl     @FirstPos
+        add     R0
+        sub     R0
+@FirstPos:
+        to      R1
+        hib
+        ibt     R0, #60
+        from    R7
+        sub     R0
+        bpl     @R7Ok
+        add     R0
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskNextRowROM)
+@R7Ok:
+        to      R3
+        hib
+.if !ALIAS_MASK_HAS_INFRONT_BANK
+        ibt     R0, #BSP_VIEW_WIDTH - 1
+        sub     R3
+        bpl     @LastReady
+        nop
+        ibt     R3, #BSP_VIEW_WIDTH - 1
+@LastReady:
+.endif
+        ; Clip [R1, R3] against [OCCLUSION_MASK_RECT_FIRST_X, OCCLUSION_MASK_RECT_LAST_X].
+        lm      R2, (OCCLUSION_MASK_RECT_FIRST_X)
+        lm      R0, (OCCLUSION_MASK_RECT_LAST_X)
+        from    R2
+        cmp     R1
+        bcs     @ClipL
+        nop
+        move    R2, R1
+@ClipL:
+        cmp     R3
+        bcc     @ClipR
+        nop
+        move    R0, R3
+@ClipR:
+        cmp     R2
+        bmi     AliasMaskNextRowROM
+        nop
+        move    R7, R0                  ; R2 = first_x, R7 = last_x.
+        lm      R0, (OCCLUSION_MASK_Y)
+        OCCLUSION_MASK_BIT , 1, R6
+        ; Inline WORLD_MASK_CLAIM_BYTES using already-set ROMB = BSP_GSU_ROM2_BANK.
+        sub     R0
+        sub     R1
+        to      R11
+        lob
+        iwt     R4, #$00FF
+        from    R7
+        and     #7
+        iwt     R10, #GSU_PACKET_BIT_MASK_OFFSET
+        with    R10
+        add     R0
+        moveb   R0, (R10)
+        add     R0
+        to      R12
+        sub     #1
+        iwt     R10, #OCCLUSION_MASK_WORLD_BITS
+        with    R10
+        add     R6
+        iwt     R8, #.loword(.ident("OcclusionMaskPopcountTable"))
+        from    R7
+        lsr
+        lsr
+        lsr
+        to      R13
+        sub     R2                      ; Z reflects R13 == 0 across LM and MOVE.
+        lm      R5, (OCCLUSION_MASK_WORLD_REMAINING)
+        move    R2, R11
+@ClaimClipLast:
+        bne     @ClaimByte
+        nop
+        with    R2
+        and     R12
+@ClaimByte:
+        moveb   R0, (R10)
+        move    R3, R0
+        not
+        and     R2
+        beq     @ClaimAdvance
+        nop
+        to      R14                     ; gsu-lint: allow-r14-rom-buffer
+        add     R8
+        or      R3
+        moveb   (R10), R0
+        getb
+        with    R5
+        sub     R0
+@ClaimAdvance:
+        inc     R10
+        move    R2, R4
+        dec     R13
+        bpl     @ClaimClipLast
+        nop
+        sm      (OCCLUSION_MASK_WORLD_REMAINING), R5
+
+AliasMaskNextRowROM:
+        lm      R0, (OCCLUSION_MASK_Y)
+        lm      R1, (OCCLUSION_MASK_LAST_Y)
+        cmp     R1
+        bne     @RowContinue
+        inc     R0
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskDoneCold)
+@RowContinue:
+        sm      (OCCLUSION_MASK_Y), R0
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskRowLoopROM)
+
+; Exact X-only linear edge interpolator with inline hot-mirror + ROM0 divide miss.
+; Inputs: R10=upper vert, R9=lower vert, R2=sampleY-lowerY (<0), R13=cache slot, R11=ret.
+AliasMaskEdgeXROM:
+        movew   R4, (R10)               ; X0
+        inc     R10
+        inc     R10
+        movew   R5, (R10)               ; Y0
+        movew   R6, (R9)                ; X1
+        from    R6
+        sub     R4                      ; dx = X1 - X0
+        beq     AliasMaskEdgeZeroDxROM
+        nop
+        move    R12, R0                 ; R12 = dx
+        lm      R0, (CONVEX_SAMPLE_Y)
+        sub     R5                      ; num = sampleY - Y0
+        bmi     AliasMaskEdgeBailROM
+        nop
+        move    R8, R0
+        sub     R2                      ; den = Y1 - Y0 (> 0 since num >= 0 and R2 < 0)
+        bmi     AliasMaskEdgeBailROM
+        nop
+        move    R9, R0
+        move    R5, R4                  ; R5 = X0
+        move    R7, R13
+        ldw     (R7)
+        cmp     R9
+        bne     AliasMaskEdgeDivMissROM
+        nop
+        inc     R7
+        inc     R7
+        movew   R6, (R7)
+        inc     R7
+        inc     R7
+        movew   R13, (R7)
+AliasMaskEdgeDivLoadedROM:
+        from    R8
+        lmult
+        move    R3, R4
+        move    R6, R13
+        from    R8
+        lmult
+        with    R4
+        add     R4
+        rol
+        with    R3
+        add     R0
+        with    R4
+        lsr
+        with    R4
+        sub     R8
+        bcs     AliasMaskEdgeQReadyROM
+        nop
+        from    R3
+        and     #3
+        bne     AliasMaskEdgeQReadyROM
+        nop
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskDivCorrectCold)
+AliasMaskEdgeQReadyROM:
+        ibt     R1, #$FC
+        from    R3
+        and     R1
+        add     R0
+        add     R0
+        to      R6
+        add     R0
+        BSP_SIGNED_MUL_SCALED8_SHIFT12 R12
+        add     R5
+        jmp     R11
+        nop
+AliasMaskEdgeZeroDxROM:
+        move    R0, R4
+        jmp     R11
+        nop
+AliasMaskEdgeBailROM:
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskBailCold)
+AliasMaskEdgeDivMissROM:
+        iwt     R4, #GSU_DIVIDE_Q12_HOT_MIRROR_LOOKUP_ENTRIES + 1
+        from    R9
+        sub     R4
+        bcs     AliasMaskRomRecipCold
+        nop
+        from    R9
+        add     R9
+        add     R0
+        iwt     R4, #GSU_DIVIDE_Q12_HOT_MIRROR_OFFSET - GSU_DIVIDE_Q12_RECIPROCAL_ENTRY_BYTES
+        with    R4
+        add     R0
+        sub     R0
+        ramb
+        movew   R6, (R4)
+        inc     R4
+        inc     R4
+        movew   R13, (R4)
+        inc     R0
+        ramb
+AliasMaskStoreSlotROM:
+        movew   (R7), R9
+        inc     R7
+        inc     R7
+        movew   (R7), R6
+        inc     R7
+        inc     R7
+        movew   (R7), R13
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskEdgeDivLoadedROM)
+
+AliasMaskRomWindowEnd:
+.assert AliasMaskRomWindowEnd - AliasMaskRomWindowStart <= 512, error, "AliasMaskRomWindow exceeds 512-byte cache window"
+.assert (^AliasMaskRomWindowStart & $7F) = PLAYABLE_MAP_ID, lderror, "AliasMaskRomKernel escaped module ROM0 GSU bank"
+
+; Cold helpers in the same ROM0 bank (do not invalidate CBR cache window).
+AliasMaskRomRecipCold:
+        from    R9
+        to      R2
+        sub     #1
+        iwt     R4, #GSU_DIVIDE_Q12_RECIPROCAL_ENTRIES_PER_BANK
+        from    R2
+        sub     R4
+        bcc     @RomRecipOk
+        nop
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskBailCold)
+@RomRecipOk:
+        move    R0, #GSU_DIVIDE_Q12_RECIPROCAL_FIRST_ROM_BANK
+        romb
+        from    R2
+        add     R2
+        add     R0
+        iwt     R4, #GSU_DIVIDE_Q12_RECIPROCAL_ROM_ADDRESS + 2
+        to      R14                     ; gsu-lint: allow-r14-rom-buffer
+        add     R4
+        move    R6, #0
+.if GSU_DIVIDE_Q12_HOT_MIRROR_LOOKUP_ENTRIES < 4096
+        add     R0
+        bmi     :+
+        getb
+        inc     R6
+:
+.else
+        getb
+.endif
+        inc     R14                     ; gsu-lint: allow-r14-rom-buffer
+        to      R13
+        getbh
+        move    R0, #BSP_GSU_ROM2_BANK
+        romb
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskStoreSlotROM)
+AliasMaskFwdStepCold:
+        ibt     R13, #0
+        bra     AliasMaskStepCold
+        nop
+AliasMaskRevStepCold:
+        ibt     R13, #1
+AliasMaskStepCold:
+        lm      R12, (CONVEX_SCREEN_COUNT)
+        lm      R0, (CONVEX_SAMPLE_Y)
+        lm      R1, (CONVEX_SCREEN_END_PTR)
+@Loop:
+        move    R10, R9
+        dec     R12
+        beq     @NoSpan
+        nop
+        moves   R13, R13
+        bne     @StepRev
+        nop
+        to      R9
+        from    R10
+        add     #TEXTURE_SHADE_SCREEN_RECORD_BYTES
+        from    R9
+        cmp     R1
+        bne     @SampleY
+        nop
+        iwt     R9, #TEXTURE_SCREEN
+        bra     @SampleY
+        nop
+@StepRev:
+        move    R9, R10
+        iwt     R1, #TEXTURE_SCREEN
+        from    R10
+        cmp     R1
+        bne     @Sub
+        nop
+        lm      R9, (CONVEX_SCREEN_END_PTR)
+@Sub:
+        with    R9
+        sub     #TEXTURE_SHADE_SCREEN_RECORD_BYTES
+@SampleY:
+        from    R9
+        to      R8
+        add     #2
+        movew   R3, (R8)
+        to      R2
+        sub     R3
+        bpl     @Loop
+        nop
+        moves   R13, R13
+        bne     @StoreRev
+        nop
+        sm      (CONVEX_FORWARD_PTR), R10
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskFwdReadyROM)
+@StoreRev:
+        sm      (CONVEX_REVERSE_PTR), R10
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskRevReadyROM)
+@NoSpan:
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskNextRowROM)
+
+AliasMaskBailCold:
+        iwt     R8, #.loword(BrushMaskRowFallbackRAM)
+        bra     AliasMaskLjmp70Cold
+        nop
+AliasMaskDoneCold:
+        iwt     R8, #.loword(BrushMaskNextPolygon)
+AliasMaskLjmp70Cold:
+        ibt     R9, #$70
+        from    R8
+        ljmp    R9
+        nop
+
+AliasMaskDivCorrectCold:
+        move    R6, R9
+        from    R3
+        lmult
+        from    R8
+        lob
+        swap
+        add     R0
+        add     R0
+        add     R0
+        add     R0
+        sub     R4
+        bpl     @Ready
+        nop
+        dec     R3
+@Ready:
+        GSU_ABSOLUTE_GOTO .loword(AliasMaskEdgeQReadyROM)
+
+.popseg
+
+.if BSP_RENDER_SCALE = 2
+.include "AliasMaskInFrontKernel.sgs"
+.endif

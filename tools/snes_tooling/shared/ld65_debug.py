@@ -137,7 +137,8 @@ def parse_debug_record(text: str) -> tuple[str, dict[str, str]] | None:
     return kind, fields
 
 
-def load_debug_records(path: Path) -> dict[str, list[dict[str, str]]]:
+def load_debug_records(path: Path, *, kinds: Iterable[str] | None = None) -> dict[str, list[dict[str, str]]]:
+    """Load selected ld65 record kinds; absent kinds stay absent, as in a full read."""
     if not path.is_file():
         raise FileNotFoundError(path)
 
@@ -148,7 +149,12 @@ def load_debug_records(path: Path) -> dict[str, list[dict[str, str]]]:
         contents = path.read_text(encoding="utf-8", errors="replace")
 
     records: dict[str, list[dict[str, str]]] = {}
+    # Skip unused line/span tables before allocating field dictionaries or
+    # running the field regex. Match the complete tab-delimited kind.
+    prefixes = None if kinds is None else tuple(kind + "\t" for kind in kinds)
     for text in contents.splitlines():
+        if prefixes is not None and not text.startswith(prefixes):
+            continue
         record = parse_debug_record(text)
         if record is None:
             continue

@@ -11,6 +11,7 @@ QuakeCSparseInitial = QuakeCEdicts + QC_EDICT_BYTES - PLAYABLE_E1M4_INITIAL_BYTE
 QuakeCSparseInitial:
         .incbin "Data/QuakeBSPQuakeCInitSparse.bin"
   .endif
+.ifndef PLAYABLE_ROSTER_INITIAL_SEEK
 QuakeCInitEdicts = * - QC_GRUNT
   .ifdef PLAYABLE_PACKED_ENTRANCE_EDICTS
         .incbin "Data/QuakeBSPQuakeCEdicts.bin", QC_GRUNT, QC_ENTRANCE_INIT_OFFSET-QC_GRUNT
@@ -20,6 +21,7 @@ QuakeCPackedEntranceEdictsEnd:
   .else
         .incbin "Data/QuakeBSPQuakeCEdicts.bin", QC_GRUNT
   .endif
+.endif
 .else
 QuakeCInitGlobals:
         .incbin "Data/QuakeBSPQuakeCGlobals.bin"

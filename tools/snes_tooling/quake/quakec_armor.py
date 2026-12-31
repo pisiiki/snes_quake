@@ -5,8 +5,9 @@ from snes_tooling.quake.quakec_grunt import GruntReference
 from snes_tooling.quake.quakec_shell_pickups import floor_drop, pickup_eye_bounds
 
 
-def stock_armor(archive, bsp, entities, models, program):
-    drop = floor_drop(bsp, models[0][10], supporting_roots=(models[3][10], models[4][10]))
+def stock_armor(archive, bsp, entities, models, program, *, drop=None):
+    castle = drop is not None
+    drop = drop or floor_drop(bsp, models[0][10], supporting_roots=(models[3][10], models[4][10]))
     vm = GruntReference(program, models, archive, drop)
     vm.add(0, {"classname": "worldspawn"})
     pickups = []
@@ -30,6 +31,8 @@ def stock_armor(archive, bsp, entities, models, program):
         pickups.append(dict(**props, skin=skin, value=int(vm.get(1, "armorvalue")),
                             tenths=round(vm.get(1, "armortype") * 10), bit=int(vm.get(1, "items")),
                             sound=vm.events[-1][3], triggerEyeMinQ4=lower, triggerEyeMaxQ4=upper))
+    if castle:
+        pickups.sort(key=lambda item: item["skin"])
     if [(a["skin"], a["tenths"], a["value"], a["sound"]) for a in pickups] != [
             (0, 3, 100, "items/armor1.wav"), (1, 6, 150, "items/armor1.wav")]:
         raise ValueError("unexpected stock E1M1 armor inventory")

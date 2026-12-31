@@ -687,7 +687,13 @@ def parse_cpu_symbols(text: str) -> dict[str, int]:
     return symbols
 
 
+def _require_renderer_telemetry(symbols: Mapping[str, int]) -> None:
+    if symbols.get("RENDERER_TELEMETRY") == 0:
+        raise ValueError("renderer snapshots require a development build with --renderer-telemetry")
+
+
 def require_symbols(symbols: dict[str, int]) -> dict[str, int]:
+    _require_renderer_telemetry(symbols)
     names = REQUIRED_SYMBOLS
     if LEGACY_SCHEDULER_SYMBOLS.isdisjoint(symbols):
         names = tuple(name for name in names if name not in LEGACY_SCHEDULER_SYMBOLS)
@@ -774,6 +780,8 @@ def decode_telemetry(
     memory: bytes, *, memory_base: int, symbols: dict[str, int]
 ) -> Telemetry:
     from snes_tooling.quake.quake_camera_angles import rom_angle_steps
+
+    _require_renderer_telemetry(symbols)
 
     def word(name: str, index: int = 0) -> int:
         if name in LEGACY_SCHEDULER_SYMBOLS and name not in symbols:
